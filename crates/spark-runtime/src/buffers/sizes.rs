@@ -335,12 +335,17 @@ impl BufferSizes {
         // seq_lens 512 — offsets derived in verify_e2.rs `META_*_OFF`).
         // Batched decode (padded_n ≤ 32) and DFlash K=γ+1=17 verify keep
         // the narrow +768 layout — strictly inside this envelope.
-        let bt_rows = 512usize; // batched verify R cap (VERIFY_ROW_CAP, verify_e2.rs)
-        // Envelope = max(verify 256-row overlay, DERIVED decode layout).
-        // bt at +5120 = positions 1024 | seq_slot 1024 | slots 2048 | seq_lens
-        // 1024 = CAP*20 for VERIFY_ROW_CAP=256 (verify_e2.rs META_*_OFF).
-        let bt_meta =
-            32768 + (bt_rows * 20 + bt_rows * max_blocks * 4).max(decode_meta.meta_bytes(max_blocks));
+        // Inkling 2 supports wide batched DFlash2 verify up to 128 seqs x 8 rows
+        // (1024 rows); other models keep the 128-row verify envelope so their
+        // pool budgets and tests remain byte-identical.
+        let (verify_rows, bt_meta_hdr) = if config.model_type == "inkling2_loop" {
+            ((max_batch_size * 8).clamp(512, 1024), 1024 * 20)
+        } else {
+            (128usize, 128 * 20)
+        };
+        let bt_meta = 32768
+            + (bt_meta_hdr + verify_rows * max_blocks * 4)
+                .max(decode_meta.meta_bytes(max_blocks));
         let scratch_min = 64 * 1024;
         // Q12 kernel-batched prefill stages N per-stream meta blocks plus a
         // stacked BatchedAttnMetadata block — a strictly larger footprint than
@@ -397,7 +402,7 @@ impl BufferSizes {
         // (`decode_b2`) parks prefill logits at row `padded_n`, which can be
         // as high as `decode_meta.rows()` — so the arena must hold rows+1.
         // Inert (128) for every rows <= 127, i.e. all bs <= 127.
-        let logits_tokens = m.min(512.max(decode_meta.rows() + 1));
+        let logits_tokens = m.min(verify_rows.max(decode_meta.rows() + 1));
 
         // Mamba-2 d_inner may exceed hidden_size; norm_output and attn_output must fit.
         let mamba2_d_inner = config.mamba2_d_inner();

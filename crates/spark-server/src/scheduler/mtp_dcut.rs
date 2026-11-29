@@ -59,7 +59,7 @@ const BUCKETS: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
 /// behavior-neutral for every shape that already fit: row totals ≤ 96
 /// chunk and prune identically — only shapes with 97..=128 rows (32:2's
 /// 96 still one chunk) or DFlash γ=8 at n≥12 change.
-pub(super) const VERIFY_ROW_BUDGET: usize = 512;
+pub(super) const VERIFY_ROW_BUDGET: usize = 1024;
 
 /// Widest verify batch (SEQUENCES, not rows) D-Cut may prune —
 /// the D-Cut-at-depth policy. Value-parsed from `ATLAS_MTP_DCUT_MAX_SEQS`

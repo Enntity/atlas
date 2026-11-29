@@ -69,7 +69,7 @@ impl TransformerModel {
         // (`verify_batch_ks_ok`).
         (1..=self.verify_batch_max_seqs_dispatch()).contains(&n)
             && self.verify_batch_ks_ok(ks)
-            && ks.iter().sum::<usize>() <= super::verify_e2::VERIFY_ROW_CAP
+            && ks.iter().sum::<usize>() <= super::verify_e2::verify_row_cap(&self.config)
             && (self.comm.is_none() || self.batched_verify_under_comm())
             && self.lora.is_none()
             && !self.verify_hidden_stash.is_null()
@@ -189,10 +189,10 @@ impl TransformerModel {
         // +CAP*8, seq_lens CAP*4 at +CAP*16, bt at +CAP*20 staged for
         // sizes.rs) and the 128-row logits cap. Reached at n=32 × k=3 rows
         // (the 32:2 depth-at-width shape).
+        let row_cap = super::verify_e2::verify_row_cap(&self.config);
         ensure!(
-            r_total <= super::verify_e2::VERIFY_ROW_CAP,
-            "batched verify: R={r_total} exceeds the {}-row buffer capacity",
-            super::verify_e2::VERIFY_ROW_CAP
+            r_total <= row_cap,
+            "batched verify: R={r_total} exceeds the {row_cap}-row buffer capacity",
         );
 
         // ATLAS_QWEN4EXP_BATCH_FAST_CHECK: serial reference rows first, before
@@ -289,10 +289,13 @@ impl TransformerModel {
         // hiddens. Eager forward still collapses the per-seq weight reads —
         // the scaling win — while a proper owner-in-key (or owner-in-entry)
         // replay is follow-up.
+        let inkling2_ragged =
+            self.config.model_type == "inkling2_loop" && !ks.iter().all(|&k| k == ks[0]);
         let graphs_on = super::verify_e2::verify_graphs_enabled()
             && !k4_diag
             && !layer_veto
             && !time_layers
+            && !inkling2_ragged
             && dflash_save_slots.is_none();
         let graph_key = if graphs_on {
             self.verify_batched_graph_key(&*seqs, ks, wy_tables_base.is_null())
@@ -332,8 +335,7 @@ impl TransformerModel {
                 // guards the `unsafe` upload lengths below, so it is
                 // re-checked as a hard borrow veto, never assumed.
                 if let Some(b) = borrowed
-                    && r_total + b.ghosts.iter().map(|&(_, k)| k as usize).sum::<usize>()
-                        <= super::verify_e2::VERIFY_ROW_CAP
+                    && r_total + b.ghosts.iter().map(|&(_, k)| k as usize).sum::<usize>() <= row_cap
                 {
                     let e =
                         g.0.get_mut(&b.key)
@@ -403,9 +405,9 @@ impl TransformerModel {
         };
         let mb = max_blocks as usize;
 
-        let mut positions = [0u32; super::verify_e2::VERIFY_ROW_CAP];
-        let mut slots = [0i64; super::verify_e2::VERIFY_ROW_CAP];
-        let mut seq_lens = [0i32; super::verify_e2::VERIFY_ROW_CAP];
+        let mut positions = [0u32; super::verify_e2::INKLING2_VERIFY_ROW_CAP];
+        let mut slots = [0i64; super::verify_e2::INKLING2_VERIFY_ROW_CAP];
+        let mut seq_lens = [0i32; super::verify_e2::INKLING2_VERIFY_ROW_CAP];
         for (i, seq) in seqs.iter().enumerate() {
             for j in 0..ks[i] {
                 let r = off[i] + j;
@@ -437,6 +439,8 @@ impl TransformerModel {
         // written by the fill loops (`off` is the prefix sum of `ks`, so
         // `off[i]+j` covers `0..r_total` exactly; the ghost loop covers
         // `r_total..r_up`). `u32` is POD.
+        let (meta_seq_slot_off, meta_slot_off, meta_seq_len_off, meta_bt_off) =
+            super::verify_e2::verify_meta_offsets(row_cap);
         let pos_bytes =
             unsafe { std::slice::from_raw_parts(positions.as_ptr() as *const u8, r_up * 4) };
         self.gpu.copy_h2d_async(pos_bytes, meta_base, stream)?;
@@ -447,7 +451,7 @@ impl TransformerModel {
             unsafe { std::slice::from_raw_parts(slots.as_ptr() as *const u8, r_up * 8) };
         self.gpu.copy_h2d_async(
             slot_bytes,
-            meta_base.offset(super::verify_e2::META_SLOT_OFF),
+            meta_base.offset(meta_slot_off),
             stream,
         )?;
         // SAFETY: `seq_lens` is the fixed `[0i32; VERIFY_ROW_CAP]` above
@@ -457,12 +461,12 @@ impl TransformerModel {
             unsafe { std::slice::from_raw_parts(seq_lens.as_ptr() as *const u8, r_up * 4) };
         self.gpu.copy_h2d_async(
             sl_bytes,
-            meta_base.offset(super::verify_e2::META_SEQ_LEN_OFF),
+            meta_base.offset(meta_seq_len_off),
             stream,
         )?;
 
         // Block tables: row r = seq i's table (bt staging sized for
-        // VERIFY_ROW_CAP rows, sizes.rs `bt_rows`). Ghost rows read only entry 0 (causal clamp 1)
+        // row_cap rows, sizes.rs `verify_rows`). Ghost rows read only entry 0 (causal clamp 1)
         // — point it at the dummy KV block, matching decode_a2's pad rows.
         // `ATLAS_QWEN4EXP_VERIFY_BT_PINNED`: built in page-locked staging
         // instead of a fresh pageable `Vec` (`model/pinned_upload.rs`).
@@ -482,20 +486,20 @@ impl TransformerModel {
         self.upload_i32_image(
             r_up * mb,
             fill,
-            meta_base.offset(super::verify_e2::META_BT_OFF),
+            meta_base.offset(meta_bt_off),
             stream,
         )?;
 
         // No-LoRA gate in can_batch: uniform upload returns DevicePtr(0)
         // (installed-pair path) — kept for structural parity with verify_c2.
         debug_assert!(
-            r_up <= super::verify_e2::VERIFY_ROW_CAP,
-            "verify seq_slot gap holds R ≤ VERIFY_ROW_CAP"
+            r_up <= row_cap,
+            "verify seq_slot gap holds R ≤ row_cap"
         );
         let seq_slot = self.upload_seq_slot_uniform(
             seqs[0].adapter_slot,
             r_up,
-            meta_base.offset(super::verify_e2::META_SEQ_SLOT_OFF),
+            meta_base.offset(meta_seq_slot_off),
             stream,
         )?;
 
@@ -503,9 +507,9 @@ impl TransformerModel {
             positions: meta_base,
             positions_h: meta_base,
             positions_w: meta_base,
-            slot: meta_base.offset(super::verify_e2::META_SLOT_OFF),
-            seq_len: meta_base.offset(super::verify_e2::META_SEQ_LEN_OFF),
-            block_table: meta_base.offset(super::verify_e2::META_BT_OFF),
+            slot: meta_base.offset(meta_slot_off),
+            seq_len: meta_base.offset(meta_seq_len_off),
+            block_table: meta_base.offset(meta_bt_off),
             max_blocks_per_seq: max_blocks,
             num_seqs: r_up as u32,
             seq_slot,
@@ -611,6 +615,59 @@ impl TransformerModel {
                         .unwrap_or(0),
                 );
 
+            if inkling2_ragged {
+                // Inkling 2 shares cross-visit block-residual and loop-message buffers
+                // across all 48 visits of one forward, so ragged `ks` must run each
+                // contiguous uniform-`k` sub-batch through every visit before starting
+                // the next sub-batch. `attn_metadata: None` lets visit 0 upload each
+                // sub-batch's exact positions/slots/tables.
+                let ctx_sub = ForwardContext {
+                    attn_metadata: None,
+                    ..ctx
+                };
+                for (g_lo, g_hi) in super::verify_e2::contiguous_k_runs(ks) {
+                    let k_sub = ks[g_lo];
+                    let row_lo = off[g_lo];
+                    let row_cnt = off[g_hi] - row_lo;
+                    let sub_hidden = hidden.offset(row_lo * h * bf16);
+                    let sub_residual = residual.offset(row_lo * h * bf16);
+                    let sub_owner: Vec<usize> = (0..(g_hi - g_lo))
+                        .flat_map(|i| std::iter::repeat_n(i, k_sub))
+                        .collect();
+                    for (layer_idx, layer) in self.layers.iter().enumerate() {
+                        let mut refs: Vec<&mut (dyn LayerState + 'static)> = seqs[g_lo..g_hi]
+                            .iter_mut()
+                            .map(|s| s.layer_states[layer_idx].as_mut())
+                            .collect();
+                        layer.decode_multi_seq_rows(
+                            sub_hidden,
+                            sub_residual,
+                            row_cnt,
+                            &mut refs,
+                            &sub_owner,
+                            &mut kv_cache,
+                            &seq_lens_vec[row_lo..row_lo + row_cnt],
+                            &block_tables_vec[row_lo..row_lo + row_cnt],
+                            &ctx_sub,
+                            stream,
+                        )?;
+                        if let Some(ref save_slots) = dflash_save_slots {
+                            self.try_dflash_capture_batched_at(
+                                layer_idx,
+                                &ks[g_lo..g_hi],
+                                &off[g_lo..g_hi],
+                                Some(&save_slots[g_lo..g_hi]),
+                                stream,
+                            )?;
+                        }
+                        if k4_diag && let Err(e) = self.gpu.synchronize(stream) {
+                            anyhow::bail!(
+                                "K4_DIAG(batched inkling2 ragged): CUDA error after layer {layer_idx}: {e:#}"
+                            );
+                        }
+                    }
+                }
+            } else {
             let mut ssm_idx = 0usize;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
                 if let Some(key) = piece_key.as_deref()
@@ -701,6 +758,7 @@ impl TransformerModel {
                         "K4_DIAG(batched): CUDA error after layer {layer_idx} ({layer_type:?}): {e:#}"
                     );
                 }
+            }
             }
 
             if wide {

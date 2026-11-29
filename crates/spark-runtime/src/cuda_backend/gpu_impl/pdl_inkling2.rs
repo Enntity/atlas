@@ -29,6 +29,7 @@ pub(super) const INKLING2_PDL_KERNELS: &[&str] = &[
     "inkling2_decode_attn_mr4",
     "inkling2_decode_attn_combine",
     "inkling2_flash_prefill",
+    "inkling2_flash_prefix",
     "inkling2_flash_decode",
     "inkling2_flash_decode_m32",
     "inkling2_moe_gate_up_nvfp4",

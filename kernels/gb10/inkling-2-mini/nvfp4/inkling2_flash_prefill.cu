@@ -35,6 +35,7 @@
 // cfg!(atlas_scale): inkling2/attn_ops.rs takes inkling2_prefill_attn instead.
 #include "../../common/atlas_pdl.cuh"
 extern "C" __global__ void inkling2_flash_prefill() { atlas_pdl_enter(); __builtin_trap(); }
+extern "C" __global__ void inkling2_flash_prefix() { atlas_pdl_enter(); __builtin_trap(); }
 extern "C" __global__ void inkling2_flash_decode() { atlas_pdl_enter(); __builtin_trap(); }
 extern "C" __global__ void inkling2_flash_decode_m32() { atlas_pdl_enter(); __builtin_trap(); }
 #else
@@ -372,6 +373,194 @@ extern "C" __global__ void __launch_bounds__(FP_THREADS, 2) inkling2_flash_prefi
     }
 }
 
+// Cascade Pass 1: shared-prefix FlashAttention across all active sequences at once.
+// Every query row `0..total_rows` attends shared keys `[k_start, k_end)` (both multiples of
+// FP_BC=64) using sequence 0's block table (identical across every sequence in this range).
+// Zero causal mask, zero sliding-window mask, zero relative bias (`k_end <= min_q - rel_extent + 1`
+// and `k_start >= max_q + 1 - sliding_window`). Writes unnormalized FP32 O[128], m, l into
+// `partials[(row * num_q_heads + head) * (FP_HD + 2)]` for Cascade Pass 2 (`inkling2_flash_decode`).
+// Grid: (ceil(total_rows * group / 64), num_kv_heads, 1), Block: (128, 1, 1).
+extern "C" __global__ void __launch_bounds__(FP_THREADS, 2) inkling2_flash_prefix(
+    const __nv_bfloat16* __restrict__ Q,
+    const __nv_bfloat16* __restrict__ K_cache,
+    const __nv_bfloat16* __restrict__ V_cache,
+    float* __restrict__ partials,
+    const int* __restrict__ block_table,
+    const unsigned int total_rows,
+    const unsigned int k_start,
+    const unsigned int k_end,
+    const unsigned int num_q_heads,
+    const unsigned int num_kv_heads,
+    const unsigned int block_size,
+    const unsigned int q_stride,
+    const float inv_sqrt_d
+) {
+    atlas_pdl_enter();
+    __shared__ __align__(128) __nv_bfloat16 Ks[FP_BC * FP_HD];
+    __shared__ __align__(128) __nv_bfloat16 Vs[FP_BC * FP_HD];
+
+    const unsigned int kvh = blockIdx.y;
+    const unsigned int group = num_q_heads / num_kv_heads;
+    const unsigned int m_q = total_rows * group;
+    const unsigned int q0 = blockIdx.x * FP_BQ;
+    const unsigned int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const unsigned int g8 = lane / 4, t2 = (lane % 4) * 2;
+    const unsigned int q_base = q0 + warp * 16;
+    const bool warp_active = q_base < m_q;
+    const unsigned int qi0 = q_base + g8, qi1 = qi0 + 8;
+    const bool v0 = qi0 < m_q, v1 = qi1 < m_q;
+    const unsigned int c0 = v0 ? qi0 : (m_q - 1), c1 = v1 ? qi1 : (m_q - 1);
+    const unsigned int row0 = c0 / group, h0 = kvh * group + (c0 % group);
+    const unsigned int row1 = c1 / group, h1 = kvh * group + (c1 % group);
+
+    unsigned int qf[FP_HD / 16][4];
+    if (warp_active) {
+        const __nv_bfloat16* p0 = Q + (unsigned long long)row0 * q_stride + h0 * FP_HD;
+        const __nv_bfloat16* p1 = Q + (unsigned long long)row1 * q_stride + h1 * FP_HD;
+#pragma unroll
+        for (int k = 0; k < FP_HD / 16; k++) {
+            qf[k][0] = *(const unsigned int*)(p0 + k * 16 + t2);
+            qf[k][1] = *(const unsigned int*)(p1 + k * 16 + t2);
+            qf[k][2] = *(const unsigned int*)(p0 + k * 16 + t2 + 8);
+            qf[k][3] = *(const unsigned int*)(p1 + k * 16 + t2 + 8);
+        }
+    }
+
+    const unsigned long long rowp = (unsigned long long)num_kv_heads * FP_HD;
+    const unsigned long long page = (unsigned long long)block_size * rowp;
+    const unsigned int bs_shift = __ffs(block_size) - 1, bs_mask = block_size - 1;
+    const unsigned int ks = (unsigned int)__cvta_generic_to_shared(Ks);
+    const unsigned int vs = (unsigned int)__cvta_generic_to_shared(Vs);
+    const int t_lo = (int)(k_start / FP_BC), t_hi = (int)(k_end / FP_BC);
+
+    auto issue = [&](unsigned int dst, const __nv_bfloat16* src, int t) {
+        const unsigned int chunk = tid % 16;
+#pragma unroll
+        for (int i = 0; i < (FP_BC * 16) / FP_THREADS; i++) {
+            const unsigned int row = tid / 16 + i * (FP_THREADS / 16);
+            const unsigned int pos = (unsigned int)t * FP_BC + row;
+            const unsigned long long off = (unsigned long long)(unsigned int)block_table[pos >> bs_shift] * page
+                + (unsigned long long)(pos & bs_mask) * rowp
+                + (unsigned long long)kvh * FP_HD + chunk * 8;
+            fp_cp16(fp_at(dst, row, chunk), src + off, true);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    float acc[FP_HD / 8][4];
+#pragma unroll
+    for (int i = 0; i < FP_HD / 8; i++) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+
+    if (t_hi > t_lo) issue(ks, K_cache, t_hi - 1);
+    for (int t = t_hi - 1; t >= t_lo; t--) {
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        issue(vs, V_cache, t);
+
+        float s[FP_BC / 8][4];
+        if (warp_active) {
+#pragma unroll
+            for (int n = 0; n < FP_BC / 8; n++) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < FP_HD / 16; k++) {
+#pragma unroll
+                for (int np = 0; np < FP_BC / 16; np++) {
+                    const unsigned int key = 8 * (2 * np + (lane >> 4)) + (lane & 7);
+                    const unsigned int chunk = 2 * k + ((lane >> 3) & 1);
+                    unsigned int b0, b1, b2, b3;
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(fp_at(ks, key, chunk)));
+                    fp_mma(s[2 * np], qf[k], b0, b1);
+                    fp_mma(s[2 * np + 1], qf[k], b2, b3);
+                }
+            }
+            float tmax0 = -INFINITY, tmax1 = -INFINITY;
+#pragma unroll
+            for (int n = 0; n < FP_BC / 8; n++) {
+#pragma unroll
+                for (int j = 0; j < 4; j++) s[n][j] *= inv_sqrt_d;
+                tmax0 = fmaxf(tmax0, fmaxf(s[n][0], s[n][1]));
+                tmax1 = fmaxf(tmax1, fmaxf(s[n][2], s[n][3]));
+            }
+            tmax0 = fmaxf(tmax0, __shfl_xor_sync(0xffffffff, tmax0, 1));
+            tmax0 = fmaxf(tmax0, __shfl_xor_sync(0xffffffff, tmax0, 2));
+            tmax1 = fmaxf(tmax1, __shfl_xor_sync(0xffffffff, tmax1, 1));
+            tmax1 = fmaxf(tmax1, __shfl_xor_sync(0xffffffff, tmax1, 2));
+            const float nm0 = fmaxf(m0, tmax0), nm1 = fmaxf(m1, tmax1);
+            const float u0 = nm0 == -INFINITY ? 0.0f : nm0, u1 = nm1 == -INFINITY ? 0.0f : nm1;
+            const float e0 = fp_ex2((m0 - u0) * FP_LOG2E), e1 = fp_ex2((m1 - u1) * FP_LOG2E);
+            m0 = nm0;
+            m1 = nm1;
+            float ps0 = 0.0f, ps1 = 0.0f;
+#pragma unroll
+            for (int n = 0; n < FP_BC / 8; n++) {
+                s[n][0] = fp_ex2((s[n][0] - u0) * FP_LOG2E);
+                s[n][1] = fp_ex2((s[n][1] - u0) * FP_LOG2E);
+                s[n][2] = fp_ex2((s[n][2] - u1) * FP_LOG2E);
+                s[n][3] = fp_ex2((s[n][3] - u1) * FP_LOG2E);
+                ps0 += s[n][0] + s[n][1];
+                ps1 += s[n][2] + s[n][3];
+            }
+            ps0 += __shfl_xor_sync(0xffffffff, ps0, 1);
+            ps0 += __shfl_xor_sync(0xffffffff, ps0, 2);
+            ps1 += __shfl_xor_sync(0xffffffff, ps1, 1);
+            ps1 += __shfl_xor_sync(0xffffffff, ps1, 2);
+            l0 = l0 * e0 + ps0;
+            l1 = l1 * e1 + ps1;
+#pragma unroll
+            for (int i = 0; i < FP_HD / 8; i++) {
+                acc[i][0] *= e0;
+                acc[i][1] *= e0;
+                acc[i][2] *= e1;
+                acc[i][3] *= e1;
+            }
+        }
+
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        if (t - 1 >= t_lo) issue(ks, K_cache, t - 1);
+
+        if (warp_active) {
+#pragma unroll
+            for (int kk = 0; kk < FP_BC / 16; kk++) {
+                const unsigned int pa[4] = {
+                    fp_pack(s[2 * kk][0], s[2 * kk][1]),
+                    fp_pack(s[2 * kk][2], s[2 * kk][3]),
+                    fp_pack(s[2 * kk + 1][0], s[2 * kk + 1][1]),
+                    fp_pack(s[2 * kk + 1][2], s[2 * kk + 1][3]),
+                };
+#pragma unroll
+                for (int dp = 0; dp < FP_HD / 16; dp++) {
+                    const unsigned int i4 = lane >> 3;
+                    const unsigned int key = 16 * kk + 8 * (i4 & 1) + (lane & 7);
+                    const unsigned int chunk = 2 * dp + (i4 >> 1);
+                    unsigned int v0, v1, v2, v3;
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(v0), "=r"(v1), "=r"(v2), "=r"(v3) : "r"(fp_at(vs, key, chunk)));
+                    fp_mma(acc[2 * dp], pa, v0, v1);
+                    fp_mma(acc[2 * dp + 1], pa, v2, v3);
+                }
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    if (!warp_active) return;
+
+    const unsigned long long s0 = ((unsigned long long)row0 * num_q_heads + h0) * (FP_HD + 2);
+    const unsigned long long s1 = ((unsigned long long)row1 * num_q_heads + h1) * (FP_HD + 2);
+#pragma unroll
+    for (int d = 0; d < FP_HD / 8; d++) {
+        const unsigned int off = d * 8 + t2;
+        if (v0) *(float2*)&partials[s0 + off] = make_float2(acc[d][0], acc[d][1]);
+        if (v1) *(float2*)&partials[s1 + off] = make_float2(acc[d][2], acc[d][3]);
+    }
+    if ((lane & 3u) == 0u) {
+        if (v0) *(float2*)&partials[s0 + FP_HD] = make_float2(m0, l0);
+        if (v1) *(float2*)&partials[s1 + FP_HD] = make_float2(m1, l1);
+    }
+}
+
 #define FD_WARPS 4
 #define FD_THREADS (FD_WARPS * 32)
 #define FD_BC 16
@@ -406,10 +595,13 @@ __device__ __forceinline__ void inkling2_flash_decode_body(
     const unsigned int q_stride,
     const unsigned int sliding_window,
     const unsigned int rel_extent,
-    const float inv_sqrt_d
+    const float inv_sqrt_d,
+    const float* __restrict__ pre_partials,
+    const unsigned int skip_tlo,
+    const unsigned int skip_thi
 ) {
-    __shared__ __align__(128) __nv_bfloat16 Ks[2][FD_BC * FP_HD];
-    __shared__ __align__(128) __nv_bfloat16 Vs[FD_BC * FP_HD];
+    __shared__ __align__(128) __nv_bfloat16 Ks[FD_WARPS][FD_BC * FP_HD];
+    __shared__ __align__(128) __nv_bfloat16 Vs[FD_WARPS][FD_BC * FP_HD];
     __shared__ __align__(16) __nv_bfloat16 fb[FD_WARPS * 16 * FD_BP];
     __shared__ unsigned int sh_tlo[FD_WARPS], sh_thi[FD_WARPS], sh_kvend[FD_WARPS];
     __shared__ int sh_blk[FD_WARPS];
@@ -508,24 +700,63 @@ __device__ __forceinline__ void inkling2_flash_decode_body(
     const unsigned long long rowp = (unsigned long long)num_kv_heads * FP_HD;
     const unsigned long long page = (unsigned long long)block_size * rowp;
     const unsigned int bs_shift = __ffs(block_size) - 1, bs_mask = block_size - 1;
-    const unsigned int ks0 = (unsigned int)__cvta_generic_to_shared(Ks[0]);
-    const unsigned int ks1 = (unsigned int)__cvta_generic_to_shared(Ks[1]);
-    const unsigned int vs = (unsigned int)__cvta_generic_to_shared(Vs);
+    const unsigned int ks_base = (unsigned int)__cvta_generic_to_shared(Ks[0]);
+    const unsigned int vs_base = (unsigned int)__cvta_generic_to_shared(Vs[0]);
+    constexpr unsigned int FD_TILE_BYTES = FD_BC * FP_HD * 2u;
     __nv_bfloat16* tb = fb + warp * 16 * FD_BP;
 
-    auto issue_blk = [&](unsigned int dst, const __nv_bfloat16* src, int phys_blk, unsigned int kt, unsigned int max_end) {
-        const unsigned int chunk = tid % 16;
+    auto issue_all = [&](unsigned int dst_base, const __nv_bfloat16* src,
+                         unsigned int kt, int n_uniq, const int (&blks)[FD_WARPS], const unsigned int (&ends)[FD_WARPS]) {
         const unsigned int blk_off_tok = kt & bs_mask;
+        if (n_uniq == 1) {
+            const int pb = blks[0];
+            const unsigned int me = ends[0];
+            const unsigned int chunk = tid & 15u;
 #pragma unroll
-        for (int i = 0; i < (FD_BC * 16) / FD_THREADS; i++) {
-            const unsigned int row = tid / 16 + i * (FD_THREADS / 16);
-            const bool ok = (kt + row) < max_end;
-            const unsigned long long off = ok
-                ? (unsigned long long)(unsigned int)phys_blk * page
-                  + (unsigned long long)(blk_off_tok + row) * rowp
-                  + (unsigned long long)kvh * FP_HD + chunk * 8
-                : 0ull;
-            fp_cp16(fp_at(dst, row, chunk), src + off, ok);
+            for (int i = 0; i < 2; i++) {
+                const unsigned int row = (tid >> 4) + i * 8u;
+                const bool ok = (kt + row) < me;
+                const unsigned long long off = ok
+                    ? (unsigned long long)(unsigned int)pb * page
+                      + (unsigned long long)(blk_off_tok + row) * rowp
+                      + (unsigned long long)kvh * FP_HD + chunk * 8u
+                    : 0ull;
+                fp_cp16(fp_at(dst_base, row, chunk), src + off, ok);
+            }
+        } else if (n_uniq == 2) {
+            const unsigned int u = warp >> 1;
+            const unsigned int lt = tid & 63u;
+            const unsigned int dst = dst_base + u * FD_TILE_BYTES;
+            const int pb = blks[u];
+            const unsigned int me = ends[u];
+            const unsigned int chunk = lt & 15u;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const unsigned int row = (lt >> 4) + i * 4u;
+                const bool ok = (kt + row) < me;
+                const unsigned long long off = ok
+                    ? (unsigned long long)(unsigned int)pb * page
+                      + (unsigned long long)(blk_off_tok + row) * rowp
+                      + (unsigned long long)kvh * FP_HD + chunk * 8u
+                    : 0ull;
+                fp_cp16(fp_at(dst, row, chunk), src + off, ok);
+            }
+        } else if ((int)warp < n_uniq) {
+            const unsigned int dst = dst_base + warp * FD_TILE_BYTES;
+            const int pb = blks[warp];
+            const unsigned int me = ends[warp];
+            const unsigned int chunk = lane & 15u;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const unsigned int row = (lane >> 4) + i * 2u;
+                const bool ok = (kt + row) < me;
+                const unsigned long long off = ok
+                    ? (unsigned long long)(unsigned int)pb * page
+                      + (unsigned long long)(blk_off_tok + row) * rowp
+                      + (unsigned long long)kvh * FP_HD + chunk * 8u
+                    : 0ull;
+                fp_cp16(fp_at(dst, row, chunk), src + off, ok);
+            }
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -542,8 +773,10 @@ __device__ __forceinline__ void inkling2_flash_decode_body(
         }
     };
 
-    auto unpack_unique = [&](int (&ublk)[FD_WARPS], unsigned int (&uend)[FD_WARPS], unsigned int (&umask)[FD_WARPS]) -> int {
+    auto unpack_unique = [&](int (&ublk)[FD_WARPS], unsigned int (&uend)[FD_WARPS], int& my_u) -> int {
         int nu = 0;
+        my_u = -1;
+        const int my_b = sh_blk[warp];
 #pragma unroll
         for (int u = 0; u < FD_WARPS; u++) {
             const int b = sh_blk[u];
@@ -553,17 +786,14 @@ __device__ __forceinline__ void inkling2_flash_decode_body(
                 if (sh_blk[p] == b) seen = true;
             }
             if (seen) continue;
-            unsigned int me = 0u, msk = 0u;
+            unsigned int me = 0u;
 #pragma unroll
             for (int w = u; w < FD_WARPS; w++) {
-                if (sh_blk[w] == b) {
-                    me = max(me, sh_kvend[w]);
-                    msk |= (1u << w);
-                }
+                if (sh_blk[w] == b) me = max(me, sh_kvend[w]);
             }
+            if (b == my_b) my_u = nu;
             ublk[nu] = b;
             uend[nu] = me;
-            umask[nu] = msk;
             nu++;
         }
         return nu;
@@ -573,72 +803,93 @@ __device__ __forceinline__ void inkling2_flash_decode_body(
     float m0[MT], m1[MT], l0[MT], l1[MT];
 #pragma unroll
     for (int mt = 0; mt < MT; mt++) {
+        if (pre_partials != nullptr && valid_seq) {
+            const unsigned long long s0 = (row0_idx[mt] * num_q_heads + h0[mt]) * (FP_HD + 2);
+            const unsigned long long s1 = (row1_idx[mt] * num_q_heads + h1[mt]) * (FP_HD + 2);
 #pragma unroll
-        for (int i = 0; i < FP_HD / 8; i++) acc[mt][i][0] = acc[mt][i][1] = acc[mt][i][2] = acc[mt][i][3] = 0.0f;
-        m0[mt] = -INFINITY;
-        m1[mt] = -INFINITY;
-        l0[mt] = 0.0f;
-        l1[mt] = 0.0f;
+            for (int d = 0; d < FP_HD / 8; d++) {
+                const unsigned int off = d * 8 + t2;
+                const float2 p0 = *(const float2*)&pre_partials[s0 + off];
+                const float2 p1 = *(const float2*)&pre_partials[s1 + off];
+                acc[mt][d][0] = p0.x;
+                acc[mt][d][1] = p0.y;
+                acc[mt][d][2] = p1.x;
+                acc[mt][d][3] = p1.y;
+            }
+            const float2 ml0 = *(const float2*)&pre_partials[s0 + FP_HD];
+            const float2 ml1 = *(const float2*)&pre_partials[s1 + FP_HD];
+            m0[mt] = ml0.x;
+            l0[mt] = ml0.y;
+            m1[mt] = ml1.x;
+            l1[mt] = ml1.y;
+        } else {
+#pragma unroll
+            for (int i = 0; i < FP_HD / 8; i++) acc[mt][i][0] = acc[mt][i][1] = acc[mt][i][2] = acc[mt][i][3] = 0.0f;
+            m0[mt] = -INFINITY;
+            m1[mt] = -INFINITY;
+            l0[mt] = 0.0f;
+            l1[mt] = 0.0f;
+        }
     }
 
+    auto step_down = [&](int t) -> int {
+        int nt = t - 1;
+        if (skip_thi > skip_tlo && nt >= (int)skip_tlo && nt < (int)skip_thi) {
+            nt = (int)skip_tlo - 1;
+        }
+        return nt;
+    };
+
     int cur_t = (int)cta_thi - 1;
+    if (skip_thi > skip_tlo && cur_t >= (int)skip_tlo && cur_t < (int)skip_thi) {
+        cur_t = (int)skip_tlo - 1;
+    }
     int ublk[FD_WARPS];
-    unsigned int uend[FD_WARPS], umask[FD_WARPS];
-    int nu = 0, ui = 0;
+    unsigned int uend[FD_WARPS];
+    int nu = 0, my_u = -1;
     while (cur_t >= (int)cta_tlo) {
         publish_tile_blks(cur_t);
         __syncthreads();
-        nu = unpack_unique(ublk, uend, umask);
+        nu = unpack_unique(ublk, uend, my_u);
         if (nu > 0) break;
-        cur_t--;
+        cur_t = step_down(cur_t);
     }
 
-    int ks_buf = 0;
     if (cur_t >= (int)cta_tlo && nu > 0) {
-        issue_blk(ks0, K_cache, ublk[0], (unsigned int)cur_t * FD_BC, uend[0]);
+        issue_all(ks_base, K_cache, (unsigned int)cur_t * FD_BC, nu, ublk, uend);
     }
 
     while (cur_t >= (int)cta_tlo && nu > 0) {
         const unsigned int kt = (unsigned int)cur_t * FD_BC;
-        const int blk_cur = ublk[ui];
-        const unsigned int end_cur = uend[ui];
-        const unsigned int mask_cur = umask[ui];
-        const unsigned int ks_cur = ks_buf ? ks1 : ks0;
-        const unsigned int ks_nxt = ks_buf ? ks0 : ks1;
-
-        // If this is the last unique block of tile cur_t and more tiles remain,
-        // publish next tile's block IDs before the wait+syncthreads barrier.
-        const bool last_u = (ui + 1 >= nu);
-        int next_t = cur_t;
-        if (last_u && cur_t - 1 >= (int)cta_tlo) {
-            next_t = cur_t - 1;
+        const int cand_t = step_down(cur_t);
+        int next_t = cand_t;
+        if (cand_t >= (int)cta_tlo) {
             publish_tile_blks(next_t);
         }
 
         asm volatile("cp.async.wait_group 0;\n" ::);
         __syncthreads();
-        issue_blk(vs, V_cache, blk_cur, kt, end_cur);
+        issue_all(vs_base, V_cache, kt, nu, ublk, uend);
 
-        // Prepare next block metadata in registers while V loads.
-        int next_nu = nu, next_ui = ui + 1;
+        int next_nu = 0, next_my_u = -1;
         int n_ublk[FD_WARPS];
-        unsigned int n_uend[FD_WARPS], n_umask[FD_WARPS];
+        unsigned int n_uend[FD_WARPS];
         bool has_next = false;
-        if (!last_u) {
-            has_next = true;
-        } else if (cur_t - 1 >= (int)cta_tlo) {
-            next_nu = unpack_unique(n_ublk, n_uend, n_umask);
-            next_ui = 0;
-            while (next_nu == 0 && next_t - 1 >= (int)cta_tlo) {
-                next_t--;
+        if (cand_t >= (int)cta_tlo) {
+            next_nu = unpack_unique(n_ublk, n_uend, next_my_u);
+            while (next_nu == 0 && step_down(next_t) >= (int)cta_tlo) {
+                __syncthreads();
+                next_t = step_down(next_t);
                 publish_tile_blks(next_t);
                 __syncthreads();
-                next_nu = unpack_unique(n_ublk, n_uend, n_umask);
+                next_nu = unpack_unique(n_ublk, n_uend, next_my_u);
             }
             has_next = (next_nu > 0);
         }
 
-        const bool mine = ((mask_cur >> warp) & 1u) != 0u;
+        const bool mine = (my_u >= 0);
+        const unsigned int ks_cur = ks_base + (unsigned int)(mine ? my_u : 0) * FD_TILE_BYTES;
+        const unsigned int vs_cur = vs_base + (unsigned int)(mine ? my_u : 0) * FD_TILE_BYTES;
         float s[MT][2][4];
         if (mine) {
 #pragma unroll
@@ -766,11 +1017,9 @@ __device__ __forceinline__ void inkling2_flash_decode_body(
         asm volatile("cp.async.wait_group 0;\n" ::);
         __syncthreads();
 
-        // Overlap NEXT K load into ks_nxt with P @ V on Vs!
+        // Overlap NEXT tile's K loads into Ks[0..next_nu-1] with P @ V on Vs[my_u]!
         if (has_next) {
-            const int nb = last_u ? n_ublk[0] : ublk[next_ui];
-            const unsigned int ne = last_u ? n_uend[0] : uend[next_ui];
-            issue_blk(ks_nxt, K_cache, nb, (unsigned int)next_t * FD_BC, ne);
+            issue_all(ks_base, K_cache, (unsigned int)next_t * FD_BC, next_nu, n_ublk, n_uend);
         }
 
         if (mine) {
@@ -789,7 +1038,7 @@ __device__ __forceinline__ void inkling2_flash_decode_body(
                 const unsigned int chunk = 2 * dp + (i4 >> 1);
                 unsigned int v0, v1, v2, v3;
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                             : "=r"(v0), "=r"(v1), "=r"(v2), "=r"(v3) : "r"(fp_at(vs, key, chunk)));
+                             : "=r"(v0), "=r"(v1), "=r"(v2), "=r"(v3) : "r"(fp_at(vs_cur, key, chunk)));
 #pragma unroll
                 for (int mt = 0; mt < MT; mt++) {
                     fp_mma(acc[mt][2 * dp], pa[mt], v0, v1);
@@ -799,21 +1048,16 @@ __device__ __forceinline__ void inkling2_flash_decode_body(
         }
 
         if (!has_next) break;
-        if (last_u) {
-            cur_t = next_t;
-            nu = next_nu;
-            ui = 0;
+        cur_t = next_t;
+        nu = next_nu;
+        my_u = next_my_u;
 #pragma unroll
-            for (int w = 0; w < FD_WARPS; w++) {
-                ublk[w] = n_ublk[w];
-                uend[w] = n_uend[w];
-                umask[w] = n_umask[w];
-            }
-        } else {
-            ui = next_ui;
+        for (int w = 0; w < FD_WARPS; w++) {
+            ublk[w] = n_ublk[w];
+            uend[w] = n_uend[w];
         }
-        ks_buf ^= 1;
     }
+    asm volatile("cp.async.wait_group 0;\n" ::);
 
     if (!valid_seq) return;
     const unsigned long long os = (unsigned long long)q_stride;
@@ -853,13 +1097,15 @@ extern "C" __global__ void __launch_bounds__(FD_THREADS, 2) inkling2_flash_decod
     const unsigned int rows_per_seq, const unsigned int num_q_heads,
     const unsigned int num_kv_heads, const unsigned int block_size,
     const unsigned int q_stride, const unsigned int sliding_window,
-    const unsigned int rel_extent, const float inv_sqrt_d
+    const unsigned int rel_extent, const float inv_sqrt_d,
+    const float* __restrict__ pre_partials, const unsigned int skip_tlo,
+    const unsigned int skip_thi
 ) {
     atlas_pdl_enter();
     inkling2_flash_decode_body<1>(
         Q, K_cache, V_cache, O, gate, block_tables, positions, rel, rel_proj_lanes, sinks,
         max_blocks_per_seq, num_seqs, rows_per_seq, num_q_heads, num_kv_heads, block_size,
-        q_stride, sliding_window, rel_extent, inv_sqrt_d);
+        q_stride, sliding_window, rel_extent, inv_sqrt_d, pre_partials, skip_tlo, skip_thi);
 }
 
 extern "C" __global__ void __launch_bounds__(FD_THREADS, 2) inkling2_flash_decode_m32(
@@ -872,12 +1118,14 @@ extern "C" __global__ void __launch_bounds__(FD_THREADS, 2) inkling2_flash_decod
     const unsigned int rows_per_seq, const unsigned int num_q_heads,
     const unsigned int num_kv_heads, const unsigned int block_size,
     const unsigned int q_stride, const unsigned int sliding_window,
-    const unsigned int rel_extent, const float inv_sqrt_d
+    const unsigned int rel_extent, const float inv_sqrt_d,
+    const float* __restrict__ pre_partials, const unsigned int skip_tlo,
+    const unsigned int skip_thi
 ) {
     atlas_pdl_enter();
     inkling2_flash_decode_body<2>(
         Q, K_cache, V_cache, O, gate, block_tables, positions, rel, rel_proj_lanes, sinks,
         max_blocks_per_seq, num_seqs, rows_per_seq, num_q_heads, num_kv_heads, block_size,
-        q_stride, sliding_window, rel_extent, inv_sqrt_d);
+        q_stride, sliding_window, rel_extent, inv_sqrt_d, pre_partials, skip_tlo, skip_thi);
 }
 #endif  // AMD

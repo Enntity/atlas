@@ -9,6 +9,7 @@
 
 #include "../../common/atlas_pdl.cuh"
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 // values a thread holds in registers for one row (rows up to 16 x the CTA width)
 #define RMS_MAX_PER_THREAD 16
@@ -46,6 +47,64 @@ extern "C" __global__ void inkling2_rmsnorm(const float* __restrict__ x_f32, con
     __shared__ float red[8];
     __shared__ float s_rstd;
     float ss = 0.0f;
+    // Vectorized 8-element (float4 / uint4) fast path for H % 8 == 0 && H <= 4096.
+    if ((H & 7u) == 0u && H <= blockDim.x * 16u) {
+        const unsigned int nvec = H >> 3;
+        float v[16];
+        float wv[16];
+        unsigned int cnt = 0;
+#pragma unroll
+        for (unsigned int it = 0; it < 2; it++) {
+            const unsigned int c = threadIdx.x + it * blockDim.x;
+            if (c < nvec) {
+                const unsigned int e = c << 3;
+                if (x_f32 != nullptr) {
+                    const float4 a = *(const float4*)(x_f32 + r * in_stride + e);
+                    const float4 b = *(const float4*)(x_f32 + r * in_stride + e + 4);
+                    v[cnt + 0] = a.x; v[cnt + 1] = a.y; v[cnt + 2] = a.z; v[cnt + 3] = a.w;
+                    v[cnt + 4] = b.x; v[cnt + 5] = b.y; v[cnt + 6] = b.z; v[cnt + 7] = b.w;
+                } else {
+                    const uint4 u = *(const uint4*)(x_bf16 + r * in_stride + e);
+                    const unsigned int ws[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                    for (int k = 0; k < 4; k++) {
+                        v[cnt + 2 * k] = __uint_as_float(ws[k] << 16);
+                        v[cnt + 2 * k + 1] = __uint_as_float(ws[k] & 0xffff0000u);
+                    }
+                }
+                const uint4 wu = *(const uint4*)(w + e);
+                const unsigned int ww[4] = {wu.x, wu.y, wu.z, wu.w};
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    wv[cnt + 2 * k] = __uint_as_float(ww[k] << 16);
+                    wv[cnt + 2 * k + 1] = __uint_as_float(ww[k] & 0xffff0000u);
+                }
+#pragma unroll
+                for (int k = 0; k < 8; k++) ss += v[cnt + k] * v[cnt + k];
+                cnt += 8;
+            }
+        }
+        const float rstd = rms_block_rstd(ss, red, &s_rstd, H, eps);
+        unsigned int base = 0;
+#pragma unroll
+        for (unsigned int it = 0; it < 2; it++) {
+            const unsigned int c = threadIdx.x + it * blockDim.x;
+            if (c < nvec) {
+                const unsigned int e = c << 3;
+                unsigned int pk[4];
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    const __nv_bfloat162 b2 = __floats2bfloat162_rn(
+                        wv[base + 2 * k] * (v[base + 2 * k] * rstd),
+                        wv[base + 2 * k + 1] * (v[base + 2 * k + 1] * rstd));
+                    pk[k] = *(const unsigned int*)&b2;
+                }
+                *(uint4*)(y + r * out_stride + e) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+                base += 8;
+            }
+        }
+        return;
+    }
     if (H <= blockDim.x * RMS_MAX_PER_THREAD) {
         // a row's values and weights in registers: every load is issued at once instead of one
         // latency per stride step, and the sums run in the same order as below (bit-identical)

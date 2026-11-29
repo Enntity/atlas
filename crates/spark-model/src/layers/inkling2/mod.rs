@@ -7,6 +7,7 @@
 mod attn_ops;
 mod batch;
 mod calls;
+mod cascade_ops;
 mod forward;
 mod gate_ops;
 pub(crate) mod glue;

@@ -187,17 +187,19 @@ impl Inkling2Layer {
         n: usize,
         seqs: usize,
         exact: bool,
+        prefill: bool,
         stream: u64,
     ) -> Result<()> {
         let (s, w, d, p, h) = (&self.shared, &self.w, &self.dims, &self.p, self.dims.hidden);
         if n > 1 {
-            // Plain decode at seqs >= MOE_GROUPED_MIN_ROWS already uses moe_prefill
-            // (W4A4/W8A8), so batched verify at that concurrency uses the same path.
-            let grouped =
-                n >= ops::MOE_GROUPED_MIN_ROWS && (!exact || seqs >= ops::MOE_GROUPED_MIN_ROWS);
+            // C1..C4 verify keeps exact decode MoE (`moe_batched`); above 4 seqs,
+            // grouped W4A4/W8A8 MoE reads each expert once on tensor cores.
+            // Decode/verify rows use `w.experts` (Spark NVFP4 overlay for L20-23);
+            // prefill chunks keep `w.prefill_experts` (checkpoint MXFP8).
+            let grouped = n >= ops::MOE_GROUPED_MIN_ROWS && (!exact || seqs > 4);
             let args = ops::MoePrefill {
                 x: s.mlp_normed,
-                experts: if grouped {
+                experts: if prefill {
                     w.prefill_experts
                 } else {
                     w.experts

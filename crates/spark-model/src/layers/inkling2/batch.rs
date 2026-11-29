@@ -286,7 +286,7 @@ impl Inkling2Layer {
             let conv_f32s = (self.conv_state_bytes() / 4) as u32;
             let num_seqs = batch.journals.len() as u32;
             KernelLaunch::new(gpu, self.k.journal_save_batch)
-                .grid([conv_f32s.div_ceil(256), num_seqs, 1])
+                .grid([conv_f32s.div_ceil(1024), num_seqs, 1])
                 .block([256, 1, 1])
                 .arg_ptr(states_table)
                 .arg_ptr(jtable)
@@ -325,7 +325,7 @@ impl Inkling2Layer {
                 let elems = (rows * channels) as u32;
                 let dst_off = (base_off + off) as u32;
                 KernelLaunch::new(gpu, self.k.journal_inputs_batch)
-                    .grid([elems.div_ceil(256), num_seqs, 1])
+                    .grid([elems.div_ceil(2048), num_seqs, 1])
                     .block([256, 1, 1])
                     .arg_ptr(*x)
                     .arg_ptr(jt)
@@ -427,9 +427,9 @@ impl Inkling2Layer {
     pub(super) fn try_flash_decode(
         &self,
         gpu: &dyn GpuBackend,
-        seqs: usize,
-        rows_per_seq: usize,
+        batch: &Batch<'_>,
         exact_small: bool,
+        graph_capture: bool,
         k_pool: DevicePtr,
         v_pool: DevicePtr,
         kv_table: DevicePtr,
@@ -438,8 +438,9 @@ impl Inkling2Layer {
         stream: u64,
     ) -> Result<bool> {
         let (s, v, w, d, p) = (&self.shared, self.visit, &self.w, &self.dims, &self.p);
+        let (seqs, rows_per_seq) = (batch.seqs.len(), batch.rows_per_seq);
         let m_rows = rows_per_seq * (p.heads / p.kv_heads);
-        if seqs < super::ops::MOE_GROUPED_MIN_ROWS
+        if (seqs <= 4 || (seqs < super::ops::MOE_GROUPED_MIN_ROWS && rows_per_seq < 2))
             || exact_small
             || self.k.flash_decode.0 == 0
             || (m_rows > 16 && self.k.flash_decode_m32.0 == 0)
@@ -452,33 +453,46 @@ impl Inkling2Layer {
         {
             return Ok(false);
         }
-        super::ops::flash_decode(
-            gpu,
-            &self.k,
-            &super::ops::FlashDecode {
-                q: s.qn,
-                k_cache: k_pool,
-                v_cache: v_pool,
-                gated: s.gated,
-                gate: s.gate,
-                block_tables: kv_table,
-                positions: meta.positions,
-                rel: s.rn,
-                rel_proj_t: w.rel_proj_t,
-                sinks: s.sink,
-                max_blocks_per_seq: meta.table_stride,
-                num_seqs: seqs,
-                rows_per_seq,
-                heads: p.heads,
-                kv_heads: p.kv_heads,
-                head_dim: p.head_dim,
-                block_size: bs,
-                q_stride: d.q_dim,
-                sliding_window: if v.full { 0 } else { p.sliding_window },
-                rel_extent: p.rel_extent,
-            },
-            stream,
-        )?;
+        let sliding_window = if v.full { 0 } else { p.sliding_window };
+        let cascade = (!graph_capture && self.k.flash_prefix.0 != 0)
+            .then(|| {
+                super::ops::cascade_prefix_range(
+                    &batch.seqs, rows_per_seq, bs, sliding_window, p.rel_extent,
+                )
+            })
+            .flatten();
+        let mut fd = super::ops::FlashDecode {
+            q: s.qn,
+            k_cache: k_pool,
+            v_cache: v_pool,
+            gated: s.gated,
+            gate: s.gate,
+            block_tables: kv_table,
+            positions: meta.positions,
+            rel: s.rn,
+            rel_proj_t: w.rel_proj_t,
+            sinks: s.sink,
+            max_blocks_per_seq: meta.table_stride,
+            num_seqs: seqs,
+            rows_per_seq,
+            heads: p.heads,
+            kv_heads: p.kv_heads,
+            head_dim: p.head_dim,
+            block_size: bs,
+            q_stride: d.q_dim,
+            sliding_window,
+            rel_extent: p.rel_extent,
+            pre_partials: DevicePtr::NULL,
+            skip_tlo: 0,
+            skip_thi: 0,
+        };
+        if let Some((k_start, k_end)) = cascade {
+            super::ops::flash_prefix(gpu, &self.k, &fd, s.attn_partials, k_start, k_end, stream)?;
+            fd.pre_partials = s.attn_partials;
+            fd.skip_tlo = k_start / 16;
+            fd.skip_thi = k_end / 16;
+        }
+        super::ops::flash_decode(gpu, &self.k, &fd, stream)?;
         Ok(true)
     }
 }

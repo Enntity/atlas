@@ -40,7 +40,8 @@ pub(super) const VERIFY_BATCHED_GRAPH_CAP: usize = 32;
 /// at `VERIFY_WY_TABLE_SEQS` = 32 — this cap widens ROWS (depth at width),
 /// not width. The scheduler-side `VERIFY_ROW_BUDGET` (`mtp_dcut.rs`) mirrors
 /// this bound — keep them in lock-step.
-pub(in crate::model) const VERIFY_ROW_CAP: usize = 512;
+pub(in crate::model) const VERIFY_ROW_CAP: usize = 128;
+pub(in crate::model) const INKLING2_VERIFY_ROW_CAP: usize = 1024;
 
 /// Meta-gap byte offsets for the wide batched-verify overlay
 /// (`verify_e.rs`), derived from [`VERIFY_ROW_CAP`]: positions u32 at +0,
@@ -51,6 +52,26 @@ pub(in crate::model) const META_SEQ_SLOT_OFF: usize = VERIFY_ROW_CAP * 4;
 pub(in crate::model) const META_SLOT_OFF: usize = META_SEQ_SLOT_OFF + VERIFY_ROW_CAP * 4;
 pub(in crate::model) const META_SEQ_LEN_OFF: usize = META_SLOT_OFF + VERIFY_ROW_CAP * 8;
 pub(in crate::model) const META_BT_OFF: usize = META_SEQ_LEN_OFF + VERIFY_ROW_CAP * 4;
+
+/// Model-scoped verify row cap matching `sizes.rs` (`verify_rows`): Inkling 2
+/// uses the widened 1024-row envelope for C128 DFlash2 verify; all other
+/// models keep the byte-identical 128-row envelope.
+pub(in crate::model) fn verify_row_cap(config: &atlas_core::config::ModelConfig) -> usize {
+    if config.model_type == "inkling2_loop" {
+        INKLING2_VERIFY_ROW_CAP
+    } else {
+        VERIFY_ROW_CAP
+    }
+}
+
+/// Meta-gap offsets `(seq_slot, slot, seq_len, bt)` for a given row cap.
+pub(in crate::model) fn verify_meta_offsets(cap: usize) -> (usize, usize, usize, usize) {
+    let seq_slot = cap * 4;
+    let slot = seq_slot + cap * 4;
+    let seq_len = slot + cap * 8;
+    let bt = seq_len + cap * 4;
+    (seq_slot, slot, seq_len, bt)
+}
 
 /// Batched-verify CUDA graphs: ON by default, disabled by PRESENCE of
 /// `ATLAS_NO_MTP_VERIFY_GRAPHS` (house convention — `=0` is NOT off).
@@ -405,6 +426,24 @@ impl TransformerModel {
         }
         Ok(self.verify_wy_tables)
     }
+}
+
+/// Contiguous equal-`k` sequence ranges `[lo, hi)` partitioning `ks`.
+/// Used by Inkling 2 ragged batched verify so each uniform-`k` sub-batch runs
+/// all 48 layer visits together without clobbering `Inkling2Layer`'s shared
+/// cross-visit block-residual / loop-message buffers between sequences.
+pub(super) fn contiguous_k_runs(ks: &[usize]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut lo = 0usize;
+    while lo < ks.len() {
+        let mut hi = lo + 1;
+        while hi < ks.len() && ks[hi] == ks[lo] {
+            hi += 1;
+        }
+        runs.push((lo, hi));
+        lo = hi;
+    }
+    runs
 }
 
 #[cfg(test)]

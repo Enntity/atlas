@@ -404,17 +404,20 @@ extern "C" __global__ void __launch_bounds__(256) inkling2_msg_gate_fused(
 // every value is the fp32 message bit for bit, and all of a launch's gates share one read
 // of the states a step. The two-kernel path re-reads every row once per four rank outputs.
 // Rank 64. grid (ceil(rows / 16)), block 256, dynamic shared memory INK_FG_SMEM.
+// One gate per CTA (grid = [ceil(rows / 16), gates, 1]) on gb10: 3x more CTAs across SMs,
+// smaller SMEM (~43 KB -> 2 CTAs/SM), and 3x lower register pressure. Caller passes non-aliasing
+// `out` when `gates > 1` (e.g. `s.msg4`, which is free when messages are rebuilt from sources).
 #define INK_FG_ROWS 16
 #define INK_FG_K 64
 #define INK_FG_CH 64
 #define INK_FG_PITCH (INK_FG_K + 8)   // BF16 pitch: conflict-free fragment loads
 #define INK_FG_Q 4    // messages a row (inkling2_block_res.cu INK_MAX_Q)
 #define INK_FG_S 9    // states a mix (INK_MAX_STATES)
-#define INK_FG_SA (2 * INK_MAX_GATES * INK_FG_ROWS * INK_FG_PITCH * 2)
-#define INK_FG_SD (2 * INK_MAX_GATES * INK_MAX_RANK * INK_FG_PITCH * 2)
-#define INK_FG_SZ (INK_MAX_GATES * INK_FG_ROWS * INK_FG_PITCH * 2)
-#define INK_FG_SP (INK_FG_ROWS * INK_FG_Q * INK_FG_S * 4)
-#define INK_FG_SMEM (INK_FG_SA + INK_FG_SD + INK_FG_SZ + INK_FG_SP + INK_MAX_GATES * INK_FG_ROWS * 2 * 4)   // gate_ops.rs FUSED_SMEM
+#define INK_FG_SA (2 * INK_FG_ROWS * INK_FG_PITCH * 2)
+#define INK_FG_SD (4 * INK_MAX_RANK * INK_FG_PITCH * 2)
+#define INK_FG_SZ (INK_FG_ROWS * INK_FG_PITCH * 2)
+#define INK_FG_SP (INK_FG_ROWS * INK_FG_S * 4)
+#define INK_FG_SMEM (INK_FG_SA + INK_FG_SD + INK_FG_SZ + INK_FG_SP + INK_FG_ROWS * 2 * 4)   // gate_ops.rs FUSED_SMEM
 
 __device__ __forceinline__ void ink_mma16816(float* c, const unsigned int* a, unsigned int b0, unsigned int b1) {
     asm volatile(
@@ -432,7 +435,7 @@ __device__ __forceinline__ void ink_frag_a(const __nv_bfloat16 (*s)[INK_FG_PITCH
     a[3] = *(const unsigned int*)&s[g8 + 8][kk + t2 + 8];
 }
 
-extern "C" __global__ void __launch_bounds__(256) inkling2_msg_gate_fused(
+extern "C" __global__ void __launch_bounds__(256, 2) inkling2_msg_gate_fused(
     const float* h, const float* m,
     const float* __restrict__ sq_h, const float* __restrict__ sq_m,   // rows' sums of squares
     // gb10: the messages rebuilt from their sources (inkling2_block_res_row's mix),
@@ -453,56 +456,49 @@ extern "C" __global__ void __launch_bounds__(256) inkling2_msg_gate_fused(
     const float eps
 ) {
     atlas_pdl_enter();
-    constexpr unsigned int RANK = INK_MAX_RANK, G3 = INK_MAX_GATES;
+    constexpr unsigned int RANK = INK_MAX_RANK;
     static_assert(RANK * INK_FG_K / 8 == 512 && INK_FG_CH * RANK / 8 == 512, "a weight stage: two 16-byte loads a thread");
     extern __shared__ __align__(16) unsigned char ink_fg_smem[];
-    // z: inputs and D tiles, two stages of every gate; outputs: F (0, 1) and G (2, 3) in the D region
     typedef __nv_bfloat16 Row[INK_FG_PITCH];
-    Row (*s_a)[G3][INK_FG_ROWS] = (Row (*)[G3][INK_FG_ROWS])ink_fg_smem;                      // [2][G3][16]
-    Row (*s_d)[G3][RANK] = (Row (*)[G3][RANK])(ink_fg_smem + INK_FG_SA);                       // [2][G3][64]
-    Row (*s_w)[RANK] = (Row (*)[RANK])(ink_fg_smem + INK_FG_SA);                               // [4][64]
-    Row (*s_z)[INK_FG_ROWS] = (Row (*)[INK_FG_ROWS])(ink_fg_smem + INK_FG_SA + INK_FG_SD);    // [G3][16]
-    float (*s_p)[INK_FG_Q][INK_FG_S] =
-        (float (*)[INK_FG_Q][INK_FG_S])(ink_fg_smem + INK_FG_SA + INK_FG_SD + INK_FG_SZ);       // [16][Q][S]
-    float (*s_rstd)[INK_FG_ROWS][2] =
-        (float (*)[INK_FG_ROWS][2])(ink_fg_smem + INK_FG_SA + INK_FG_SD + INK_FG_SZ + INK_FG_SP);
+    Row (*s_a)[INK_FG_ROWS] = (Row (*)[INK_FG_ROWS])ink_fg_smem;                             // [2][16]
+    Row (*s_d)[RANK] = (Row (*)[RANK])(ink_fg_smem + INK_FG_SA);                             // [2][64]
+    Row (*s_w)[RANK] = (Row (*)[RANK])(ink_fg_smem + INK_FG_SA);                             // [4][64]: F(0,1), G(2,3)
+    Row* s_z = (Row*)(ink_fg_smem + INK_FG_SA + INK_FG_SD);                                  // [16]
+    float (*s_p)[INK_FG_S] = (float (*)[INK_FG_S])(ink_fg_smem + INK_FG_SA + INK_FG_SD + INK_FG_SZ);
+    float (*s_rstd)[2] = (float (*)[2])(ink_fg_smem + INK_FG_SA + INK_FG_SD + INK_FG_SZ + INK_FG_SP);
     const unsigned int row0 = blockIdx.x * INK_FG_ROWS, nr = min(INK_FG_ROWS, rows - row0);
+    const unsigned int g = blockIdx.y;
+    if (g >= gates) return;
     const unsigned int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     const unsigned int g8 = lane / 4, t2 = (lane % 4) * 2;
-    const unsigned int ns = mnb + 1;                      // message sources: the blocks, then the partial
-    const unsigned int hplanes = h_stride == 0 ? 1 : gates;
+    const unsigned int ns = mnb + 1;
+    const float* hg = h + g * h_stride;
+    float* og = out + g * out_stride;
+    const __nv_bfloat16* D = ink_pick(D0, D1, D2, g);
+    const __nv_bfloat16* F = ink_pick(F0, F1, F2, g);
+    const __nv_bfloat16* G = ink_pick(G0, G1, G2, g);
     auto src = [&](unsigned int j) { return j < mnb ? mblk + j * mbstride : mpart; };
 
-    // rms of every gate's h and m rows from the sums of squares their producer wrote
-    // (inkling2_block_res_row), planes `stride / H` rows apart; the rows' mix weights
-    for (unsigned int t = tid; t < gates * INK_FG_ROWS * 2; t += 256) {
-        const unsigned int g = t / (2 * INK_FG_ROWS), q = (t / 2) % INK_FG_ROWS, half = t % 2;
+    if (tid < INK_FG_ROWS * 2) {
+        const unsigned int q = tid >> 1, half = tid & 1u;
         float s = 0.0f;
         if (q < nr) s = half ? sq_m[g * (m_stride / H) + row0 + q] : sq_h[g * (h_stride / H) + row0 + q];
-        s_rstd[g][q][half] = rsqrtf(s / (float)H + eps);
+        s_rstd[q][half] = rsqrtf(s / (float)H + eps);
     }
-    for (unsigned int t = tid; t < INK_FG_ROWS * INK_FG_Q * INK_FG_S; t += 256) {
-        const unsigned int q = t / (INK_FG_Q * INK_FG_S);
-        (&s_p[0][0][0])[t] = q < nr ? mp[(unsigned long long)(row0 + q) * INK_FG_Q * INK_FG_S + t % (INK_FG_Q * INK_FG_S)] : 0.0f;
+    if (tid < INK_FG_ROWS * INK_FG_S) {
+        const unsigned int q = tid / INK_FG_S, j = tid % INK_FG_S;
+        s_p[q][j] = q < nr ? mp[((unsigned long long)(row0 + q) * INK_FG_Q + (mq0 + g)) * INK_FG_S + j] : 0.0f;
     }
     __syncthreads();
 
-    // z for every gate at once: warp w owns rank columns 8w .. 8w + 7. Steps over h (the
-    // gates' planes, one when they share it), then over the messages, rebuilt from the
-    // sources (sum_j p[q][j] s_j in state order, fp32: the block residual's own outputs);
-    // a step's loads in flight over the step before, one barrier a step.
-    const unsigned int ar = tid / 16, ac = (tid % 16) * 4;   // this thread's 4 inputs of a row
-    float4 hv[G3];
+    const unsigned int ar = tid / 16, ac = (tid % 16) * 4;
+    float4 hv;
     uint2 sv[INK_FG_S];
-    uint4 dw[G3][2];
+    uint4 dw[2];
     auto fetch = [&](unsigned int k0) {
         if (k0 < H) {
-#pragma unroll
-            for (unsigned int g = 0; g < G3; g++) {
-                if (g >= hplanes) break;
-                hv[g] = ar < nr ? *(const float4*)(h + g * h_stride + (unsigned long long)(row0 + ar) * H + k0 + ac)
-                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            }
+            hv = ar < nr ? *(const float4*)(hg + (unsigned long long)(row0 + ar) * H + k0 + ac)
+                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         } else {
 #pragma unroll
             for (unsigned int j = 0; j < INK_FG_S; j++) {
@@ -512,163 +508,111 @@ extern "C" __global__ void __launch_bounds__(256) inkling2_msg_gate_fused(
             }
         }
 #pragma unroll
-        for (unsigned int g = 0; g < G3; g++) {
-            if (g >= gates) break;
-            const __nv_bfloat16* d = ink_pick(D0, D1, D2, g);
-#pragma unroll
-            for (unsigned int jj = 0; jj < 2; jj++) {
-                const unsigned int i = tid + 256 * jj, r = i / (INK_FG_K / 8), c = (i % (INK_FG_K / 8)) * 8;
-                dw[g][jj] = *(const uint4*)(d + (unsigned long long)r * 2 * H + k0 + c);
-            }
+        for (unsigned int jj = 0; jj < 2; jj++) {
+            const unsigned int i = tid + 256 * jj, r = i / (INK_FG_K / 8), c = (i % (INK_FG_K / 8)) * 8;
+            dw[jj] = *(const uint4*)(D + (unsigned long long)r * 2 * H + k0 + c);
         }
     };
-    float acc[G3][4] = {};
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     fetch(0);
     for (unsigned int k0 = 0, buf = 0; k0 < 2 * H; k0 += INK_FG_K, buf ^= 1) {
         if (k0 < H) {
-#pragma unroll
-            for (unsigned int g = 0; g < G3; g++) {
-                if (g >= gates) break;
-                const float4 v = hv[g < hplanes ? g : 0];
-                const float sc = s_rstd[g][ar][0];
-                *(__nv_bfloat162*)&s_a[buf][g][ar][ac] = __floats2bfloat162_rn(v.x * sc, v.y * sc);
-                *(__nv_bfloat162*)&s_a[buf][g][ar][ac + 2] = __floats2bfloat162_rn(v.z * sc, v.w * sc);
-            }
+            const float sc = s_rstd[ar][0];
+            *(__nv_bfloat162*)&s_a[buf][ar][ac] = __floats2bfloat162_rn(hv.x * sc, hv.y * sc);
+            *(__nv_bfloat162*)&s_a[buf][ar][ac + 2] = __floats2bfloat162_rn(hv.z * sc, hv.w * sc);
         } else {
-            float mm[G3][4] = {};
+            float mm[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
             for (unsigned int j = 0; j < INK_FG_S; j++) {
                 if (j >= ns) break;
-                const float f[4] = {__uint_as_float(sv[j].x << 16), __uint_as_float(sv[j].x & 0xffff0000u),
-                                    __uint_as_float(sv[j].y << 16), __uint_as_float(sv[j].y & 0xffff0000u)};
-#pragma unroll
-                for (unsigned int g = 0; g < G3; g++) {
-                    if (g >= gates) break;
-                    const float w = s_p[ar][mq0 + g][j];
-#pragma unroll
-                    for (int e = 0; e < 4; e++) mm[g][e] += w * f[e];
-                }
+                const float f0 = __uint_as_float(sv[j].x << 16);
+                const float f1 = __uint_as_float(sv[j].x & 0xffff0000u);
+                const float f2 = __uint_as_float(sv[j].y << 16);
+                const float f3 = __uint_as_float(sv[j].y & 0xffff0000u);
+                const float w = s_p[ar][j];
+                mm[0] += w * f0; mm[1] += w * f1; mm[2] += w * f2; mm[3] += w * f3;
             }
-#pragma unroll
-            for (unsigned int g = 0; g < G3; g++) {
-                if (g >= gates) break;
-                const float sc = s_rstd[g][ar][1];
-                *(__nv_bfloat162*)&s_a[buf][g][ar][ac] = __floats2bfloat162_rn(mm[g][0] * sc, mm[g][1] * sc);
-                *(__nv_bfloat162*)&s_a[buf][g][ar][ac + 2] = __floats2bfloat162_rn(mm[g][2] * sc, mm[g][3] * sc);
-            }
+            const float sc = s_rstd[ar][1];
+            *(__nv_bfloat162*)&s_a[buf][ar][ac] = __floats2bfloat162_rn(mm[0] * sc, mm[1] * sc);
+            *(__nv_bfloat162*)&s_a[buf][ar][ac + 2] = __floats2bfloat162_rn(mm[2] * sc, mm[3] * sc);
         }
 #pragma unroll
-        for (unsigned int g = 0; g < G3; g++) {
-            if (g >= gates) break;
-#pragma unroll
-            for (unsigned int jj = 0; jj < 2; jj++) {
-                const unsigned int i = tid + 256 * jj, r = i / (INK_FG_K / 8), c = (i % (INK_FG_K / 8)) * 8;
-                *(uint4*)&s_d[buf][g][r][c] = dw[g][jj];
-            }
+        for (unsigned int jj = 0; jj < 2; jj++) {
+            const unsigned int i = tid + 256 * jj, r = i / (INK_FG_K / 8), c = (i % (INK_FG_K / 8)) * 8;
+            *(uint4*)&s_d[buf][r][c] = dw[jj];
         }
         if (k0 + INK_FG_K < 2 * H) fetch(k0 + INK_FG_K);
         __syncthreads();
 #pragma unroll
-        for (unsigned int g = 0; g < G3; g++) {
-            if (g >= gates) break;
-#pragma unroll
-            for (unsigned int kk = 0; kk < INK_FG_K; kk += 16) {
-                unsigned int a[4];
-                ink_frag_a(s_a[buf][g], kk, g8, t2, a);
-                const __nv_bfloat16* b = &s_d[buf][g][8 * warp + g8][kk + t2];
-                ink_mma16816(acc[g], a, *(const unsigned int*)b, *(const unsigned int*)(b + 8));
-            }
+        for (unsigned int kk = 0; kk < INK_FG_K; kk += 16) {
+            unsigned int a[4];
+            ink_frag_a(s_a[buf], kk, g8, t2, a);
+            const __nv_bfloat16* b = &s_d[buf][8 * warp + g8][kk + t2];
+            ink_mma16816(acc, a, *(const unsigned int*)b, *(const unsigned int*)(b + 8));
         }
     }
-#pragma unroll
-    for (unsigned int g = 0; g < G3; g++) {
-        if (g >= gates) break;
-        *(__nv_bfloat162*)&s_z[g][g8][8 * warp + t2] = __floats2bfloat162_rn(acc[g][0], acc[g][1]);
-        *(__nv_bfloat162*)&s_z[g][g8 + 8][8 * warp + t2] = __floats2bfloat162_rn(acc[g][2], acc[g][3]);
-    }
+    *(__nv_bfloat162*)&s_z[g8][8 * warp + t2] = __floats2bfloat162_rn(acc[0], acc[1]);
+    *(__nv_bfloat162*)&s_z[g8 + 8][8 * warp + t2] = __floats2bfloat162_rn(acc[2], acc[3]);
     __syncthreads();
 
-    // outputs, 64 channels a step: warp w owns channels c0 + 8w .. + 7. Step st takes
-    // channels (st / gates) * 64 of gate st % gates; its F and G tiles load while the step
-    // before runs. A channel step's h and rebuilt messages load before its first barrier.
-    const unsigned int steps = (H / INK_FG_CH) * gates;
+    const unsigned int steps = H / INK_FG_CH;
     uint4 fw[2], gw[2];
     auto fetch_fg = [&](unsigned int st) {
-        const unsigned int c0 = (st / gates) * INK_FG_CH, g = st % gates;
-        const __nv_bfloat16* f = ink_pick(F0, F1, F2, g);
-        const __nv_bfloat16* gg = ink_pick(G0, G1, G2, g);
+        const unsigned int c0 = st * INK_FG_CH;
 #pragma unroll
         for (unsigned int j = 0; j < 2; j++) {
             const unsigned int i = tid + 256 * j, r = i / (RANK / 8), c = (i % (RANK / 8)) * 8;
-            fw[j] = *(const uint4*)(f + (unsigned long long)(c0 + r) * RANK + c);
-            gw[j] = *(const uint4*)(gg + (unsigned long long)(c0 + r) * RANK + c);
+            fw[j] = *(const uint4*)(F + (unsigned long long)(c0 + r) * RANK + c);
+            gw[j] = *(const uint4*)(G + (unsigned long long)(c0 + r) * RANK + c);
         }
     };
     fetch_fg(0);
-    for (unsigned int c0 = 0, st = 0; c0 < H; c0 += INK_FG_CH) {
+    for (unsigned int st = 0; st < steps; st++) {
+        const unsigned int c0 = st * INK_FG_CH;
         const unsigned int ch = c0 + 8 * warp + t2;
-        // this thread's 4 elements (rows g8, g8 + 8; channels ch, ch + 1) of every gate's h and m
-        float hv4[G3][4], mv4[G3][4] = {};
+        const unsigned int buf = st & 1;
+#pragma unroll
+        for (unsigned int j = 0; j < 2; j++) {
+            const unsigned int i = tid + 256 * j, r = i / (RANK / 8), c = (i % (RANK / 8)) * 8;
+            *(uint4*)&s_w[buf][r][c] = fw[j];
+            *(uint4*)&s_w[2 + buf][r][c] = gw[j];
+        }
+        if (st + 1 < steps) fetch_fg(st + 1);
+        float hv4[4], mv4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (int jr = 0; jr < 2; jr++) {
             const unsigned int q = g8 + 8 * jr;
             const unsigned long long at = (unsigned long long)(row0 + q) * H + ch;
-#pragma unroll
-            for (unsigned int g = 0; g < G3; g++) {
-                if (g >= gates) break;
-                const float2 v = q < nr && g < hplanes ? *(const float2*)(h + g * h_stride + at) : make_float2(0.0f, 0.0f);
-                hv4[g][2 * jr] = v.x;
-                hv4[g][2 * jr + 1] = v.y;
-            }
+            const float2 v = q < nr ? *(const float2*)(hg + at) : make_float2(0.0f, 0.0f);
+            hv4[2 * jr] = v.x;
+            hv4[2 * jr + 1] = v.y;
 #pragma unroll
             for (unsigned int j = 0; j < INK_FG_S; j++) {
                 if (j >= ns) break;
                 const unsigned int u = q < nr ? *(const unsigned int*)(src(j) + at) : 0u;
-                const float f0 = __uint_as_float(u << 16), f1 = __uint_as_float(u & 0xffff0000u);
-#pragma unroll
-                for (unsigned int g = 0; g < G3; g++) {
-                    if (g >= gates) break;
-                    const float w = s_p[q][mq0 + g][j];
-                    mv4[g][2 * jr] += w * f0;
-                    mv4[g][2 * jr + 1] += w * f1;
-                }
+                const float w = s_p[q][j];
+                mv4[2 * jr] += w * __uint_as_float(u << 16);
+                mv4[2 * jr + 1] += w * __uint_as_float(u & 0xffff0000u);
             }
         }
-        float res[G3][4];
+        __syncthreads();
+        float fa[4] = {0.0f, 0.0f, 0.0f, 0.0f}, ga[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-        for (unsigned int g = 0; g < G3; g++) {
-            if (g >= gates) break;
-            const unsigned int buf = st & 1;
-#pragma unroll
-            for (unsigned int j = 0; j < 2; j++) {
-                const unsigned int i = tid + 256 * j, r = i / (RANK / 8), c = (i % (RANK / 8)) * 8;
-                *(uint4*)&s_w[buf][r][c] = fw[j];
-                *(uint4*)&s_w[2 + buf][r][c] = gw[j];
-            }
-            if (st + 1 < steps) fetch_fg(st + 1);
-            __syncthreads();
-            float fa[4] = {0.0f, 0.0f, 0.0f, 0.0f}, ga[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-            for (unsigned int kk = 0; kk < RANK; kk += 16) {
-                unsigned int a[4];
-                ink_frag_a(s_z[g], kk, g8, t2, a);
-                const __nv_bfloat16* bf = &s_w[buf][8 * warp + g8][kk + t2];
-                const __nv_bfloat16* bg = &s_w[2 + buf][8 * warp + g8][kk + t2];
-                ink_mma16816(fa, a, *(const unsigned int*)bf, *(const unsigned int*)(bf + 8));
-                ink_mma16816(ga, a, *(const unsigned int*)bg, *(const unsigned int*)(bg + 8));
-            }
-            const unsigned int hg = g < hplanes ? g : 0;
-#pragma unroll
-            for (int j = 0; j < 4; j++) res[g][j] = (1.0f - tanhf(fa[j])) * hv4[hg][j] + tanhf(ga[j]) * mv4[g][j];
-            st++;
+        for (unsigned int kk = 0; kk < RANK; kk += 16) {
+            unsigned int a[4];
+            ink_frag_a(s_z, kk, g8, t2, a);
+            const __nv_bfloat16* bf = &s_w[buf][8 * warp + g8][kk + t2];
+            const __nv_bfloat16* bg = &s_w[2 + buf][8 * warp + g8][kk + t2];
+            ink_mma16816(fa, a, *(const unsigned int*)bf, *(const unsigned int*)(bf + 8));
+            ink_mma16816(ga, a, *(const unsigned int*)bg, *(const unsigned int*)(bg + 8));
         }
 #pragma unroll
-        for (unsigned int g = 0; g < G3; g++) {
-            if (g >= gates) break;
-#pragma unroll
-            for (int j = 0; j < 4; j++) {
-                const unsigned int q = g8 + 8 * (j / 2);
-                if (q < nr) out[g * out_stride + (unsigned long long)(row0 + q) * H + ch + (j % 2)] = res[g][j];
+        for (int jr = 0; jr < 2; jr++) {
+            const unsigned int q = g8 + 8 * jr;
+            if (q < nr) {
+                const float r0 = (1.0f - tanhf(fa[2 * jr])) * hv4[2 * jr] + tanhf(ga[2 * jr]) * mv4[2 * jr];
+                const float r1 = (1.0f - tanhf(fa[2 * jr + 1])) * hv4[2 * jr + 1] + tanhf(ga[2 * jr + 1]) * mv4[2 * jr + 1];
+                *(float2*)(og + (unsigned long long)(row0 + q) * H + ch) = make_float2(r0, r1);
             }
         }
     }

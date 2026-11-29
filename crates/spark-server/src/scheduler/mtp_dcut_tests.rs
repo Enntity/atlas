@@ -93,10 +93,14 @@ fn chunk_ranges_seq_cap_derives_from_the_row_budget() {
     assert_eq!(chunk_ranges(&[4; 33]), vec![(0, 32), (32, 33)]);
     // rows=2: 128/2 = 64 rows' worth, but 32 sequences a verify.
     assert_eq!(chunk_ranges(&[2; 65]), vec![(0, 32), (32, 64), (64, 65)]);
-    // rows=8 (DFlash2 γ=8): the job-376 C=16 shape — 16 seqs = 128 rows
-    // hits the new budget dead on (was a 12+4 split at 96).
+    // rows=8 (DFlash2 γ=8): 16 and 17 seqs both fit inside the 1024-row budget;
+    // at 128-seq cap, 129 seqs split (128 + 1).
     assert_eq!(chunk_ranges(&[8; 16]), vec![(0, 16)]);
-    assert_eq!(chunk_ranges(&[8; 17]), vec![(0, 16), (16, 17)]);
+    assert_eq!(chunk_ranges(&[8; 17]), vec![(0, 17)]);
+    assert_eq!(
+        super::chunk_ranges_with_cap(&[8; 129], 128),
+        vec![(0, 128), (128, 129)]
+    );
     // rows=3 with 10 seqs (the old (0,8),(8,10) split): one chunk.
     assert_eq!(chunk_ranges(&[3; 10]), vec![(0, 10)]);
 }

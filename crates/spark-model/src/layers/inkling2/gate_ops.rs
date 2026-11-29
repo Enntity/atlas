@@ -66,9 +66,9 @@ pub(crate) struct MsgSources {
 }
 
 /// `inkling2_msg_gate_fused`'s dynamic shared memory on gb10 (INK_FG_SMEM):
-/// two stages of three gates' inputs and D tiles, z, the rows' mix weights
-/// and rms.
-const FUSED_SMEM: u32 = (2 * 3 * 16 * 72 * 2 + 2 * 3 * 64 * 72 * 2 + 3 * 16 * 72 * 2 + 16 * 4 * 9 * 4 + 3 * 16 * 2 * 4) as u32;
+/// one gate per CTA — two stages of inputs, four 64x72 weight tiles (D / F+G),
+/// z, one gate's mix weights and rms.
+const FUSED_SMEM: u32 = (2 * 16 * 72 * 2 + 4 * 64 * 72 * 2 + 16 * 72 * 2 + 16 * 9 * 4 + 16 * 2 * 4) as u32;
 
 /// Whether `rows` take `inkling2_msg_gate_fused`, which reads the rows' sums
 /// of squares from their producer (prefill rows: decode and verify rows keep
@@ -115,8 +115,9 @@ pub(crate) fn msg_gate(
         } else {
             Some(a.msg.context("inkling2: fused message gate without its messages' sources")?)
         };
+        let grid_y = if cfg!(atlas_scale) { 1 } else { n as u32 };
         let mut f = KernelLaunch::new(gpu, kernels.msg_gate_fused)
-            .grid([rows.div_ceil(FUSED_ROWS as u32), 1, 1])
+            .grid([rows.div_ceil(FUSED_ROWS as u32), grid_y, 1])
             .block([256, 1, 1])
             .shared_mem(if cfg!(atlas_scale) { 0 } else { FUSED_SMEM })
             .arg_ptr(a.h)

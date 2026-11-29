@@ -9,6 +9,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
 pub(crate) use super::attn_ops::*;
+pub(crate) use super::cascade_ops::*;
 pub(crate) use super::gate_ops::*;
 pub(crate) use super::moe_ops::*;
 
@@ -30,6 +31,7 @@ pub(crate) struct Inkling2Kernels {
     pub prefill_attn: KernelHandle,
     pub rel_bias_table: KernelHandle,
     pub flash_prefill: KernelHandle,
+    pub flash_prefix: KernelHandle,
     pub flash_decode: KernelHandle,
     pub flash_decode_m32: KernelHandle,
     pub sconv: KernelHandle,
@@ -98,6 +100,11 @@ impl Inkling2Kernels {
             prefill_attn: gpu.kernel("inkling2_prefill_attn", "inkling2_prefill_attn")?,
             rel_bias_table: gpu.kernel("inkling2_prefill_attn", "inkling2_rel_bias_table")?,
             flash_prefill: gpu.kernel("inkling2_flash_prefill", "inkling2_flash_prefill")?,
+            flash_prefix: crate::layers::try_kernel(
+                gpu,
+                "inkling2_flash_prefill",
+                "inkling2_flash_prefix",
+            ),
             flash_decode: crate::layers::try_kernel(
                 gpu,
                 "inkling2_flash_prefill",

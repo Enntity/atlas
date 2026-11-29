@@ -318,19 +318,10 @@ impl TransformerLayer for Inkling2Layer {
             }
             return self.forward(hidden, &batch, &bases, kv_cache, ctx, stream);
         }
-        for (s, &(first, rows)) in runs.iter().enumerate() {
-            self.verify_run(
-                hidden.offset(first * self.dims.hidden * 2),
-                rows,
-                &mut *seq_states[s],
-                kv_cache,
-                seq_lens[first],
-                &block_tables[first],
-                ctx,
-                stream,
-            )?;
-        }
-        Ok(())
+        anyhow::bail!(
+            "inkling2: decode_multi_seq_rows requires uniform rows_per_seq <= {MAX_VERIFY_ROWS} \
+             (got runs {runs:?}); caller must split ragged batches across all visits"
+        )
     }
 
     /// Bind the decode sequence's conv state into this visit's table before

@@ -88,10 +88,10 @@ impl Inkling2Layer {
             ops::attn_slots(d.max_rows, d.max_seqs),
         );
         let prefill = body == ops::AttnBody::Prefill;
-        // Plain decode at seqs >= MOE_GROUPED_MIN_ROWS already uses BF16 GEMM +
-        // W4A4/W8A8 MoE, so batched verify at that concurrency uses the same path
-        // and also takes the fused message-gate / block-res-norm kernels.
-        let exact_small = exact && seqs < ops::MOE_GROUPED_MIN_ROWS;
+        // Verify batches up to 4 sequences keep the bit-exact decode path (C1..C4
+        // greedy parity with plain decode); from 8 sequences up, wide verify uses
+        // the grouped W4A4/W8A8 MoE + BF16 GEMM + fused gate/norm fast path.
+        let exact_small = exact && seqs <= 4;
         let wide_fused = prefill || (!exact_small && n >= 16);
         let gated_inputs = v.pass > 0;
         let fused_gate = gated_inputs && wide_fused && ops::fused_takes(n, false, self.p.gate_rank, h);
@@ -158,29 +158,25 @@ impl Inkling2Layer {
                 },
                 stream,
             )?;
-            // q, k, v inputs gated by their messages in one pass; SWA layers fan
-            // their one input out to the three
             let row_elems = n * h;
+            let gate_out = if rebuilt_msgs { s.msg4 } else { res(0) };
             self.msg_gates(
-                gpu,
-                (n, wide_fused),
-                0..3,
+                gpu, (n, wide_fused), 0..3,
                 (res(0), if v.full { row_elems } else { 0 }),
-                (s.msg4, row_elems),
-                (res(0), row_elems),
-                (sq(SQ_RES3), sq(SQ_MSG4)),
-                msg(0),
-                stream,
+                (s.msg4, row_elems), (gate_out, row_elems),
+                (sq(SQ_RES3), sq(SQ_MSG4)), msg(0), stream,
             )?;
         }
         // input norms -> normed3, one launch; layer 0 reads x for all three
         if in_norm.is_none() {
-            let src_f32 = if has_res { res(0) } else { DevicePtr::NULL };
+            let src_f32 = match (gated_inputs && rebuilt_msgs, has_res) {
+                (true, _) => s.msg4,
+                (false, true) => res(0),
+                (false, false) => DevicePtr::NULL,
+            };
             let src_bf16 = if has_res { DevicePtr::NULL } else { x };
             let in_plane = if has_res { n * h } else { 0 };
-            gm.rmsnorms(
-                gpu, n, src_f32, src_bf16, in_plane, &ws, normed(0), h, p.eps, stream,
-            )?;
+            gm.rmsnorms(gpu, n, src_f32, src_bf16, in_plane, &ws, normed(0), h, p.eps, stream)?;
         }
         self.project(gpu, n, exact_small, stream)?;
 
@@ -307,7 +303,7 @@ impl Inkling2Layer {
                 stream,
             )?
         } else if self.try_flash_decode(
-            gpu, seqs, batch.rows_per_seq, exact_small, k_pool, v_pool, kv_table, &meta, bs, stream,
+            gpu, batch, exact_small, ctx.graph_capture, k_pool, v_pool, kv_table, &meta, bs, stream,
         )? {
             true
         } else {
@@ -448,7 +444,7 @@ impl Inkling2Layer {
             p.route_scale,
             stream,
         )?;
-        self.routed_experts(gpu, n, seqs, exact, stream)?;
+        self.routed_experts(gpu, n, seqs, exact, prefill, stream)?;
         self.journal_inputs(gpu, batch, jtable, [s.moe_out], 3, stream)?;
         self.conv(
             gpu,

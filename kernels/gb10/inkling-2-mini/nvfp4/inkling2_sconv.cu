@@ -142,8 +142,8 @@ extern "C" __global__ void inkling2_sconv_rewind(
 }
 
 // Batched verify journal save: copies pre-verify conv states[s] -> journals[s]
-// for all `num_seqs` sequences in one launch (replaces 64x48 = 3,072 D2D memcpys).
-// grid (ceil(conv_f32s / 256), num_seqs, 1), block 256.
+// for all `num_seqs` sequences in one launch (vectorized float4 when aligned).
+// grid (ceil(conv_f32s / 1024), num_seqs, 1), block 256.
 extern "C" __global__ void inkling2_journal_save_batch(
     float* const* __restrict__ states,
     float* const* __restrict__ journals,
@@ -151,16 +151,23 @@ extern "C" __global__ void inkling2_journal_save_batch(
     const unsigned int num_seqs
 ) {
     atlas_pdl_enter();
-    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int s = blockIdx.y;
-    if (s >= num_seqs || i >= conv_f32s) return;
-    journals[s][i] = states[s][i];
+    if (s >= num_seqs) return;
+    const unsigned int base = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+    if (base >= conv_f32s) return;
+    float* dst = journals[s];
+    const float* src = states[s];
+    if (base + 4u <= conv_f32s && ((((unsigned long long)src | (unsigned long long)dst) & 15ull) == 0ull)) {
+        *(float4*)(dst + base) = *(const float4*)(src + base);
+    } else {
+        for (unsigned int i = base; i < min(base + 4u, conv_f32s); i++) dst[i] = src[i];
+    }
 }
 
 // Batched verify journal inputs: copies rows_per_seq * channels BF16 inputs per
 // sequence from contiguous `x` into `journals[s] + dst_byte_off` in one launch
-// (replaces 64x48x4 = 12,288 D2D memcpys).
-// grid (ceil(elems / 256), num_seqs, 1), block 256.
+// (vectorized uint4 = 8 BF16/thread when 16-byte aligned).
+// grid (ceil(elems / 2048), num_seqs, 1), block 256.
 extern "C" __global__ void inkling2_journal_inputs_batch(
     const __nv_bfloat16* __restrict__ x,
     unsigned char* const* __restrict__ journals,
@@ -169,11 +176,17 @@ extern "C" __global__ void inkling2_journal_inputs_batch(
     const unsigned int num_seqs
 ) {
     atlas_pdl_enter();
-    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int s = blockIdx.y;
-    if (s >= num_seqs || i >= elems_per_seq) return;
-    __nv_bfloat16* dst = (__nv_bfloat16*)(journals[s] + dst_byte_off);
-    dst[i] = x[(unsigned long long)s * elems_per_seq + i];
+    if (s >= num_seqs) return;
+    const unsigned int base = (blockIdx.x * blockDim.x + threadIdx.x) * 8u;
+    if (base >= elems_per_seq) return;
+    const __nv_bfloat16* src = x + (unsigned long long)s * elems_per_seq + base;
+    __nv_bfloat16* dst = (__nv_bfloat16*)(journals[s] + dst_byte_off) + base;
+    if (base + 8u <= elems_per_seq && ((((unsigned long long)src | (unsigned long long)dst) & 15ull) == 0ull)) {
+        *(uint4*)dst = *(const uint4*)src;
+    } else {
+        for (unsigned int i = 0; i < min(8u, elems_per_seq - base); i++) dst[i] = src[i];
+    }
 }
 
 // Batched verify rollback for all `num_seqs` sequences x all 4 convs in ONE launch:

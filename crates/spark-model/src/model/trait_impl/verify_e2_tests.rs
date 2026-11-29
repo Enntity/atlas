@@ -221,12 +221,16 @@ fn meta_gap_offsets_are_derived_and_non_overlapping() {
     assert_eq!(META_SLOT_OFF, META_SEQ_SLOT_OFF + cap * 4);
     assert_eq!(META_SEQ_LEN_OFF, META_SLOT_OFF + cap * 8);
     assert_eq!(META_BT_OFF, META_SEQ_LEN_OFF + cap * 4);
-    // Concrete 128-row layout: [0,512) | [512,1024) | [1024,2048) |
-    // [2048,2560) | bt at +2560.
+    // Concrete 1024-row layout: [0,4096) | [4096,8192) | [8192,16384) |
+    // [16384,20480) | bt at +20480.
     assert_eq!(META_SEQ_SLOT_OFF, 512);
     assert_eq!(META_SLOT_OFF, 1024);
     assert_eq!(META_SEQ_LEN_OFF, 2048);
     assert_eq!(META_BT_OFF, 2560);
+    assert_eq!(
+        super::verify_meta_offsets(super::INKLING2_VERIFY_ROW_CAP),
+        (4096, 8192, 16384, 20480)
+    );
     // u32/i64 alignment everywhere a pointer is taken.
     for off in [
         META_SEQ_SLOT_OFF,
@@ -236,4 +240,13 @@ fn meta_gap_offsets_are_derived_and_non_overlapping() {
     ] {
         assert_eq!(off % 8, 0, "meta gap at +{off} not 8-aligned");
     }
+}
+
+#[test]
+fn contiguous_k_runs_splits_ragged_and_keeps_uniform() {
+    use super::contiguous_k_runs;
+    assert_eq!(contiguous_k_runs(&[]), vec![]);
+    assert_eq!(contiguous_k_runs(&[4, 4, 4, 4]), vec![(0, 4)]);
+    assert_eq!(contiguous_k_runs(&[4, 4, 3, 2]), vec![(0, 2), (2, 3), (3, 4)]);
+    assert_eq!(contiguous_k_runs(&[4, 3, 4, 2]), vec![(0, 1), (1, 2), (2, 3), (3, 4)]);
 }

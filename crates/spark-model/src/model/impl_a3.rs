@@ -114,6 +114,25 @@ impl TransformerModel {
                 )?;
                 return Ok(true);
             }
+            if num_tokens > 64 && ldb.is_multiple_of(16) && self.w4a16_gemm_t_m128_kernel.0 != 0 {
+                spark_runtime::kernel_args::KernelLaunch::new(
+                    self.gpu.as_ref(),
+                    self.w4a16_gemm_t_m128_kernel,
+                )
+                .grid([v.div_ceil(128), num_tokens.div_ceil(128), 1])
+                .block([128, 1, 1])
+                .arg_ptr(hidden)
+                .arg_ptr(nvfp4_t.weight)
+                .arg_ptr(nvfp4_t.weight_scale)
+                .arg_f32(nvfp4_t.weight_scale_2)
+                .arg_ptr(logits)
+                .arg_u32(num_tokens)
+                .arg_u32(v)
+                .arg_u32(h)
+                .arg_u32(ldb)
+                .launch(stream)?;
+                return Ok(true);
+            }
             if self.w4a16_gemm_t_kernel.0 != 0 {
                 ops::w4a16_gemm_n128_ldb(
                     self.gpu.as_ref(),
@@ -345,7 +364,8 @@ impl TransformerModel {
                 h,
                 stream,
             )?;
-        } else if (9..=super::trait_impl::verify_e2::VERIFY_ROW_CAP as u32).contains(&num_tokens)
+        } else if (9..=super::trait_impl::verify_e2::verify_row_cap(&self.config) as u32)
+            .contains(&num_tokens)
             && lmhead_batched_wide_enabled()
             && self.lm_head_batched_wide(hidden, num_tokens, logits, stream)?
         {
