@@ -917,7 +917,7 @@ __device__ __forceinline__ void df2_batch_merge_topk(
 
 // Per-sequence body for the batched entries: one 1024-thread CTA owns every
 // row of one sequence. Vectorized 16-byte logit scan; under DF2_SEL_CONF also
-// writes per-row log-softmax confidence at out_tokens[conf_gamma + row].
+// writes per-row log-softmax confidence at out_tokens[gamma + row].
 __device__ __forceinline__ void df2_batch_selector_body(
     const __nv_bfloat16* __restrict__ logits,
     const __nv_bfloat16* __restrict__ projected_hidden,
@@ -926,7 +926,6 @@ __device__ __forceinline__ void df2_batch_selector_body(
     unsigned int* __restrict__ out_tokens,
     unsigned int last_token,
     unsigned int gamma,
-    unsigned int conf_gamma,
     unsigned int vocab_size,
     unsigned int rank,
     unsigned int top_k
@@ -1053,7 +1052,7 @@ __device__ __forceinline__ void df2_batch_selector_body(
             if (tid == 0) {
                 out_tokens[0] = s_final_i[0];
 #ifdef DF2_SEL_CONF
-                reinterpret_cast<float*>(out_tokens)[conf_gamma] = 0.0f;
+                reinterpret_cast<float*>(out_tokens)[gamma] = 0.0f;
 #endif
             }
             __syncthreads();
@@ -1103,7 +1102,7 @@ __device__ __forceinline__ void df2_batch_selector_body(
             for (unsigned int c = 0; c < top_k; c++) {
                 mass += expf(s_score[c] - best_score);
             }
-            reinterpret_cast<float*>(out_tokens)[conf_gamma + row] = -logf(mass);
+            reinterpret_cast<float*>(out_tokens)[gamma + row] = -logf(mass);
 #endif
         }
         __syncthreads();
@@ -1132,7 +1131,6 @@ extern "C" __global__ void dflash2_candidate_selector_batched(
         succ_codebook,
         out_tokens + (unsigned long long)s * (unsigned long long)gamma,
         last_tokens[s],
-        gamma,
         gamma,
         vocab_size,
         rank,
