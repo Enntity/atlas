@@ -112,12 +112,13 @@ __device__ __forceinline__ void w4_tile(
     static_assert(!MX8 || W4_BK == 128, "MX8: 64-byte stages");
     const unsigned int steps = K / (MX8 ? W4_ROW : W4_BK);   // a stage: W4_ROW bytes of a row
     const unsigned int kh = MX8 ? K : K / 2, ks = MX8 ? K / 32 : K / 16;   // bytes a row
+    const unsigned int a_rows_pad = min((unsigned int)W4_BM, (rows_left + 15u) & ~15u);
 
     auto issue = [&](unsigned int s, unsigned int buf) {
         if (s < steps) {
             const unsigned int kb = s * W4_ROW;   // byte offset of the stage in a row
             #pragma unroll
-            for (unsigned int i = tid; i < W4_BM * W4_CHUNKS; i += 256) {
+            for (unsigned int i = tid; i < a_rows_pad * W4_CHUNKS; i += 256) {
                 const unsigned int r = i / W4_CHUNKS, j = i % W4_CHUNKS;
                 const bool valid = r < rows_left;
                 const unsigned char* src = A + (size_t)(valid ? sm.tok[r] : 0) * kh + kb + 16 * j;
@@ -134,8 +135,10 @@ __device__ __forceinline__ void w4_tile(
             constexpr unsigned int SN = MX8 ? 4 : W4_SROW;
             if (!MX8 || s % 2 == 0) {
                 if (tid < W4_BM) {
-                    const bool valid = tid < rows_left;
-                    w4_cps<SN>(&sm.as[sb][tid][0], As + (size_t)(valid ? sm.tok[tid] : 0) * ks + so, valid);
+                    if (tid < a_rows_pad) {
+                        const bool valid = tid < rows_left;
+                        w4_cps<SN>(&sm.as[sb][tid][0], As + (size_t)(valid ? sm.tok[tid] : 0) * ks + so, valid);
+                    }
                 } else {
                     const unsigned int col = tid - W4_BM;
                     const unsigned char* src = col < 64 ? S0 + (size_t)(n0 + col) * ks : S1 + (size_t)(n1 + col - 64) * ks;
@@ -175,6 +178,7 @@ __device__ __forceinline__ void w4_tile(
             }
             #pragma unroll
             for (unsigned int mt = 0; mt < 4; ++mt) {
+                if (wm * 64 + mt * 16 >= rows_left) break;
                 const unsigned int ra = wm * 64 + mt * 16 + q;
                 // A: rows 0-7 / 8-15 of the m16 tile, chunks j0 then j1 (lanes 8m ..: rows
                 // 8 (m % 2) .., chunk m / 2) -> a0 (q, j0), a1 (q + 8, j0), a2 (q, j1), a3 (q + 8, j1)

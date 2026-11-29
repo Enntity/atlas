@@ -4,9 +4,62 @@
 
 use super::*;
 
+/// Try to commit aux verify state for the entire uniform-`k` batch in one shot.
+pub(super) fn try_commit_batch_aux(
+    model: &dyn Model,
+    batch: &mut [&mut ActiveSeq],
+    ks: &[usize],
+    drafts_per_seq: &[Vec<u32>],
+    verifieds: &[Vec<u32>],
+) -> std::result::Result<bool, anyhow::Error> {
+    let Some(k_verify) = ks.first().copied().filter(|&k0| ks.iter().all(|&k| k == k0)) else {
+        return Ok(false);
+    };
+    let total_accepts: Vec<usize> = drafts_per_seq
+        .iter()
+        .zip(verifieds.iter())
+        .map(|(drafts, verified)| {
+            let mut n = 0usize;
+            for i in 0..drafts.len() {
+                if i + 1 >= verified.len() || drafts[i] != verified[i] {
+                    break;
+                }
+                n += 1;
+            }
+            n + 1
+        })
+        .collect();
+    let mut seq_refs: Vec<&mut spark_model::traits::SequenceState> =
+        batch.iter_mut().map(|a| &mut a.seq).collect();
+    model.commit_accepted_prefix_batch(&mut seq_refs, &total_accepts, k_verify)
+}
+
 /// Shared DSpark accept / emit / UNIFIED_CTX / re-propose. `seq` has already
 /// been advanced by `drafts.len()+1` (same contract as `decode_verify_dflash`).
+#[cfg(test)]
 pub(in crate::scheduler) fn apply_dflash_accept(
+    model: &dyn Model,
+    a: &mut ActiveSeq,
+    sched: &crate::scheduler::sched_ctx::SchedCtx,
+    drafts: &[u32],
+    verified: &[u32],
+    num_drafts: usize,
+    dflash_verify_raw_argmax: bool,
+) {
+    apply_dflash_accept_with_commit(
+        model,
+        a,
+        sched,
+        drafts,
+        verified,
+        num_drafts,
+        dflash_verify_raw_argmax,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_dflash_accept_with_commit(
     model: &dyn Model,
     a: &mut ActiveSeq,
     sched: &crate::scheduler::sched_ctx::SchedCtx,
@@ -14,6 +67,7 @@ pub(in crate::scheduler) fn apply_dflash_accept(
     verified: &[u32],
     _num_drafts: usize,
     _dflash_verify_raw_argmax: bool,
+    aux_committed: bool,
 ) {
     let mut num_accepted = 0usize;
     for i in 0..drafts.len() {
@@ -25,6 +79,18 @@ pub(in crate::scheduler) fn apply_dflash_accept(
         } else {
             break;
         }
+    }
+    if !drafts.is_empty() {
+        crate::scheduler::mtp_accept_debug::record(
+            1,
+            drafts.len(),
+            drafts.first() == verified.first(),
+            num_accepted,
+        );
+        crate::metrics::SPEC_DECODE_NUM_DRAFTS.inc();
+        crate::metrics::SPEC_DECODE_NUM_DRAFT_TOKENS.inc_by(drafts.len() as u64);
+        crate::metrics::SPEC_DECODE_NUM_ACCEPTED_TOKENS
+            .inc_by(num_accepted.min(drafts.len()) as u64);
     }
     if crate::scheduler::adaptive_spec::judges_block(drafts.len()) {
         crate::scheduler::adaptive_spec::record_verify(a, num_accepted, drafts.len(), sched);
@@ -54,7 +120,9 @@ pub(in crate::scheduler) fn apply_dflash_accept(
     // finishes the sequence returns, and finish caches the committed state.
     let k_verify = drafts.len() + 1;
     let total_accepted = num_accepted + 1;
-    if let Err(e) = model.commit_accepted_prefix(&mut a.seq, total_accepted, k_verify) {
+    if !aux_committed
+        && let Err(e) = model.commit_accepted_prefix(&mut a.seq, total_accepted, k_verify)
+    {
         tracing::error!("commit_accepted_prefix (dflash batched): {e:#}");
         a.engine_error = Some(format!("{e:#}"));
         a.finished = true;

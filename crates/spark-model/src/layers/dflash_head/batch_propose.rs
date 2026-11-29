@@ -22,19 +22,11 @@ impl BlockDiffusionDraftHead {
     /// an Err to the scheduler.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn propose_batch_staged_dispatch(
-        &self,
-        last_tokens: &[u32],
-        target_hiddens: &[DevicePtr],
-        positions: &[usize],
-        num_drafts: usize,
-        states: &mut [&mut dyn crate::speculative::ProposerState],
-        expected_owners: &[SequenceGeneration],
-        native_authoritative: bool,
-        generic_auth: bool,
-        parity_oracle: Option<Vec<Vec<u32>>>,
-        parity_hidden_oracle: Option<Vec<u8>>,
-        ctx: &crate::layer::ForwardContext,
-        stream: u64,
+        &self, last_tokens: &[u32], target_hiddens: &[DevicePtr], positions: &[usize],
+        num_drafts: usize, states: &mut [&mut dyn crate::speculative::ProposerState],
+        expected_owners: &[SequenceGeneration], native_authoritative: bool, generic_auth: bool,
+        parity_oracle: Option<Vec<Vec<u32>>>, parity_hidden_oracle: Option<Vec<u8>>,
+        ctx: &crate::layer::ForwardContext, stream: u64,
         grammar_bitmasks: Option<&[Option<Vec<i32>>]>,
         batch_split: Option<(&super::rank_split::RankSplit, &dyn spark_comm::CommBackend)>,
     ) -> Result<Option<Vec<Vec<u32>>>> {
@@ -153,13 +145,11 @@ impl BlockDiffusionDraftHead {
             .iter()
             .flat_map(|token| token.to_le_bytes())
             .collect();
-        ctx.gpu.copy_h2d(&query_bytes, self.batch_query_ids_dev)?;
-        ctx.gpu.copy_h2d(&position_bytes, self.batch_position_ids)?;
-        ctx.gpu
-            .copy_h2d(&last_token_bytes, self.batch_markov_prev)?;
-        // min_tokens: leading draft depths the selector walk may not end on.
+        ctx.gpu.copy_h2d_async(&query_bytes, self.batch_query_ids_dev, stream)?;
+        ctx.gpu.copy_h2d_async(&position_bytes, self.batch_position_ids, stream)?;
+        ctx.gpu.copy_h2d_async(&last_token_bytes, self.batch_markov_prev, stream)?;
         let ban_depth_bytes: Vec<u8> = ban_depths.iter().flat_map(|d| d.to_le_bytes()).collect();
-        ctx.gpu.copy_h2d(&ban_depth_bytes, self.batch_ban_depth())?;
+        ctx.gpu.copy_h2d_async(&ban_depth_bytes, self.batch_ban_depth(), stream)?;
         let ptr_bytes: Vec<u8> = block_table_ptrs
             .iter()
             .flat_map(|pointer| pointer.to_le_bytes())
@@ -198,17 +188,13 @@ impl BlockDiffusionDraftHead {
             attention_args.extend_from_slice(&q_offset.to_le_bytes());
             attention_args.extend_from_slice(&q_rope_pos.to_le_bytes());
         }
-        ctx.gpu.copy_h2d(&ptr_bytes, self.batch_block_table_ptrs)?;
-        ctx.gpu.copy_h2d(&cu_bytes, self.batch_cu_seqlens)?;
-        ctx.gpu.copy_h2d(&kv_bytes, self.batch_kv_lens)?;
-        ctx.gpu
-            .copy_h2d(&attention_args, self.batch_attention_args)?;
+        ctx.gpu.copy_h2d_async(&ptr_bytes, self.batch_block_table_ptrs, stream)?;
+        ctx.gpu.copy_h2d_async(&cu_bytes, self.batch_cu_seqlens, stream)?;
+        ctx.gpu.copy_h2d_async(&kv_bytes, self.batch_kv_lens, stream)?;
+        ctx.gpu.copy_h2d_async(&attention_args, self.batch_attention_args, stream)?;
         if batch_slots_ready {
-            let slot_bytes: Vec<u8> = batch_slot_mapping
-                .iter()
-                .flat_map(|slot| slot.to_le_bytes())
-                .collect();
-            ctx.gpu.copy_h2d(&slot_bytes, self.batch_slot_mapping)?;
+            let slot_bytes: Vec<u8> = batch_slot_mapping.iter().flat_map(|s| s.to_le_bytes()).collect();
+            ctx.gpu.copy_h2d_async(&slot_bytes, self.batch_slot_mapping, stream)?;
         }
         crate::layers::ops::batched_embed(
             ctx.gpu,
@@ -231,10 +217,11 @@ impl BlockDiffusionDraftHead {
             let max_kv_len =
                 u32::try_from(batch_kv_lens.iter().copied().max().unwrap_or(self.gamma))
                     .map_err(|_| anyhow::anyhow!("DFlash batched KV length exceeds u32"))?;
-            // Generic DFlash2 has no attention sinks and uses the same
-            // per-sequence indirect attention kernel as the serial Option-B
-            // path; the Lightning product keeps the batched-sink kernel.
-            let (serial_tables, serial_args) = if native_authoritative {
+            // Use the single-launch batched paged-attention kernel whenever
+            // available for n >= 2 (honoring `self.attn_causal()` and NULL sinks).
+            let (serial_tables, serial_args) = if native_authoritative
+                || (n >= 2 && self.kernels.prefill_attn_dflash_bf16_batched_sink.0 != 0)
+            {
                 (None, None)
             } else {
                 (
@@ -311,6 +298,22 @@ impl BlockDiffusionDraftHead {
                 anyhow::ensure!(!walked, "Inkling 2 DSpark has no rank-split batch");
                 let inputs = (batch_rows, n, num_drafts);
                 self.inkling_batch_head_tail(inputs, grammar_bitmasks, ctx, stream)?;
+            } else if self.candidate_selector.is_some()
+                && !walked
+                && n >= 2
+                && !self.startup.native_batch_authoritative
+                && (num_drafts + 1) < self.gamma
+                && !grammar_bitmasks.is_some_and(|m| m.iter().any(|e| e.is_some()))
+            {
+                self.run_compacted_dflash2_tail(
+                    batch_rows,
+                    batch_size,
+                    num_drafts,
+                    last_tokens,
+                    ban_depths.iter().any(|&depth| depth > 0),
+                    ctx,
+                    stream,
+                )?;
             } else {
                 if !walked {
                     self.run_batched_tail_base(batch_rows, ctx, stream)?;

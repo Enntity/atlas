@@ -253,6 +253,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) inkling2_moe_fused_gate_up_
 #pragma unroll
             for (unsigned int mt = 0; mt < 4; ++mt) {
                 const unsigned int lr = wm * 64 + mt * 16 + qr + 8 * h;
+                if (lr >= rows_left) continue;
                 const float rs = __fmul_rn(a_outer[sm.tok[lr]], g);
 #pragma unroll
                 for (unsigned int j = 0; j < 4; ++j) {
@@ -266,10 +267,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) inkling2_moe_fused_gate_up_
         {
             const unsigned int r = tid >> 1, half = tid & 1u;
             float m = 0.0f;
+            if (r < rows_left) {
 #pragma unroll
-            for (unsigned int i = 0; i < 32; i++) m = fmaxf(m, fabsf(__bfloat162float(sw[r][32 * half + i])));
+                for (unsigned int i = 0; i < 32; i++) m = fmaxf(m, fabsf(__bfloat162float(sw[r][32 * half + i])));
+            }
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
-            if (half == 0) partial[((unsigned long long)rt * nx + n0 / 128) * 128 + r] = m;
+            if (half == 0 && r < rows_left) partial[((unsigned long long)rt * nx + n0 / 128) * 128 + r] = m;
         }
         __syncthreads();
         if (tid == 0) {
@@ -279,11 +282,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) inkling2_moe_fused_gate_up_
             __threadfence();
         }
         __syncthreads();
-        if (tid < 128) {
+        if (tid < rows_left) {
             float amax = 0.0f;
             for (unsigned int x = 0; x < nx; x++) amax = fmaxf(amax, __ldcg(&partial[((unsigned long long)rt * nx + x) * 128 + tid]));
             rinfo[tid] = ink_fp4_row(amax);
-            if (n0 == 0 && tid < rows_left) outer[m_start + m0 + tid] = rinfo[tid].outer;
+            if (n0 == 0) outer[m_start + m0 + tid] = rinfo[tid].outer;
         }
         __syncthreads();
 #pragma unroll
@@ -336,6 +339,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) inkling2_moe_fused_gate_up_
 #pragma unroll
         for (unsigned int mt = 0; mt < 4; ++mt) {
             const unsigned int lr = wm * 64 + mt * 16 + qr + 8 * h;
+            if (lr >= rows_left) continue;
 #pragma unroll
             for (unsigned int j = 0; j < 4; ++j) {
                 const float* a = acc[mt * 4 + j];

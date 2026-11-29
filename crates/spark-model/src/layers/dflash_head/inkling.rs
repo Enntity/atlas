@@ -294,6 +294,21 @@ impl BlockDiffusionDraftHead {
             .inkling
             .as_ref()
             .context("Inkling 2 DSpark lane scratch")?;
+        self.inkling_ctx_kv_project_into(ink, gpu, src, n, fc_dst, fused_dst, sc.kv_tmp, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkling_ctx_kv_project_into(
+        &self,
+        ink: &InklingDspark,
+        gpu: &dyn GpuBackend,
+        src: DevicePtr,
+        n: u32,
+        fc_dst: DevicePtr,
+        fused_dst: DevicePtr,
+        kv_tmp: DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
         let h = self.hidden_size as u32;
         let kv2 = 2 * self.num_kv_heads * self.head_dim;
         let bf16 = 2usize;
@@ -309,18 +324,30 @@ impl BlockDiffusionDraftHead {
                 fc_dst,
                 stream,
             )?;
-            self.drafter_dense_gemm(
-                gpu,
-                fc_dst,
-                &ink.w.kv_proj_ctx[l],
-                sc.kv_tmp,
-                n,
-                kv2 as u32,
-                h,
-                stream,
-            )?;
+            if n >= 16 {
+                ops::bf16_gemm(
+                    fc_dst,
+                    ink.w.kv_proj_ctx[l].weight.0,
+                    kv_tmp,
+                    n,
+                    kv2 as u32,
+                    h,
+                    stream,
+                )?;
+            } else {
+                self.drafter_dense_gemm(
+                    gpu,
+                    fc_dst,
+                    &ink.w.kv_proj_ctx[l],
+                    kv_tmp,
+                    n,
+                    kv2 as u32,
+                    h,
+                    stream,
+                )?;
+            }
             gpu.copy_d2d_2d_async(
-                sc.kv_tmp,
+                kv_tmp,
                 kv2 * bf16,
                 fused_dst.offset(l * kv2 * bf16),
                 self.num_layers * kv2 * bf16,

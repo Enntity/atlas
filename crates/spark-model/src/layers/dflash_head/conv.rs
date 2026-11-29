@@ -115,6 +115,82 @@ impl Dflash2Conv {
         )
     }
 
+    /// The input-side conv of `batch_size` contiguous `gamma`-row blocks in one
+    /// launch (`grid.y = batch_size`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_input_batched(
+        &self,
+        gpu: &dyn GpuBackend,
+        conv_kernel: Option<KernelHandle>,
+        input_buf: DevicePtr,
+        delta_buf: DevicePtr,
+        out_buf: DevicePtr,
+        batch_size: u32,
+        gamma: u32,
+        stream: u64,
+    ) -> Result<()> {
+        if let Some(k) = conv_kernel {
+            let h = self.hidden_size as u32;
+            let total_elems = gamma * h;
+            let block_size = 256u32;
+            let grid_size = total_elems.div_ceil(block_size);
+            KernelLaunch::new(gpu, k)
+                .grid([grid_size, batch_size, 1])
+                .block([block_size, 1, 1])
+                .arg_ptr(out_buf)
+                .arg_ptr(input_buf)
+                .arg_ptr(delta_buf)
+                .arg_ptr(self.base_kernel.weight)
+                .arg_u32(gamma)
+                .arg_u32(h)
+                .arg_u32(self.group_size as u32)
+                .arg_u32(self.num_groups as u32)
+                .arg_u32(self.kernel_size as u32)
+                .launch(stream)?;
+        }
+        Ok(())
+    }
+
+    /// The output-side conv of `batch_size` contiguous `gamma`-row blocks in one
+    /// launch (`grid.y = batch_size`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_batched(
+        &self,
+        gpu: &dyn GpuBackend,
+        conv_kernel: Option<KernelHandle>,
+        sublayer_out: DevicePtr,
+        output_delta: DevicePtr,
+        out_buf: DevicePtr,
+        batch_size: u32,
+        gamma: u32,
+        stream: u64,
+    ) -> Result<()> {
+        if let Some(k) = conv_kernel {
+            let h = self.hidden_size as u32;
+            let output_base_kernel = self
+                .base_kernel
+                .weight
+                .offset(self.kernel_size * self.hidden_size * 2);
+            let total_elems = gamma * h;
+            let block_size = 256u32;
+            let grid_size = total_elems.div_ceil(block_size);
+            KernelLaunch::new(gpu, k)
+                .grid([grid_size, batch_size, 1])
+                .block([block_size, 1, 1])
+                .arg_ptr(out_buf)
+                .arg_ptr(sublayer_out)
+                .arg_ptr(output_delta)
+                .arg_ptr(output_base_kernel)
+                .arg_u32(gamma)
+                .arg_u32(h)
+                .arg_u32(self.group_size as u32)
+                .arg_u32(self.num_groups as u32)
+                .arg_u32(self.kernel_size as u32)
+                .launch(stream)?;
+        }
+        Ok(())
+    }
+
     /// The input-side conv of one `gamma`-row block whose coefficients
     /// [`Self::project_deltas`] already wrote to `delta_buf`. Returns the
     /// output-side coefficients for [`Self::finish`].

@@ -66,6 +66,58 @@ impl TransformerModel {
                 ks.len()
             );
         }
+        // Single-launch vectorized scatter for Inkling 2 batched verify: replaces
+        // sum(ks) separate cuMemcpyDtoDAsync calls per capture layer with one kernel.
+        if ks.len() >= 2
+            && self.config.hc_mult <= 1
+            && self.config.model_type == "inkling2_loop"
+            && crate::layers::glm_sp::capture_source().is_none()
+            && std::env::var("ATLAS_DFLASH_CAPTURE_TRACE").as_deref() != Ok("1")
+        {
+            static SCATTER: std::sync::OnceLock<spark_runtime::gpu::KernelHandle> =
+                std::sync::OnceLock::new();
+            let kernel = *SCATTER.get_or_init(|| {
+                crate::layers::try_kernel(
+                    self.gpu.as_ref(),
+                    "inkling2_misc",
+                    "inkling2_dflash_capture_scatter",
+                )
+            });
+            let mut contiguous = true;
+            let mut expected = 0usize;
+            for (i, &k) in ks.iter().enumerate() {
+                let region = slots.map(|s| s[i]).unwrap_or(i);
+                anyhow::ensure!(
+                    region < nseq,
+                    "DFlash batched capture owner slot {region} exceeds capacity {nseq}"
+                );
+                if off[i] != expected || k > kmax {
+                    contiguous = false;
+                }
+                expected += k;
+            }
+            if kernel.0 != 0 && contiguous && expected > 0 {
+                let mut dst_rows = Vec::with_capacity(expected * 4);
+                for (i, &k) in ks.iter().enumerate() {
+                    let region = slots.map(|s| s[i]).unwrap_or(i);
+                    for t in 0..k {
+                        dst_rows.extend(((region * kmax + t) as u32).to_le_bytes());
+                    }
+                }
+                let rows_dev = self.buffers.norm_output();
+                self.gpu.copy_h2d_async(&dst_rows, rows_dev, stream)?;
+                return spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), kernel)
+                    .grid([expected as u32, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(self.buffers.hidden_states())
+                    .arg_ptr(dst)
+                    .arg_ptr(rows_dev)
+                    .arg_u32(h as u32)
+                    .arg_u32((ctx_slot_bytes / bf16) as u32)
+                    .arg_u32((slot * h) as u32)
+                    .launch(stream);
+            }
+        }
         for (i, &k) in ks.iter().enumerate() {
             let region = slots.map(|s| s[i]).unwrap_or(i);
             anyhow::ensure!(

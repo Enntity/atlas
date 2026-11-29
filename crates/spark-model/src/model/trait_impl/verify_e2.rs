@@ -40,7 +40,7 @@ pub(super) const VERIFY_BATCHED_GRAPH_CAP: usize = 32;
 /// at `VERIFY_WY_TABLE_SEQS` = 32 — this cap widens ROWS (depth at width),
 /// not width. The scheduler-side `VERIFY_ROW_BUDGET` (`mtp_dcut.rs`) mirrors
 /// this bound — keep them in lock-step.
-pub(in crate::model) const VERIFY_ROW_CAP: usize = 128;
+pub(in crate::model) const VERIFY_ROW_CAP: usize = 512;
 
 /// Meta-gap byte offsets for the wide batched-verify overlay
 /// (`verify_e.rs`), derived from [`VERIFY_ROW_CAP`]: positions u32 at +0,

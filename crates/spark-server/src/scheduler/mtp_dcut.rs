@@ -59,7 +59,7 @@ const BUCKETS: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
 /// behavior-neutral for every shape that already fit: row totals ≤ 96
 /// chunk and prune identically — only shapes with 97..=128 rows (32:2's
 /// 96 still one chunk) or DFlash γ=8 at n≥12 change.
-pub(super) const VERIFY_ROW_BUDGET: usize = 128;
+pub(super) const VERIFY_ROW_BUDGET: usize = 512;
 
 /// Widest verify batch (SEQUENCES, not rows) D-Cut may prune —
 /// the D-Cut-at-depth policy. Value-parsed from `ATLAS_MTP_DCUT_MAX_SEQS`
@@ -359,15 +359,15 @@ pub(super) fn assign(
 /// widest row count is the chunk's first element and the cap never changes
 /// mid-chunk.
 pub(super) fn chunk_ranges(ks: &[usize]) -> Vec<(usize, usize)> {
+    chunk_ranges_with_cap(ks, spark_model::layer::VERIFY_WY_TABLE_SEQS)
+}
+
+pub(super) fn chunk_ranges_with_cap(ks: &[usize], max_seqs: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut lo = 0usize;
+    let max_seqs = max_seqs.max(1);
     while lo < ks.len() {
-        // Derived, not hardcoded: rows <= 8 (the exact lane's deep windows,
-        // `mtp_deep_depth`; 4 elsewhere), so the division is >= 16.
-        // Also at most the sequences one batched verify takes
-        // (`can_batch_verify`): past that a chunk would verify one by one.
-        let seq_cap =
-            (VERIFY_ROW_BUDGET / ks[lo].max(1)).min(spark_model::layer::VERIFY_WY_TABLE_SEQS);
+        let seq_cap = (VERIFY_ROW_BUDGET / ks[lo].max(1)).min(max_seqs);
         let mut hi = lo;
         let mut r = 0usize;
         while hi < ks.len() && hi - lo < seq_cap && r + ks[hi] <= VERIFY_ROW_BUDGET {

@@ -185,12 +185,16 @@ impl Inkling2Layer {
         &self,
         gpu: &dyn GpuBackend,
         n: usize,
+        seqs: usize,
         exact: bool,
         stream: u64,
     ) -> Result<()> {
         let (s, w, d, p, h) = (&self.shared, &self.w, &self.dims, &self.p, self.dims.hidden);
         if n > 1 {
-            let grouped = !exact && n >= ops::MOE_GROUPED_MIN_ROWS;
+            // Plain decode at seqs >= MOE_GROUPED_MIN_ROWS already uses moe_prefill
+            // (W4A4/W8A8), so batched verify at that concurrency uses the same path.
+            let grouped =
+                n >= ops::MOE_GROUPED_MIN_ROWS && (!exact || seqs >= ops::MOE_GROUPED_MIN_ROWS);
             let args = ops::MoePrefill {
                 x: s.mlp_normed,
                 experts: if grouped {

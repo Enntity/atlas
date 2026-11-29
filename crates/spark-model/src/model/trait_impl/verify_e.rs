@@ -54,11 +54,20 @@ impl TransformerModel {
     /// [`Self::verify_batch_ks_ok`]: the MTP ladder range 2..=4 on the
     /// non-DFlash envelope, or the DFlash hidden-save geometry when a drafter
     /// is armed. Everything outside falls back to the per-seq loop.
+    pub(super) fn verify_batch_max_seqs_dispatch(&self) -> usize {
+        if self.config.num_ssm_layers() == 0 {
+            self.dflash_hidden_save_nseq
+                .max(crate::layer::VERIFY_WY_TABLE_SEQS)
+        } else {
+            crate::layer::VERIFY_WY_TABLE_SEQS
+        }
+    }
+
     pub(super) fn can_batch_verify_dispatch(&self, ks: &[usize]) -> bool {
         let n = ks.len();
         // One sequence only on the exact lane past its own 4-row verify
         // (`verify_batch_ks_ok`).
-        (1..=crate::layer::VERIFY_WY_TABLE_SEQS).contains(&n)
+        (1..=self.verify_batch_max_seqs_dispatch()).contains(&n)
             && self.verify_batch_ks_ok(ks)
             && ks.iter().sum::<usize>() <= super::verify_e2::VERIFY_ROW_CAP
             && (self.comm.is_none() || self.batched_verify_under_comm())
@@ -196,8 +205,26 @@ impl TransformerModel {
         let mut kv_cache = self.kv_cache.lock();
 
         // ── Phase 1: embed R tokens + allocate KV blocks ──
-        for (r, &t) in tokens.iter().enumerate() {
-            self.embed(t, hidden.offset(r * h * bf16), stream)?;
+        if tokens.len() >= 16 && self.ngram_embed.is_none() && self.batched_embed_kernel.0 != 0 {
+            self.validate_embedding_tokens(tokens)?;
+            let token_bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+            let tok_dev = self.buffers.norm_output();
+            self.gpu.copy_h2d_async(&token_bytes, tok_dev, stream)?;
+            crate::layers::ops::batched_embed(
+                self.gpu.as_ref(),
+                self.batched_embed_kernel,
+                tok_dev,
+                self.embed_tokens.weight,
+                hidden,
+                tokens.len() as u32,
+                h as u32,
+                stream,
+            )?;
+            self.scale_embeddings(hidden, tokens.len(), stream)?;
+        } else {
+            for (r, &t) in tokens.iter().enumerate() {
+                self.embed(t, hidden.offset(r * h * bf16), stream)?;
+            }
         }
 
         // ATLAS_QWEN4EXP_KV_LOOKAHEAD: one vote tops the batch up (`kv_lookahead`).
@@ -364,7 +391,16 @@ impl TransformerModel {
         // replay) re-uploads its own layout pre-dispatch, so verify_c2 /
         // decode_a2 keeping the narrow 32-row gaps is not a conflict. ──
         let meta_base = self.buffers.scratch().offset(32768);
-        let max_blocks = self.max_blocks_per_seq;
+        let max_blocks = if replay.is_some() || graph_key.is_some() {
+            self.max_blocks_per_seq
+        } else {
+            seqs.iter()
+                .map(|s| s.block_table.len())
+                .max()
+                .unwrap_or(1)
+                .max(1)
+                .min(self.max_blocks_per_seq as usize) as u32
+        };
         let mb = max_blocks as usize;
 
         let mut positions = [0u32; super::verify_e2::VERIFY_ROW_CAP];

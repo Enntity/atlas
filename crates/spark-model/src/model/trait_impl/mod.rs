@@ -775,6 +775,9 @@ impl Model for TransformerModel {
     fn can_batch_verify(&self, ks: &[usize]) -> bool {
         self.can_batch_verify_dispatch(ks)
     }
+    fn verify_batch_max_seqs(&self) -> usize {
+        self.verify_batch_max_seqs_dispatch()
+    }
     fn decode_verify_batched(
         &self,
         tokens: &[u32],
@@ -1365,6 +1368,14 @@ impl Model for TransformerModel {
     ) -> Result<()> {
         self.commit_accepted_prefix_dispatch(seq, num_accepted, k)?;
         self.capture_native_mtp_committed(seq, num_accepted)
+    }
+    fn commit_accepted_prefix_batch(
+        &self,
+        seqs: &mut [&mut SequenceState],
+        num_accepted: &[usize],
+        k: usize,
+    ) -> Result<bool> {
+        self.commit_accepted_prefix_batch_dispatch(seqs, num_accepted, k)
     }
     fn ep_worker_step(&self, slots: &mut [Option<SequenceState>]) -> Result<bool> {
         self.ep_worker_step_dispatch(slots)

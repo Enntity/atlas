@@ -142,6 +142,8 @@ pub struct TransformerModel {
     pub(super) w4a16_gemv_logits_kernel: KernelHandle, // FP32 output for LM head
     /// Tile GEMM over the TRANSPOSED lm_head twin. 0 when absent.
     pub(super) w4a16_gemm_t_kernel: KernelHandle,
+    /// M=128 tile GEMM over the transposed lm_head twin (when ldb == vocab, M > 64).
+    pub(super) w4a16_gemm_t_m128_kernel: KernelHandle,
     /// LOSSLESS BF16-MMA tile GEMM over the same twin. Preferred for lm_head:
     /// `w4a16_gemm_t` downcasts activations BF16->FP8 E4M3, and lm_head is the
     /// layer where a near-tie argmax flip changes the emitted token. Memory

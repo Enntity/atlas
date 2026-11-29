@@ -140,3 +140,90 @@ extern "C" __global__ void inkling2_sconv_rewind(
         st[j] = back <= n ? __bfloat162float(x[(unsigned long long)(n - back) * channels + c]) : old[j + n];
     }
 }
+
+// Batched verify journal save: copies pre-verify conv states[s] -> journals[s]
+// for all `num_seqs` sequences in one launch (replaces 64x48 = 3,072 D2D memcpys).
+// grid (ceil(conv_f32s / 256), num_seqs, 1), block 256.
+extern "C" __global__ void inkling2_journal_save_batch(
+    float* const* __restrict__ states,
+    float* const* __restrict__ journals,
+    const unsigned int conv_f32s,
+    const unsigned int num_seqs
+) {
+    atlas_pdl_enter();
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int s = blockIdx.y;
+    if (s >= num_seqs || i >= conv_f32s) return;
+    journals[s][i] = states[s][i];
+}
+
+// Batched verify journal inputs: copies rows_per_seq * channels BF16 inputs per
+// sequence from contiguous `x` into `journals[s] + dst_byte_off` in one launch
+// (replaces 64x48x4 = 12,288 D2D memcpys).
+// grid (ceil(elems / 256), num_seqs, 1), block 256.
+extern "C" __global__ void inkling2_journal_inputs_batch(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* const* __restrict__ journals,
+    const unsigned int dst_byte_off,
+    const unsigned int elems_per_seq,
+    const unsigned int num_seqs
+) {
+    atlas_pdl_enter();
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int s = blockIdx.y;
+    if (s >= num_seqs || i >= elems_per_seq) return;
+    __nv_bfloat16* dst = (__nv_bfloat16*)(journals[s] + dst_byte_off);
+    dst[i] = x[(unsigned long long)s * elems_per_seq + i];
+}
+
+// Batched verify rollback for all `num_seqs` sequences x all 4 convs in ONE launch:
+// for each sequence s with accepted[s] < k_verify, restores pre-verify conv state
+// from journals[s] and rolls forward accepted[s] rows from journals[s] + conv_state_bytes.
+// grid (ceil(max_c / 256), num_seqs, 4), block 256.
+extern "C" __global__ void inkling2_rollback_batch(
+    float* const* __restrict__ states,
+    const unsigned char* const* __restrict__ journals,
+    const unsigned int* __restrict__ accepted_arr,
+    const unsigned int k_verify,
+    const unsigned int conv_state_bytes,
+    const unsigned int kv_dim,
+    const unsigned int hidden,
+    const unsigned int conv_k,
+    const unsigned int max_verify_rows,
+    const unsigned int num_seqs
+) {
+    atlas_pdl_enter();
+    const unsigned int s = blockIdx.y;
+    const unsigned int conv_idx = blockIdx.z;
+    if (s >= num_seqs || conv_idx >= 4) return;
+    const unsigned int accepted = accepted_arr[s];
+    if (accepted >= k_verify) return;
+
+    const unsigned int channels = (conv_idx < 2) ? kv_dim : hidden;
+    const unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+
+    const unsigned int kvs = kv_dim * (conv_k - 1);
+    const unsigned int hs = hidden * (conv_k - 1);
+    const unsigned int state_off =
+        (conv_idx == 0) ? 0u : (conv_idx == 1) ? kvs : (conv_idx == 2) ? (2u * kvs) : (2u * kvs + hs);
+    const unsigned int kv_j = max_verify_rows * kv_dim * 2u;
+    const unsigned int h_j = max_verify_rows * hidden * 2u;
+    const unsigned int journal_off =
+        (conv_idx == 0) ? 0u : (conv_idx == 1) ? kv_j : (conv_idx == 2) ? (2u * kv_j) : (2u * kv_j + h_j);
+
+    const unsigned char* jbase = journals[s];
+    const float* saved = (const float*)jbase + state_off + (unsigned long long)c * (conv_k - 1);
+    float* st = states[s] + state_off + (unsigned long long)c * (conv_k - 1);
+    const __nv_bfloat16* x = (const __nv_bfloat16*)(jbase + conv_state_bytes + journal_off);
+
+    float old[INK_MAX_K - 1];
+    for (unsigned int j = 0; j + 1 < conv_k; j++) old[j] = saved[j];
+    const int n = (int)accepted;
+    for (unsigned int j = 0; j + 1 < conv_k; j++) {
+        const int back = (int)(conv_k - 1 - j);
+        st[j] = (n > 0 && back <= n)
+            ? __bfloat162float(x[(unsigned long long)(n - back) * channels + c])
+            : old[j + n];
+    }
+}

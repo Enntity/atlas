@@ -35,6 +35,7 @@ impl BlockDiffusionDraftHead {
         // total_rows sent gamma=8 DFlash2 through NVFP4 weights while its
         // serial layer ran BF16 (reiner job 307 parity: 88.5 % draft tokens).
         if matches!(self.quant, super::DflashQuantization::Nvfp4Weights)
+            && (total_rows <= 16 || self.startup.native_batch_authoritative)
             && super::nvfp4::drafter_nvfp4_tier(self.gamma as u32).is_some()
             && let Some(weight) = weight_nvfp4
         {

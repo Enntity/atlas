@@ -107,6 +107,16 @@ impl TransformerModel {
         &self.config
     }
 
+    /// Target's NVFP4 LM-head packed weight pointer, when quantized.
+    pub fn lm_head_nvfp4_ptr(&self) -> Option<spark_runtime::gpu::DevicePtr> {
+        self.lm_head_nvfp4.as_ref().map(|w| w.weight)
+    }
+
+    /// Target's transposed NVFP4 LM head `(weight_t, ldb)`, when pre-transposed.
+    pub fn lm_head_nvfp4_t(&self) -> Option<(crate::weight_map::QuantizedWeight, u32)> {
+        self.lm_head_nvfp4_t
+    }
+
     /// Install a DFlash drafter as the active proposer, replacing whatever
     /// MTP proposer (if any) `TransformerModel::new` built. The target's
     /// hidden-state capture buffer is already allocated when the config's

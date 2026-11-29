@@ -25,13 +25,19 @@ pub(crate) const MAX_GATE_RANK: usize = 64;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Inkling2Kernels {
     pub decode_attn: KernelHandle,
+    pub decode_attn_mr: [KernelHandle; 3],
     pub decode_attn_combine: KernelHandle,
     pub prefill_attn: KernelHandle,
     pub rel_bias_table: KernelHandle,
     pub flash_prefill: KernelHandle,
+    pub flash_decode: KernelHandle,
+    pub flash_decode_m32: KernelHandle,
     pub sconv: KernelHandle,
     pub sconv_state: KernelHandle,
     pub sconv_rewind: KernelHandle,
+    pub journal_save_batch: KernelHandle,
+    pub journal_inputs_batch: KernelHandle,
+    pub rollback_batch: KernelHandle,
     pub block_res_sums: KernelHandle,
     pub block_res_out: KernelHandle,
     pub block_res_row: KernelHandle,
@@ -82,14 +88,44 @@ impl Inkling2Kernels {
     pub(crate) fn resolve(gpu: &dyn GpuBackend) -> Result<Self> {
         Ok(Self {
             decode_attn: gpu.kernel("inkling2_decode_attn", "inkling2_decode_attn")?,
+            decode_attn_mr: [
+                crate::layers::try_kernel(gpu, "inkling2_decode_attn", "inkling2_decode_attn_mr2"),
+                crate::layers::try_kernel(gpu, "inkling2_decode_attn", "inkling2_decode_attn_mr3"),
+                crate::layers::try_kernel(gpu, "inkling2_decode_attn", "inkling2_decode_attn_mr4"),
+            ],
             decode_attn_combine: gpu
                 .kernel("inkling2_decode_attn", "inkling2_decode_attn_combine")?,
             prefill_attn: gpu.kernel("inkling2_prefill_attn", "inkling2_prefill_attn")?,
             rel_bias_table: gpu.kernel("inkling2_prefill_attn", "inkling2_rel_bias_table")?,
             flash_prefill: gpu.kernel("inkling2_flash_prefill", "inkling2_flash_prefill")?,
+            flash_decode: crate::layers::try_kernel(
+                gpu,
+                "inkling2_flash_prefill",
+                "inkling2_flash_decode",
+            ),
+            flash_decode_m32: crate::layers::try_kernel(
+                gpu,
+                "inkling2_flash_prefill",
+                "inkling2_flash_decode_m32",
+            ),
             sconv: gpu.kernel("inkling2_sconv", "inkling2_sconv")?,
             sconv_state: gpu.kernel("inkling2_sconv", "inkling2_sconv_state")?,
             sconv_rewind: gpu.kernel("inkling2_sconv", "inkling2_sconv_rewind")?,
+            journal_save_batch: crate::layers::try_kernel(
+                gpu,
+                "inkling2_sconv",
+                "inkling2_journal_save_batch",
+            ),
+            journal_inputs_batch: crate::layers::try_kernel(
+                gpu,
+                "inkling2_sconv",
+                "inkling2_journal_inputs_batch",
+            ),
+            rollback_batch: crate::layers::try_kernel(
+                gpu,
+                "inkling2_sconv",
+                "inkling2_rollback_batch",
+            ),
             block_res_sums: gpu.kernel("inkling2_block_res", "inkling2_block_res_sums")?,
             block_res_out: gpu.kernel("inkling2_block_res", "inkling2_block_res_out")?,
             block_res_row: gpu.kernel("inkling2_block_res", "inkling2_block_res_row")?,

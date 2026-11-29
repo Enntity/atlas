@@ -175,11 +175,12 @@ impl GlueKernels {
         k: usize,
         s: u64,
     ) -> Result<()> {
+        let skinny_max = ops::skinny_mma::MAX_ROWS as usize;
         let pass = match w {
             Linear::Bf16(_) => BATCHM_MAX_ROWS,
-            // `ATLAS_SKINNY_MMA`: one row-invariant call for every row, so the
-            // weight is read once (a pass per 15 rows read it again)
-            Linear::Nvfp4 { .. } if exact && skinny_takes(rows, k) => rows,
+            // `ATLAS_SKINNY_MMA`: wide row-invariant passes (up to 128 rows each)
+            // read the NVFP4 weight once per pass instead of every 15 rows.
+            Linear::Nvfp4 { .. } if exact && skinny_takes(rows.min(skinny_max), k) => skinny_max,
             Linear::Nvfp4 { .. } => super::moe_ops::MOE_GROUPED_MIN_ROWS - 1,
         };
         if exact && rows > pass {
@@ -212,6 +213,8 @@ impl GlueKernels {
                 };
                 ops::w4a16_gemv_batchm(gpu, kernel, x, &q, y, rows as u32, n as u32, k as u32, s)
             }
+            // Exact verify (up to 128 rows via skinny_w4a16): row-exact with M=1.
+            // Prefill and wide decode (seqs >= 16) use BF16 cuBLASLt below.
             Linear::Nvfp4 { q, .. } if exact => ops::w4a16_gemv_batchm(
                 gpu,
                 self.w4a16_gemv_b16,

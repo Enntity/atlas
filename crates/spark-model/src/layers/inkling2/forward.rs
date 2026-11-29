@@ -68,12 +68,9 @@ impl Inkling2Layer {
         // and image rows never pass through `embed_norm`.
         self.loopcd_enter(gpu, hidden, n, stream)?;
         let states = self.bind_states(gpu, conv_states, ctx.graph_capture, stream)?;
-        for (j, state) in batch.journals.iter().zip(conv_states) {
-            gpu.copy_d2d_async(*state, *j, self.conv_state_bytes(), stream)?;
-        }
+        let jtable =
+            self.save_journals(gpu, batch, conv_states, states, ctx.graph_capture, stream)?;
         if v.restart {
-            // the previous pass: its blocks after the prelude's and its own first push,
-            // and its output (this visit's input); then back to the prelude's output
             for j in 0..v.message_blocks {
                 let src = s.blocks.offset((v.blocks_before + 1 + j) * bstride);
                 gpu.copy_d2d_async(src, s.msg_blocks.offset(j * bstride), rb, stream)?;
@@ -84,8 +81,6 @@ impl Inkling2Layer {
         let x = hidden;
         let res = |i: usize| s.res3.offset(i * rf);
         let normed = |i: usize| s.normed3.offset(i * rb);
-        // decode and verify rows read keys split over the GPU; a prefill chunk of one
-        // sequence takes the prefill kernels
         let body = ops::attn_body(
             batch.seqs.len(),
             batch.rows_per_seq,
@@ -93,19 +88,16 @@ impl Inkling2Layer {
             ops::attn_slots(d.max_rows, d.max_seqs),
         );
         let prefill = body == ops::AttnBody::Prefill;
-        // later passes gate their inputs by messages; a prefill chunk's fused gate reads
-        // its rows' sums of squares, which their block residuals write (planes SQ_* of
-        // res_sq), and (gb10) rebuilds the messages from their sources with the mix
-        // weights the message block residual writes instead of the fp32 messages
+        // Plain decode at seqs >= MOE_GROUPED_MIN_ROWS already uses BF16 GEMM +
+        // W4A4/W8A8 MoE, so batched verify at that concurrency uses the same path
+        // and also takes the fused message-gate / block-res-norm kernels.
+        let exact_small = exact && seqs < ops::MOE_GROUPED_MIN_ROWS;
+        let wide_fused = prefill || (!exact_small && n >= 16);
         let gated_inputs = v.pass > 0;
-        let fused_gate = gated_inputs && prefill && ops::fused_takes(n, false, self.p.gate_rank, h);
+        let fused_gate = gated_inputs && wide_fused && ops::fused_takes(n, false, self.p.gate_rank, h);
         let rebuilt_msgs = fused_gate && !cfg!(atlas_scale);
         let sq = |plane: usize| {
-            if fused_gate {
-                s.res_sq.offset(plane * n * 4)
-            } else {
-                DevicePtr::NULL
-            }
+            if fused_gate { s.res_sq.offset(plane * n * 4) } else { DevicePtr::NULL }
         };
         let msg = |first: usize| {
             rebuilt_msgs.then(|| ops::MsgSources {
@@ -117,8 +109,6 @@ impl Inkling2Layer {
                 first,
             })
         };
-
-        // attention inputs (fp32 in res3 unless layer 0), then their norms into normed3
         let n_in = if v.full { 3 } else { 1 };
         let has_res = !w.attn_query.is_null();
         let ws = match w.input_norms {
@@ -126,23 +116,12 @@ impl Inkling2Layer {
             InputNorms::Shared(nw) => vec![nw; 3],
             InputNorms::Separate { q, k, v: vn } => vec![q, k, vn],
         };
-        // a prefill chunk's rows no message gate rewrites: the block residual norms
-        // its own outputs (the fp32 rows never leave the kernel). Decode rows keep
-        // verify's kernels, so text with drafts stays the text without.
         let res_norm = |ws: &[DevicePtr], y: DevicePtr| {
-            let fused = prefill && !gated_inputs;
+            let fused = wide_fused && !gated_inputs;
             let wq = |q: usize| ws[q.min(ws.len() - 1)];
-            fused.then(|| ops::ResNorm {
-                w: [wq(0), wq(1), wq(2)],
-                y,
-                eps: p.eps,
-            })
+            fused.then(|| ops::ResNorm { w: [wq(0), wq(1), wq(2)], y, eps: p.eps })
         };
-        let in_norm = if has_res && ws.len() == n_in {
-            res_norm(&ws, normed(0))
-        } else {
-            None
-        };
+        let in_norm = if has_res && ws.len() == n_in { res_norm(&ws, normed(0)) } else { None };
         if has_res {
             let out = if in_norm.is_some() { DevicePtr::NULL } else { s.res3 };
             self.block_res(
@@ -184,7 +163,7 @@ impl Inkling2Layer {
             let row_elems = n * h;
             self.msg_gates(
                 gpu,
-                (n, prefill),
+                (n, wide_fused),
                 0..3,
                 (res(0), if v.full { row_elems } else { 0 }),
                 (s.msg4, row_elems),
@@ -203,13 +182,13 @@ impl Inkling2Layer {
                 gpu, n, src_f32, src_bf16, in_plane, &ws, normed(0), h, p.eps, stream,
             )?;
         }
-        self.project(gpu, n, exact, stream)?;
+        self.project(gpu, n, exact_small, stream)?;
 
         // k/v convs, then the per-head epilogues
         // each state: k, v, post-attention, post-MLP convs (fp32 elements)
         let kvs = d.kv_dim * (p.conv_k - 1);
         let hs = h * (p.conv_k - 1);
-        self.journal_inputs(gpu, batch, [s.k_lin, s.v_lin], 0, stream)?;
+        self.journal_inputs(gpu, batch, jtable, [s.k_lin, s.v_lin], 0, stream)?;
         self.conv(
             gpu,
             n,
@@ -327,6 +306,10 @@ impl Inkling2Layer {
                 },
                 stream,
             )?
+        } else if self.try_flash_decode(
+            gpu, seqs, batch.rows_per_seq, exact_small, k_pool, v_pool, kv_table, &meta, bs, stream,
+        )? {
+            true
         } else {
             // decode and verify rows split their keys over the GPU; prefill
             // rows have rows enough
@@ -351,6 +334,7 @@ impl Inkling2Layer {
                     // 0 = every row reads one sequence's table
                     max_blocks_per_seq: meta.table_stride,
                     num_seqs: n,
+                    rows_per_seq: batch.rows_per_seq,
                     splits,
                     heads: p.heads,
                     kv_heads: p.kv_heads,
@@ -368,8 +352,8 @@ impl Inkling2Layer {
         if !gated {
             gm.gate_mul(gpu, s.attn, s.gate, s.gated, n * d.q_dim, stream)?;
         }
-        gm.proj(gpu, (n, exact), s.gated, w.wo, s.proj, h, d.q_dim, stream)?;
-        self.journal_inputs(gpu, batch, [s.proj], 2, stream)?;
+        gm.proj(gpu, (n, exact_small), s.gated, w.wo, s.proj, h, d.q_dim, stream)?;
+        self.journal_inputs(gpu, batch, jtable, [s.proj], 2, stream)?;
         // the post-attention conv adds itself to the residual stream (fp32 resid)
         self.conv(
             gpu,
@@ -417,7 +401,7 @@ impl Inkling2Layer {
             let mlp_msg = s.msg4.offset(3 * rf);
             self.msg_gates(
                 gpu,
-                (n, prefill),
+                (n, wide_fused),
                 3..4,
                 (s.mlp_in, 0),
                 (mlp_msg, 0),
@@ -444,7 +428,7 @@ impl Inkling2Layer {
         // router, experts, post-MLP conv, layer output
         gm.proj_f32(
             gpu,
-            (n, exact),
+            (n, exact_small),
             s.mlp_normed,
             w.router,
             s.logits,
@@ -464,8 +448,8 @@ impl Inkling2Layer {
             p.route_scale,
             stream,
         )?;
-        self.routed_experts(gpu, n, exact, stream)?;
-        self.journal_inputs(gpu, batch, [s.moe_out], 3, stream)?;
+        self.routed_experts(gpu, n, seqs, exact, stream)?;
+        self.journal_inputs(gpu, batch, jtable, [s.moe_out], 3, stream)?;
         self.conv(
             gpu,
             n,

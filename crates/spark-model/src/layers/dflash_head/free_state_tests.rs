@@ -94,6 +94,7 @@ pub(super) fn zero_head() -> BlockDiffusionDraftHead {
         embed_tokens_shared: DevicePtr(0),
         lm_head_shared: DevicePtr(0),
         lm_head_nvfp4: None,
+        lm_head_nvfp4_t: None,
         lm_head_shared_fp8: None,
         fp8_m32: Vec::new(),
         hidden_norm: DenseWeight {
@@ -155,6 +156,7 @@ pub(super) fn zero_head() -> BlockDiffusionDraftHead {
         batch_markov_bias: DevicePtr(0),
         batch_dflash2_projected: DevicePtr(0),
         batch_dflash2_selector_scratch: DevicePtr(0),
+        batch_selector_gamma: std::sync::atomic::AtomicU32::new(0),
         last_select: parking_lot::Mutex::new(None),
         batch_conv_delta: DevicePtr(0),
         batch_conv_out: DevicePtr(0),
@@ -195,6 +197,8 @@ pub(super) fn zero_kernels() -> DflashKernels {
         small_m_gemv: false,
         dense_gemm: zero,
         w4a16_gemm: zero,
+        w4a16_gemm_t: zero,
+        w4a16_gemm_t_m128: zero,
         dense_gemm_pipelined: zero,
         bf16_gemv_m32: zero,
         fp8_gemv_m32: zero,
@@ -228,6 +232,7 @@ pub(super) fn zero_kernels() -> DflashKernels {
         mxfp8_gemv: [zero; 3],
         dflash2_conv: None,
         dflash2_candidate_selector_batched: KernelHandle(0),
+        dflash2_candidate_selector_batched_conf: KernelHandle(0),
         dflash2_candidate_selector: None,
     }
 }

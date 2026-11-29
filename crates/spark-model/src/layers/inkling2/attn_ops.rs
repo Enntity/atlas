@@ -25,6 +25,8 @@ pub(crate) struct DecodeAttn {
     pub sinks: DevicePtr,
     pub max_blocks_per_seq: usize,
     pub num_seqs: usize,
+    /// consecutive verify rows per sequence (`1` for plain decode, `2..=4` for multi-row verify)
+    pub rows_per_seq: usize,
     /// key splits per row
     pub splits: usize,
     pub heads: usize,
@@ -64,9 +66,33 @@ pub(crate) fn decode_attn(
         "inkling2 attention splits {}",
         a.splits
     );
+    // SWA visits attend at most `sliding_window` keys with MIN_SPLIT_KEYS=64,
+    // so splits beyond ceil(sliding_window/64) always emit empty (-1e30, 0)
+    // partials; capping them is bit-for-bit identical and halves SWA partials.
+    let splits = if a.sliding_window > 0 {
+        a.splits.min(a.sliding_window.div_ceil(64)).max(1)
+    } else {
+        a.splits
+    };
     let rows = u32_of(a.num_seqs, "seqs")?;
-    KernelLaunch::new(gpu, kernels.decode_attn)
-        .grid([u32_of(a.kv_heads, "kv heads")?, a.splits as u32, rows])
+    let group = a.heads / a.kv_heads;
+    let mr = a.rows_per_seq;
+    let mr_kernel = if (2..=4).contains(&mr)
+        && a.num_seqs.is_multiple_of(mr)
+        && a.num_seqs > mr
+        && group <= 3
+    {
+        kernels.decode_attn_mr[mr - 2]
+    } else {
+        spark_runtime::gpu::KernelHandle(0)
+    };
+    let (kernel, grid_z) = if mr_kernel.0 != 0 {
+        (mr_kernel, u32_of(a.num_seqs / mr, "mr seqs")?)
+    } else {
+        (kernels.decode_attn, rows)
+    };
+    KernelLaunch::new(gpu, kernel)
+        .grid([u32_of(a.kv_heads, "kv heads")?, splits as u32, grid_z])
         .block([256, 1, 1])
         .arg_ptr(a.q)
         .arg_ptr(a.k_cache)
@@ -93,7 +119,70 @@ pub(crate) fn decode_attn(
         .arg_ptr(a.sinks)
         .arg_ptr(a.out)
         .arg_u32(u32_of(a.heads, "heads")?)
-        .arg_u32(a.splits as u32)
+        .arg_u32(splits as u32)
+        .launch(stream)
+}
+
+/// Shared-prefix tensor-core decode/verify attention with fused sink + gate.
+pub(crate) struct FlashDecode {
+    pub q: DevicePtr,
+    pub k_cache: DevicePtr,
+    pub v_cache: DevicePtr,
+    pub gated: DevicePtr,
+    pub gate: DevicePtr,
+    pub block_tables: DevicePtr,
+    pub positions: DevicePtr,
+    pub rel: DevicePtr,
+    pub rel_proj_t: DevicePtr,
+    pub sinks: DevicePtr,
+    pub max_blocks_per_seq: usize,
+    pub num_seqs: usize,
+    pub rows_per_seq: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub block_size: usize,
+    pub q_stride: usize,
+    pub sliding_window: usize,
+    pub rel_extent: usize,
+}
+
+pub(crate) fn flash_decode(
+    gpu: &dyn GpuBackend,
+    k: &Inkling2Kernels,
+    a: &FlashDecode,
+    stream: u64,
+) -> Result<()> {
+    let groups = u32_of(a.num_seqs.div_ceil(4), "flash decode seq groups")?;
+    let m_rows = a.rows_per_seq * (a.heads / a.kv_heads);
+    let kernel = if m_rows > 16 {
+        k.flash_decode_m32
+    } else {
+        k.flash_decode
+    };
+    KernelLaunch::new(gpu, kernel)
+        .grid([groups, u32_of(a.kv_heads, "kv heads")?, 1])
+        .block([128, 1, 1])
+        .arg_ptr(a.q)
+        .arg_ptr(a.k_cache)
+        .arg_ptr(a.v_cache)
+        .arg_ptr(a.gated)
+        .arg_ptr(a.gate)
+        .arg_ptr(a.block_tables)
+        .arg_ptr(a.positions)
+        .arg_ptr(a.rel)
+        .arg_ptr(a.rel_proj_t)
+        .arg_ptr(a.sinks)
+        .arg_u32(u32_of(a.max_blocks_per_seq, "max blocks")?)
+        .arg_u32(u32_of(a.num_seqs, "num seqs")?)
+        .arg_u32(u32_of(a.rows_per_seq, "rows per seq")?)
+        .arg_u32(u32_of(a.heads, "heads")?)
+        .arg_u32(u32_of(a.kv_heads, "kv heads")?)
+        .arg_u32(u32_of(a.block_size, "block size")?)
+        .arg_u32(u32_of(a.q_stride, "q stride")?)
+        .arg_u32(u32_of(a.sliding_window, "window")?)
+        .arg_u32(u32_of(a.rel_extent, "rel extent")?)
+        .arg_f32((a.head_dim as f32).powf(-0.5))
         .launch(stream)
 }
 

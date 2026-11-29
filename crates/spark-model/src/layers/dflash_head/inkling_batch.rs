@@ -147,15 +147,39 @@ impl BlockDiffusionDraftHead {
         stream: u64,
     ) -> Result<()> {
         self.batched_final_norm(rows, ctx, stream)?;
-        self.batched_head_logits(rows, ctx, stream)?;
-        self.mask_batched_draft_logits(n, grammar_bitmasks, ctx, stream)?;
         let steps = super::super::batch_plan::batched_draft_cap(
             self.draft_cap(num_drafts),
             super::super::batch_plan::multi_owner_draft_cap(),
             n,
         )
         .min(self.gamma - 1);
-        self.inkling_batch_tail(ctx.gpu, n, steps, stream)
+        let active_rows = steps + 1;
+        let has_masks = grammar_bitmasks
+            .is_some_and(|m| m.iter().any(|entry| entry.is_some()));
+        let logits_stride_rows = if n > 1 && active_rows < self.gamma && !has_masks {
+            let row_bytes = self.hidden_size * 2;
+            ctx.gpu.copy_d2d_2d_async(
+                self.batch_norm,
+                self.gamma * row_bytes,
+                self.batch_query_embed,
+                active_rows * row_bytes,
+                active_rows * row_bytes,
+                n,
+                stream,
+            )?;
+            self.batched_head_logits_from(
+                self.batch_query_embed,
+                (n * active_rows) as u32,
+                ctx,
+                stream,
+            )?;
+            active_rows
+        } else {
+            self.batched_head_logits(rows, ctx, stream)?;
+            self.mask_batched_draft_logits(n, grammar_bitmasks, ctx, stream)?;
+            self.gamma
+        };
+        self.inkling_batch_tail(ctx.gpu, n, steps, logits_stride_rows, stream)
     }
 
     /// After the staged head: the Markov tail of `n` sequences, `steps` drafts
@@ -167,6 +191,7 @@ impl BlockDiffusionDraftHead {
         gpu: &dyn GpuBackend,
         n: usize,
         steps: usize,
+        logits_stride_rows: usize,
         stream: u64,
     ) -> Result<()> {
         let Some(ink) = self.inkling.as_ref() else {
@@ -203,7 +228,7 @@ impl BlockDiffusionDraftHead {
             ink,
             &Pick {
                 logits: self.batch_logits,
-                logits_stride: (g * v) as u64,
+                logits_stride: (logits_stride_rows * v) as u64,
                 bias: DevicePtr::NULL,
                 bias_stride: 0,
                 token: tokens,
@@ -249,26 +274,38 @@ impl BlockDiffusionDraftHead {
                 .arg_u32(RANK as u32)
                 .arg_u32(FOLD_K as u32)
                 .launch(stream)?;
-            for (first, rows) in fold_waves(n) {
-                ops::dense_gemv_batchm(
-                    gpu,
-                    self.kernels.dense_gemv_batchm,
-                    b.latent.offset(first * FOLD_K * 2),
-                    &ink.fold,
-                    b.bias.offset(first * v * 2),
-                    rows as u32,
+            if n > FOLD_ROWS {
+                ops::bf16_gemm(
+                    b.latent,
+                    ink.fold.weight.0,
+                    b.bias,
+                    n as u32,
                     v as u32,
                     FOLD_K as u32,
-                    v as u32,
                     stream,
                 )?;
+            } else {
+                for (first, rows) in fold_waves(n) {
+                    ops::dense_gemv_batchm(
+                        gpu,
+                        self.kernels.dense_gemv_batchm,
+                        b.latent.offset(first * FOLD_K * 2),
+                        &ink.fold,
+                        b.bias.offset(first * v * 2),
+                        rows as u32,
+                        v as u32,
+                        FOLD_K as u32,
+                        v as u32,
+                        stream,
+                    )?;
+                }
             }
             pick(
                 gpu,
                 ink,
                 &Pick {
                     logits: self.batch_logits.offset((i + 1) * v * 2),
-                    logits_stride: (g * v) as u64,
+                    logits_stride: (logits_stride_rows * v) as u64,
                     bias: b.bias,
                     bias_stride: v as u32,
                     token: tokens.offset((i + 1) * 4),

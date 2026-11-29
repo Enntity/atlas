@@ -210,3 +210,246 @@ extern "C" __global__ void inkling2_decode_attn_combine(
     }
     O[(row * num_q_heads + head) * HDIM + d] = __float2bfloat16(oo / ll);
 }
+
+#define MR_MAX_GROUP 3
+
+// Multi-row verify decode attention: one CTA per (kv_head, split, seq) shares every
+// K/V load across ALL GQA heads (group <= 3) AND all MR consecutive verify rows
+// (MR = 2, 3, 4) — 6x/9x/12x K/V reuse! Storing Q and rel in shared memory (reusing
+// the warp-merge smem via a union, 12.5 KB total) eliminates 36-48 registers per thread
+// so o[MR][3][4] stays in registers with zero local-memory spills and high occupancy.
+template <unsigned int MR>
+__device__ __forceinline__ void inkling2_decode_attn_mr_body(
+    const __nv_bfloat16* __restrict__ Q,
+    const __nv_bfloat16* __restrict__ K_cache,
+    const __nv_bfloat16* __restrict__ V_cache,
+    float* __restrict__ partials,
+    const int* __restrict__ block_tables,
+    const int* __restrict__ positions,
+    const __nv_bfloat16* __restrict__ rel,
+    const __nv_bfloat16* __restrict__ rel_proj,
+    const unsigned int max_blocks_per_seq,
+    const unsigned int num_q_heads,
+    const unsigned int num_kv_heads,
+    const unsigned int block_size,
+    const float inv_sqrt_d,
+    const unsigned int q_stride,
+    const unsigned int sliding_window,
+    const unsigned int d_rel,
+    const unsigned int rel_extent
+) {
+    const unsigned int kv_head = blockIdx.x, split = blockIdx.y, splits = gridDim.y;
+    const unsigned long long seq = blockIdx.z;
+    const unsigned long long row0 = seq * MR;
+    const unsigned int warp_id = threadIdx.x / WARP_SIZE, lane_id = threadIdx.x % WARP_SIZE;
+    const unsigned int group = num_q_heads / num_kv_heads;
+
+    unsigned int q_pos[MR], s_start[MR], s_end[MR];
+    unsigned int min_start = 0xFFFFFFFFu, max_end = 0u;
+#pragma unroll
+    for (unsigned int r = 0; r < MR; r++) {
+        const unsigned int seq_len = (unsigned int)positions[row0 + r] + 1;
+        q_pos[r] = seq_len - 1;
+        const unsigned int w_start =
+            (sliding_window > 0 && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+        const unsigned int per_split = max((seq_len - w_start + splits - 1) / splits, MIN_SPLIT_KEYS);
+        s_start[r] = min(w_start + split * per_split, seq_len);
+        s_end[r] = min(s_start[r] + per_split, seq_len);
+        if (s_start[r] < s_end[r]) {
+            min_start = min(min_start, s_start[r]);
+            max_end = max(max_end, s_end[r]);
+        }
+    }
+    if (min_start >= max_end) {
+        const unsigned int g = threadIdx.x;
+        if (g < group) {
+#pragma unroll
+            for (unsigned int r = 0; r < MR; r++) {
+                float* out = partials + (((row0 + r) * num_q_heads + kv_head * group + g) * splits + split) * (HDIM + 2);
+                out[0] = -1e30f;
+                out[1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    __shared__ union {
+        struct {
+            float q[MR][MR_MAX_GROUP][HDIM];
+            float rel[MR][MR_MAX_GROUP][MAX_D_REL];
+        } in;
+        struct {
+            float m[NUM_WARPS][MR_MAX_GROUP];
+            float l[NUM_WARPS][MR_MAX_GROUP];
+            float o[NUM_WARPS][MR_MAX_GROUP][HDIM];
+        } merge;
+    } sm;
+
+    // Cooperative load of Q [MR, group, 128] and rel [MR, group, d_rel] into smem
+    const unsigned int q_total = MR * group * HDIM;
+    for (unsigned int idx = threadIdx.x; idx < q_total; idx += blockDim.x) {
+        const unsigned int d = idx % HDIM;
+        const unsigned int rg = idx / HDIM;
+        const unsigned int g = rg % group;
+        const unsigned int r = rg / group;
+        const unsigned int h = kv_head * group + g;
+        sm.in.q[r][g][d] = __bfloat162float(Q[(row0 + r) * q_stride + (unsigned long long)h * HDIM + d]);
+    }
+    const unsigned int rel_total = MR * group * MAX_D_REL;
+    for (unsigned int idx = threadIdx.x; idx < rel_total; idx += blockDim.x) {
+        const unsigned int d = idx % MAX_D_REL;
+        const unsigned int rg = idx / MAX_D_REL;
+        const unsigned int g = rg % group;
+        const unsigned int r = rg / group;
+        const unsigned int h = kv_head * group + g;
+        sm.in.rel[r][g][d] = d < d_rel
+            ? __bfloat162float(rel[((row0 + r) * num_q_heads + h) * d_rel + d])
+            : 0.0f;
+    }
+    __syncthreads();
+
+    const unsigned int vec_offset = lane_id * VEC_BF16;
+    float m[MR][MR_MAX_GROUP], l[MR][MR_MAX_GROUP], o[MR][MR_MAX_GROUP][VEC_BF16];
+#pragma unroll
+    for (unsigned int r = 0; r < MR; r++) {
+#pragma unroll
+        for (unsigned int g = 0; g < MR_MAX_GROUP; g++) {
+            m[r][g] = -1e30f;
+            l[r][g] = 0.0f;
+#pragma unroll
+            for (int i = 0; i < VEC_BF16; i++) o[r][g][i] = 0.0f;
+        }
+    }
+
+    const int* table0 = block_tables + row0 * max_blocks_per_seq;
+    const int* table_last = block_tables + (row0 + MR - 1) * max_blocks_per_seq;
+    const unsigned int q_pos0 = q_pos[0];
+    const unsigned long long head_stride_kv = (unsigned long long)num_kv_heads * HDIM;
+    const unsigned long long page_stride = (unsigned long long)block_size * head_stride_kv;
+
+    for (unsigned int pos = min_start + warp_id; pos < max_end; pos += NUM_WARPS) {
+        const int* tbl = (pos <= q_pos0) ? table0 : table_last;
+        const unsigned long long base = (unsigned long long)(unsigned int)tbl[pos / block_size] * page_stride
+                                      + (unsigned long long)(pos % block_size) * head_stride_kv
+                                      + (unsigned long long)kv_head * HDIM + vec_offset;
+        const uint2 kv = *(const uint2*)(K_cache + base);
+        const uint2 vv = *(const uint2*)(V_cache + base);
+        float k[VEC_BF16], v[VEC_BF16];
+        ink_unpack2(kv.x, k[0], k[1]);
+        ink_unpack2(kv.y, k[2], k[3]);
+        ink_unpack2(vv.x, v[0], v[1]);
+        ink_unpack2(vv.y, v[2], v[3]);
+#pragma unroll
+        for (unsigned int r = 0; r < MR; r++) {
+            if (pos < s_start[r] || pos >= s_end[r]) continue;
+            const unsigned int dist = q_pos[r] - pos;
+            const float pj = (dist < rel_extent && lane_id < d_rel)
+                                 ? __bfloat162float(rel_proj[(unsigned long long)lane_id * rel_extent + dist]) : 0.0f;
+#pragma unroll
+            for (unsigned int g = 0; g < MR_MAX_GROUP; g++) {
+                if (g >= group) break;
+                const float4 qv = *(const float4*)&sm.in.q[r][g][vec_offset];
+                const float part = qv.x * k[0] + qv.y * k[1] + qv.z * k[2] + qv.w * k[3];
+                const float rel_v = lane_id < d_rel ? sm.in.rel[r][g][lane_id] : 0.0f;
+                float sc = part * inv_sqrt_d + rel_v * pj;
+#pragma unroll
+                for (int off = WARP_SIZE / 2; off > 0; off >>= 1) sc += __shfl_xor_sync(0xffffffff, sc, off);
+                const float m_new = fmaxf(m[r][g], sc);
+                const float e_old = __expf(m[r][g] - m_new), e_new = __expf(sc - m_new);
+                l[r][g] = l[r][g] * e_old + e_new;
+#pragma unroll
+                for (int i = 0; i < VEC_BF16; i++) o[r][g][i] = o[r][g][i] * e_old + e_new * v[i];
+                m[r][g] = m_new;
+            }
+        }
+    }
+
+    __syncthreads(); // done reading sm.in before reusing sm.merge
+#pragma unroll
+    for (unsigned int r = 0; r < MR; r++) {
+        if (s_start[r] >= s_end[r]) {
+            const unsigned int g = threadIdx.x;
+            if (g < group) {
+                float* out = partials + (((row0 + r) * num_q_heads + kv_head * group + g) * splits + split) * (HDIM + 2);
+                out[0] = -1e30f;
+                out[1] = 0.0f;
+            }
+            continue;
+        }
+        const unsigned int mw = (warp_id + NUM_WARPS - ((s_start[r] - min_start) % NUM_WARPS)) % NUM_WARPS;
+#pragma unroll
+        for (unsigned int g = 0; g < MR_MAX_GROUP; g++) {
+            if (g >= group) break;
+            if (lane_id == 0) {
+                sm.merge.m[mw][g] = m[r][g];
+                sm.merge.l[mw][g] = l[r][g];
+            }
+#pragma unroll
+            for (int i = 0; i < VEC_BF16; i++) sm.merge.o[mw][g][vec_offset + i] = o[r][g][i];
+        }
+        __syncthreads();
+        for (unsigned int t = threadIdx.x; t < group * HDIM; t += blockDim.x) {
+            const unsigned int g = t / HDIM, d = t % HDIM;
+            float mm = -1e30f;
+            for (unsigned int w = 0; w < NUM_WARPS; w++) mm = fmaxf(mm, sm.merge.m[w][g]);
+            float ll = 0.0f, oo = 0.0f;
+            for (unsigned int w = 0; w < NUM_WARPS; w++) {
+                const float sc = sm.merge.l[w][g] > 0.0f ? __expf(sm.merge.m[w][g] - mm) : 0.0f;
+                ll += sm.merge.l[w][g] * sc;
+                oo += sm.merge.o[w][g][d] * sc;
+            }
+            float* out = partials + (((row0 + r) * num_q_heads + kv_head * group + g) * splits + split) * (HDIM + 2);
+            if (d == 0) {
+                out[0] = mm;
+                out[1] = ll;
+            }
+            out[2 + d] = oo;
+        }
+        if (r + 1 < MR) __syncthreads();
+    }
+}
+
+extern "C" __global__ void inkling2_decode_attn_mr2(
+    const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K_cache,
+    const __nv_bfloat16* __restrict__ V_cache, float* __restrict__ partials,
+    const int* __restrict__ block_tables, const int* __restrict__ positions,
+    const __nv_bfloat16* __restrict__ rel, const __nv_bfloat16* __restrict__ rel_proj,
+    const unsigned int max_blocks_per_seq, const unsigned int num_q_heads,
+    const unsigned int num_kv_heads, const unsigned int block_size, const float inv_sqrt_d,
+    const unsigned int q_stride, const unsigned int sliding_window,
+    const unsigned int d_rel, const unsigned int rel_extent) {
+    atlas_pdl_enter();
+    inkling2_decode_attn_mr_body<2>(Q, K_cache, V_cache, partials, block_tables, positions, rel, rel_proj,
+        max_blocks_per_seq, num_q_heads, num_kv_heads, block_size, inv_sqrt_d, q_stride, sliding_window,
+        d_rel, rel_extent);
+}
+
+extern "C" __global__ void inkling2_decode_attn_mr3(
+    const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K_cache,
+    const __nv_bfloat16* __restrict__ V_cache, float* __restrict__ partials,
+    const int* __restrict__ block_tables, const int* __restrict__ positions,
+    const __nv_bfloat16* __restrict__ rel, const __nv_bfloat16* __restrict__ rel_proj,
+    const unsigned int max_blocks_per_seq, const unsigned int num_q_heads,
+    const unsigned int num_kv_heads, const unsigned int block_size, const float inv_sqrt_d,
+    const unsigned int q_stride, const unsigned int sliding_window,
+    const unsigned int d_rel, const unsigned int rel_extent) {
+    atlas_pdl_enter();
+    inkling2_decode_attn_mr_body<3>(Q, K_cache, V_cache, partials, block_tables, positions, rel, rel_proj,
+        max_blocks_per_seq, num_q_heads, num_kv_heads, block_size, inv_sqrt_d, q_stride, sliding_window,
+        d_rel, rel_extent);
+}
+
+extern "C" __global__ void inkling2_decode_attn_mr4(
+    const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K_cache,
+    const __nv_bfloat16* __restrict__ V_cache, float* __restrict__ partials,
+    const int* __restrict__ block_tables, const int* __restrict__ positions,
+    const __nv_bfloat16* __restrict__ rel, const __nv_bfloat16* __restrict__ rel_proj,
+    const unsigned int max_blocks_per_seq, const unsigned int num_q_heads,
+    const unsigned int num_kv_heads, const unsigned int block_size, const float inv_sqrt_d,
+    const unsigned int q_stride, const unsigned int sliding_window,
+    const unsigned int d_rel, const unsigned int rel_extent) {
+    atlas_pdl_enter();
+    inkling2_decode_attn_mr_body<4>(Q, K_cache, V_cache, partials, block_tables, positions, rel, rel_proj,
+        max_blocks_per_seq, num_q_heads, num_kv_heads, block_size, inv_sqrt_d, q_stride, sliding_window,
+        d_rel, rel_extent);
+}

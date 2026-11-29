@@ -916,6 +916,12 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Maximum sequences accepted in one batched verify call (32 with SSM WY
+    /// tables, up to `max_batch_size` on attention-only models).
+    fn verify_batch_max_seqs(&self) -> usize {
+        crate::layer::VERIFY_WY_TABLE_SEQS
+    }
+
     /// Batched K-row verify: `ks.len()` sequences × `ks[i]` rows in ONE eager
     /// forward (flat seq-major rows, `tokens.len() == Σ ks`). Weight matrices
     /// are read once for all `Σ ks` rows. Sequence i occupies rows
@@ -1790,6 +1796,17 @@ pub trait Model: Send + Sync {
         _k: usize,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Batched [`Self::commit_accepted_prefix`] across sequences with uniform verify
+    /// width `k`. Returns `Ok(true)` if all sequences were committed in batch.
+    fn commit_accepted_prefix_batch(
+        &self,
+        _seqs: &mut [&mut SequenceState],
+        _num_accepted: &[usize],
+        _k: usize,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// Save KV blocks + SSM state to writer. Does NOT free resources.

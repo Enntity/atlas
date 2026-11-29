@@ -11,6 +11,7 @@ use spark_model::traits::SequenceState;
 use std::time::Instant;
 
 mod accept;
+#[cfg(test)]
 pub(super) use accept::apply_dflash_accept;
 
 pub(super) fn dspark_batch_verify_disabled() -> bool {
@@ -219,6 +220,18 @@ pub(super) fn step_verify_dflash_batched(
         }
         return;
     }
+    let aux_committed =
+        match accept::try_commit_batch_aux(model, batch, ks, &drafts_per_seq, &verifieds) {
+            Ok(done) => done,
+            Err(e) => {
+                tracing::error!("commit_accepted_prefix_batch (dflash): {e:#}");
+                for a in batch.iter_mut() {
+                    a.engine_error = Some(format!("{e:#}"));
+                    a.finished = true;
+                }
+                return;
+            }
+        };
     for i in 0..n {
         let slot = owner_slots[i];
         if slot == 0 {
@@ -247,7 +260,7 @@ pub(super) fn step_verify_dflash_batched(
             }
             return;
         }
-        apply_dflash_accept(
+        accept::apply_dflash_accept_with_commit(
             model,
             batch[i],
             sched,
@@ -255,6 +268,7 @@ pub(super) fn step_verify_dflash_batched(
             &verifieds[i],
             propose_nd,
             dflash_verify_raw_argmax,
+            aux_committed,
         );
     }
     if let Some(k0) = restore_front_k

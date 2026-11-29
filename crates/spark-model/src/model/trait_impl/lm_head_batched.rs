@@ -237,18 +237,40 @@ impl TransformerModel {
                         .lm_head_nvfp4_t
                         .as_ref()
                         .expect("route requires transposed LM-head weights");
-                    ops::w4a16_gemm_n128_ldb(
-                        self.gpu.as_ref(),
-                        self.w4a16_gemm_t_kernel,
-                        normed,
-                        nvfp4_t,
-                        logits,
-                        padded_n as u32,
-                        v as u32,
-                        h as u32,
-                        *ldb,
-                        stream,
-                    )?;
+                    if padded_n > 64
+                        && (*ldb).is_multiple_of(16)
+                        && self.w4a16_gemm_t_m128_kernel.0 != 0
+                    {
+                        spark_runtime::kernel_args::KernelLaunch::new(
+                            self.gpu.as_ref(),
+                            self.w4a16_gemm_t_m128_kernel,
+                        )
+                        .grid([(v as u32).div_ceil(128), (padded_n as u32).div_ceil(128), 1])
+                        .block([128, 1, 1])
+                        .arg_ptr(normed)
+                        .arg_ptr(nvfp4_t.weight)
+                        .arg_ptr(nvfp4_t.weight_scale)
+                        .arg_f32(nvfp4_t.weight_scale_2)
+                        .arg_ptr(logits)
+                        .arg_u32(padded_n as u32)
+                        .arg_u32(v as u32)
+                        .arg_u32(h as u32)
+                        .arg_u32(*ldb)
+                        .launch(stream)?;
+                    } else {
+                        ops::w4a16_gemm_n128_ldb(
+                            self.gpu.as_ref(),
+                            self.w4a16_gemm_t_kernel,
+                            normed,
+                            nvfp4_t,
+                            logits,
+                            padded_n as u32,
+                            v as u32,
+                            h as u32,
+                            *ldb,
+                            stream,
+                        )?;
+                    }
                 }
                 LmHeadNvfp4Route::PlainGemm => ops::w4a16_gemm(
                     self.gpu.as_ref(),

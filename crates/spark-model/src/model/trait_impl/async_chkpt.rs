@@ -246,6 +246,37 @@ impl TransformerModel {
         self.commit_accepted_rows_dispatch(seq, &rows, k)
     }
 
+    /// Batched aux-only commit for uniform verify width `k`.
+    pub(super) fn commit_accepted_prefix_batch_dispatch(
+        &self, seqs: &mut [&mut SequenceState], num_accepted: &[usize], k: usize,
+    ) -> Result<bool> {
+        if seqs.len() < 2
+            || self.ssm_pool.num_ssm_layers != 0
+            || self.ssm_pool.kda_record_row_bytes != 0
+            || self.native_glm_mtp
+            || self.qwen4exp_leaf_on()
+        {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            num_accepted.len() == seqs.len() && num_accepted.iter().all(|&a| a <= k),
+            "commit_accepted_prefix_batch: invalid accepted counts for k={k}"
+        );
+        let s = self.gpu.default_stream();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let mut st: Vec<_> = seqs
+                .iter_mut()
+                .map(|q| q.layer_states[i].as_mut() as &mut dyn crate::layer::LayerState)
+                .collect();
+            if !layer.rollback_aux_verify_batch(&mut st, num_accepted, k, self.gpu.as_ref(), s)? {
+                for (ls, &acc) in st.into_iter().zip(num_accepted.iter()) {
+                    layer.rollback_aux_verify(ls, acc, k, self.gpu.as_ref(), s)?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// [`Self::commit_accepted_prefix_dispatch`] for the accepted verify
     /// `rows`, in order: a chain's prefix `0..n`, or a tree verify's root
     /// path. A storing verify's state is the last row's (its rollback slot,

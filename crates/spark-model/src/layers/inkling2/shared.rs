@@ -56,6 +56,11 @@ impl Dims {
     pub(crate) fn block_table_bytes(&self) -> usize {
         self.max_seqs * super::layer::MAX_VERIFY_ROWS * self.max_blocks_per_seq * 4
     }
+
+    /// One visit's verify conv-inputs journal (up to `MAX_VERIFY_ROWS` rows).
+    pub(crate) fn verify_inputs_bytes(&self) -> usize {
+        super::layer::MAX_VERIFY_ROWS * (2 * self.kv_dim + 2 * self.hidden) * 2
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -126,11 +131,17 @@ pub(crate) struct Shared {
     pub local_table: DevicePtr,
     /// `[visits, max_seqs]` conv-state base pointers, a visit's own row each
     pub state_tables: DevicePtr,
+    /// `[visits, max_seqs]` verify-journal base pointers, a visit's own row each
+    pub journal_tables: DevicePtr,
+    /// `[max_seqs]` u32 accepted counts for batched verify rollback
+    pub rollback_accepted: DevicePtr,
     /// Each visit's fused-projection tables, one a row count up to
     /// `BATCHM_MAX_ROWS` (`proj.rs`)
     pub proj_tables: DevicePtr,
     /// The conv state of every graph-padding row (written, never read)
     pub pad_conv: DevicePtr,
+    /// Fixed per-visit C1 verify conv-inputs journal (graph-safe destination)
+    pub c1_verify_inputs: DevicePtr,
     // LoopCD (`loopcd.rs`), empty when off: the first pass's output and
     // blocks, the final output while the reference coda runs, and the
     // reference rows it leaves (BF16, row-indexed like the forward's hidden)
@@ -221,8 +232,11 @@ impl Shared {
             local_slots: a.take(r * 8),
             local_table: a.take(d.block_table_bytes()),
             state_tables: a.take(d.visits * d.max_seqs * 8),
+            journal_tables: a.take(d.visits * d.max_seqs * 8),
+            rollback_accepted: a.take(d.max_seqs * 4),
             proj_tables: a.take(d.visits * super::glue::BATCHM_MAX_ROWS * super::proj::TABLE_BYTES),
             pad_conv: a.take(d.conv_state_bytes()),
+            c1_verify_inputs: a.take(d.visits * d.verify_inputs_bytes()),
             ref_h: a.take(lrows),
             ref_blocks: a.take(d.loopcd_stash.1 * r * h * b),
             keep_final: a.take(lrows),

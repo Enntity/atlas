@@ -70,10 +70,13 @@ pub struct DflashKernels {
     /// Batched twin (grid.x = n_seqs) — KernelHandle(0) on older PTX;
     /// the batched tail falls back to the per-seq loop then.
     pub dflash2_candidate_selector_batched: KernelHandle,
+    pub dflash2_candidate_selector_batched_conf: KernelHandle,
     /// NVFP4 GEMM for the final logits when the shared lm_head is NVFP4
     /// (e.g. Holo): a BF16 `dense_gemm` on NVFP4-packed bytes reads garbage
     /// (and ~4× OOB → CUDA-700). `.0 == 0` when the target lm_head is BF16.
     pub w4a16_gemm: KernelHandle,
+    pub w4a16_gemm_t: KernelHandle,
+    pub w4a16_gemm_t_m128: KernelHandle,
     pub dense_gemm_pipelined: KernelHandle,
     /// `bf16_gemv_m32` (Ricursive's target): 1..=32-row drafter GEMMs; 0 elsewhere.
     pub bf16_gemv_m32: KernelHandle,
@@ -611,6 +614,9 @@ pub struct BlockDiffusionDraftHead {
     /// (e.g. Holo) — required because a BF16 `dense_gemm` on the NVFP4 buffer
     /// reads garbage and OOB. `None` → use the BF16 `lm_head_shared`.
     pub lm_head_nvfp4: Option<QuantizedWeight>,
+    /// Shared target's transposed NVFP4 lm_head `(weight_t, ldb)` for fast
+    /// wide batched proposes (`w4a16_gemm_t` instead of scalar `w4a16_gemm`).
+    pub lm_head_nvfp4_t: Option<(QuantizedWeight, u32)>,
     /// Phase G — optional FP8 mirror of the shared lm_head weight,
     /// `[vocab_size, hidden_size]` FP8 E4M3 + per-row f32 scales.
     /// Built at model load when `ATLAS_DFLASH_DRAFTER_FP8=1`. Owned by
@@ -730,6 +736,8 @@ pub struct BlockDiffusionDraftHead {
     /// DFlash2 selector scratch for the batched tail's per-sequence launches.
     /// NULL when the head has no candidate selector.
     pub batch_dflash2_selector_scratch: DevicePtr,
+    /// Last `gamma` layout written into `batch_dflash2_selector_scratch` (0 = clean).
+    pub batch_selector_gamma: std::sync::atomic::AtomicU32,
     /// The buffers of the last single-sequence DFlash2 selector launch
     /// (`tree_lattice`): what an exact tree verify builds its tree from.
     pub last_select: parking_lot::Mutex<Option<tree_lattice::LastSelect>>,
@@ -974,6 +982,21 @@ mod warm_ctx_store_tests;
 mod warm_ctx_tests;
 
 impl BlockDiffusionDraftHead {
+    /// Share the target's transposed NVFP4 LM head when this drafter uses the
+    /// same `lm_head_nvfp4` weight buffer.
+    pub fn set_lm_head_nvfp4_t(
+        &mut self,
+        target_weight: Option<DevicePtr>,
+        target_t: Option<(QuantizedWeight, u32)>,
+    ) {
+        if let (Some(mine), Some(tw), Some(t)) =
+            (self.lm_head_nvfp4.as_ref(), target_weight, target_t)
+            && mine.weight == tw
+        {
+            self.lm_head_nvfp4_t = Some(t);
+        }
+    }
+
     /// Total propose lanes (lane 0 = default-stream scratch; the rest live
     /// in `extra_lanes`). `ATLAS_DFLASH_PROPOSE_LANES` overrides (default 1).
     pub fn lane_count(&self) -> usize {

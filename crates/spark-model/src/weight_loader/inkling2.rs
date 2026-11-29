@@ -174,6 +174,7 @@ impl ModelWeightLoader for Inkling2WeightLoader {
                     p,
                     shared: Shared::unattached(&d),
                     bound_states: Default::default(),
+                    bound_journals: Default::default(),
                     fused_proj: false,
                     fused_mixed: false,
                     loopcd_rows: Default::default(),

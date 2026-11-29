@@ -148,15 +148,23 @@ impl BlockDiffusionDraftHead {
             )
         };
 
-        // Quantized/tensor-core context dispatch depends on row count. A
-        // concatenated launch can select a different kernel from each serial
-        // chunk, so retain serial projection for these configurations.
-        // Inkling 2 projects its context per draft layer
-        // (`inkling_ctx_kv_project`), per chunk.
-        let offsets = if self.twins.ctx_q4.is_some()
+        // Inkling 2: batch all pending ctx chunks into one mix + bf16_gemm per
+        // draft layer, reusing batch_mlp_gate as kv_tmp (free during prepare).
+        let ink_tmp_cap = if self.inkling.is_some() {
+            let kv2 = (2 * self.num_kv_heads * self.head_dim).max(1);
+            (self.batch_capacity * self.gamma * self.intermediate_size / kv2).min(self.batch_ctx_rows)
+        } else {
+            0
+        };
+        let offsets = if self.inkling.is_some() {
+            if pending.len() >= 2 && ink_tmp_cap > 0 {
+                plan_ctx_chunks(&counts, false, ink_tmp_cap)
+            } else {
+                None
+            }
+        } else if self.twins.ctx_q4.is_some()
             || self.kernels.small_m_gemv
             || self.drafter_cublas
-            || self.inkling.is_some()
         {
             None
         } else {
@@ -192,18 +200,72 @@ impl BlockDiffusionDraftHead {
             .filter_map(|(o, &c)| o.map(|off| off + c))
             .max()
             .unwrap_or(0) as u32;
-        self.ctx_kv_project(
-            gpu,
-            self.batch_ctx_in,
-            total_rows,
-            h,
-            target_hidden_dim,
-            self.batch_ctx_fc,
-            self.batch_ctx_fused,
-            stream,
-            None,
-        )?;
-        // Scatter per chunk at its fused-KV row offset.
+        if let Some(ink) = self.inkling.as_ref() {
+            self.inkling_ctx_kv_project_into(
+                ink,
+                gpu,
+                self.batch_ctx_in,
+                total_rows,
+                self.batch_ctx_fc,
+                self.batch_ctx_fused,
+                self.batch_mlp_gate,
+                stream,
+            )?;
+        } else {
+            self.ctx_kv_project(
+                gpu,
+                self.batch_ctx_in,
+                total_rows,
+                h,
+                target_hidden_dim,
+                self.batch_ctx_fc,
+                self.batch_ctx_fused,
+                stream,
+                None,
+            )?;
+        }
+        // Scatter: batch all included chunks through a single ctx_kv_scatter
+        // when their combined rows fit in the per-lane staging buffers
+        // (collapses N * (5 norm + 1 rope + 5 reshape_and_cache) to 11 launches).
+        if total_rows > 0 && (total_rows as usize) <= self.ctx_window {
+            let mut all_positions = Vec::with_capacity(total_rows as usize);
+            for (chunk, off) in pending.iter().zip(&offsets) {
+                if let Some(off) = off {
+                    ops::fill_slots_from_block_table(
+                        gpu,
+                        self.kernels.fill_slots,
+                        slot_mapping.offset(off * 8),
+                        chunk.block_table,
+                        chunk.start_slot as u32,
+                        chunk.count as u32,
+                        16u32, // block_size — matches propose.rs BLOCK_SIZE
+                        stream,
+                    )?;
+                    all_positions.extend_from_slice(&chunk.positions);
+                }
+            }
+            if all_positions.len() == total_rows as usize {
+                self.ctx_kv_scatter(
+                    gpu,
+                    self.batch_ctx_fused,
+                    total_rows as usize,
+                    &all_positions,
+                    slot_mapping,
+                    ctx,
+                    stream,
+                    true,
+                    scratch,
+                    None,
+                )?;
+                for (chunk, off) in pending.iter().zip(&offsets) {
+                    if off.is_none() {
+                        run_serial(chunk)?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        // Fallback: scatter per chunk at its fused-KV row offset.
         for (chunk, off) in pending.iter().zip(&offsets) {
             match off {
                 Some(off) => {

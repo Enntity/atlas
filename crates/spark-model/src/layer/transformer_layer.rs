@@ -435,6 +435,19 @@ pub trait TransformerLayer: Send + Sync {
         Ok(())
     }
 
+    /// Batched [`Self::rollback_aux_verify`] across sequences with uniform verify
+    /// width `k`. Returns `Ok(true)` if handled in batch, else `Ok(false)`.
+    fn rollback_aux_verify_batch(
+        &self,
+        _states: &mut [&mut dyn LayerState],
+        _num_accepted: &[usize],
+        _k: usize,
+        _gpu: &dyn GpuBackend,
+        _stream: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Restore the aux state captured by [`Self::snapshot_aux`] on a
     /// prefix-cache hit, BEFORE the resumed prefill runs.
     fn restore_aux(

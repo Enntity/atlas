@@ -103,6 +103,8 @@ impl TransformerModel {
         // present. lm_head launches 1938 CTAs and already sits at ~83% of
         // achievable, so the expected gain here is small; measured, not assumed.
         let w4a16_gemm_t_kernel = crate::layers::tgemm_kernel(gpu.as_ref());
+        let w4a16_gemm_t_m128_kernel =
+            crate::layers::try_kernel(gpu.as_ref(), "w4a16", "w4a16_gemm_t_m128_ldb");
         // Lossless BF16-MMA sibling for lm_head, OPT-IN via ATLAS_LMHEAD_LOSSLESS=1.
         // Measured cost 1.81% at C=16 (129.68 -> 127.33). Default is the faster
         // FP8-activation path because the accuracy question it addresses CANNOT
@@ -376,8 +378,9 @@ impl TransformerModel {
         // `proposer.is_some()` here is often false and used to leave the stash
         // NULL — which made can_batch_verify refuse N-seq DSpark. 32×H BF16
         // is ~168 KB.
+        let verify_hidden_stash_slots = max_batch_size.max(crate::layer::VERIFY_WY_TABLE_SEQS);
         let verify_hidden_stash =
-            gpu.alloc(crate::layer::VERIFY_WY_TABLE_SEQS * config.hidden_size * 2)?;
+            gpu.alloc(verify_hidden_stash_slots * config.hidden_size * 2)?;
         // Stream-highway twin of the stash above, for a drafter whose input
         // is the pre-mixer residual rather than the collapsed hidden
         // (qwen4_exp). `hc_streams` is [M, hc, H] FP32, so one slot is hc*H*4.
@@ -735,6 +738,7 @@ impl TransformerModel {
             w4a16_gemv_kernel,
             w4a16_gemv_logits_kernel,
             w4a16_gemm_t_kernel,
+            w4a16_gemm_t_m128_kernel,
             w4a16_gemm_t_bf16_kernel,
             w4a16_gemm_kernel,
             w4a16_gemv_batch2_kernel,

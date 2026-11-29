@@ -193,6 +193,8 @@ impl BlockDiffusionDraftHead {
             small_m_gemv: small_m_gemv(&dense_gemv_tc, weights.config.is_inkling2_dspark()),
             dense_gemm: gpu.kernel("gemm", "dense_gemm_bf16")?,
             w4a16_gemm: super::super::try_kernel(gpu, "w4a16", "w4a16_gemm"),
+            w4a16_gemm_t: crate::layers::tgemm_kernel(gpu),
+            w4a16_gemm_t_m128: crate::layers::try_kernel(gpu, "w4a16", "w4a16_gemm_t_m128_ldb"),
             dense_gemm_pipelined: gpu.kernel("gemm", "dense_gemm_bf16_pipelined")?,
             bf16_gemv_m32: crate::layers::try_kernel_gated(
                 ricursive_series,
@@ -217,6 +219,18 @@ impl BlockDiffusionDraftHead {
                     gpu,
                     "dflash2_candidate_selector",
                     "dflash2_candidate_selector_batched",
+                )
+            } else {
+                spark_runtime::gpu::KernelHandle(0)
+            },
+            dflash2_candidate_selector_batched_conf: if selector_build.full_family
+                && startup.diagnostics.draft_conf
+                && target_model_type == "inkling2_loop"
+            {
+                crate::layers::try_kernel(
+                    gpu,
+                    "dflash2_selector_conf",
+                    "dflash2_candidate_selector_batched_conf",
                 )
             } else {
                 spark_runtime::gpu::KernelHandle(0)
@@ -858,6 +872,7 @@ impl BlockDiffusionDraftHead {
             embed_tokens_shared,
             lm_head_shared,
             lm_head_nvfp4,
+            lm_head_nvfp4_t: None,
             lm_head_shared_fp8: None,
             fp8_m32: Vec::new(),
             hidden_norm: weights.hidden_norm,
@@ -1009,6 +1024,7 @@ impl BlockDiffusionDraftHead {
             batch_markov_bias,
             batch_dflash2_projected,
             batch_dflash2_selector_scratch,
+            batch_selector_gamma: std::sync::atomic::AtomicU32::new(0),
             last_select: parking_lot::Mutex::new(None),
             batch_conv_delta,
             batch_conv_out,

@@ -39,9 +39,15 @@ extern "C" __global__ void dflash2_grouped_dynamic_causal_conv(
     unsigned int taps
 ) {
     atlas_pdl_enter();
+    const unsigned int seq = blockIdx.y;
     const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int total = K * hidden_size;
     if (idx >= total) return;
+
+    const unsigned long long seq_off = (unsigned long long)seq * total;
+    y += seq_off;
+    x += seq_off;
+    delta_kernel += (unsigned long long)seq * K * (2 * taps * num_groups);
 
     const unsigned int t = idx / hidden_size;
     const unsigned int c = idx % hidden_size;

@@ -51,6 +51,16 @@ impl BlockDiffusionDraftHead {
         ctx: &crate::layer::ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        self.batched_head_logits_from(self.batch_norm, batch_rows, ctx, stream)
+    }
+
+    pub(super) fn batched_head_logits_from(
+        &self,
+        input: spark_runtime::gpu::DevicePtr,
+        batch_rows: u32,
+        ctx: &crate::layer::ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
         let hidden = u32::try_from(self.hidden_size)
             .map_err(|_| anyhow::anyhow!("DFlash hidden width exceeds u32"))?;
         let vocab = u32::try_from(self.vocab_size)
@@ -63,7 +73,7 @@ impl BlockDiffusionDraftHead {
             crate::layers::ops::fp8_gemm_n128_row_scaled(
                 ctx.gpu,
                 self.kernels.fp8_gemm_n128_row_scaled,
-                self.batch_norm,
+                input,
                 fp8,
                 self.batch_logits,
                 batch_rows,
@@ -72,6 +82,47 @@ impl BlockDiffusionDraftHead {
                 stream,
             )?;
         } else if let Some(nvfp4) = self.lm_head_nvfp4.as_ref() {
+            if batch_rows > 16
+                && !self.startup.native_batch_authoritative
+                && self.kernels.w4a16_gemm_t.0 != 0
+                && let Some((ref nvfp4_t, ldb)) = self.lm_head_nvfp4_t
+            {
+                if batch_rows > 64
+                    && ldb.is_multiple_of(16)
+                    && self.kernels.w4a16_gemm_t_m128.0 != 0
+                {
+                    spark_runtime::kernel_args::KernelLaunch::new(
+                        ctx.gpu,
+                        self.kernels.w4a16_gemm_t_m128,
+                    )
+                    .grid([vocab.div_ceil(128), batch_rows.div_ceil(128), 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(input)
+                    .arg_ptr(nvfp4_t.weight)
+                    .arg_ptr(nvfp4_t.weight_scale)
+                    .arg_f32(nvfp4_t.weight_scale_2)
+                    .arg_ptr(self.batch_logits)
+                    .arg_u32(batch_rows)
+                    .arg_u32(vocab)
+                    .arg_u32(hidden)
+                    .arg_u32(ldb)
+                    .launch(stream)?;
+                } else {
+                    crate::layers::ops::w4a16_gemm_n128_ldb(
+                        ctx.gpu,
+                        self.kernels.w4a16_gemm_t,
+                        input,
+                        nvfp4_t,
+                        self.batch_logits,
+                        batch_rows,
+                        vocab,
+                        hidden,
+                        ldb,
+                        stream,
+                    )?;
+                }
+                return Ok(());
+            }
             let kernel = super::batched_ctx::nvfp4_lm_head_wave_kernel(
                 batch_rows,
                 self.kernels.w4a16_gemv_batch4,
@@ -91,7 +142,7 @@ impl BlockDiffusionDraftHead {
                     crate::layers::ops::w4a16_gemv_batchm(
                         ctx.gpu,
                         kernel,
-                        self.batch_norm.offset(row as usize * hidden as usize * 2),
+                        input.offset(row as usize * hidden as usize * 2),
                         nvfp4,
                         self.batch_logits.offset(row as usize * vocab as usize * 2),
                         rows,
@@ -113,7 +164,7 @@ impl BlockDiffusionDraftHead {
                 crate::layers::ops::w4a16_gemm(
                     ctx.gpu,
                     self.kernels.w4a16_gemm,
-                    self.batch_norm,
+                    input,
                     nvfp4,
                     self.batch_logits,
                     batch_rows,
@@ -127,7 +178,7 @@ impl BlockDiffusionDraftHead {
             // same dispatch as the serial tail.
             self.project_head(
                 ctx.gpu,
-                self.batch_norm,
+                input,
                 self.batch_logits,
                 batch_rows,
                 stream,

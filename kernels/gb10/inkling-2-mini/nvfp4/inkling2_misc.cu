@@ -138,3 +138,30 @@ extern "C" __global__ void inkling2_window_meta(const long long* __restrict__ sl
         out[b] = (int)(local == INK_NO_WINDOW ? 0u : local);
     }
 }
+
+// Scatter R contiguous hidden rows [R, hidden] BF16 into strided DFlash capture slots:
+// dst[dst_rows[r] * dst_stride_bf16 + slot_off_bf16 + 0..hidden] = src[r * hidden + 0..hidden].
+// Replaces R separate cuMemcpyDtoDAsync calls per capture layer with one launch.
+// Grid: (R, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void inkling2_dflash_capture_scatter(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    const unsigned int* __restrict__ dst_rows,
+    unsigned int hidden,
+    unsigned int dst_stride_bf16,
+    unsigned int slot_off_bf16
+) {
+    atlas_pdl_enter();
+    const unsigned int r = blockIdx.x;
+    const unsigned long long dr = (unsigned long long)dst_rows[r];
+    const __nv_bfloat16* s = src + (unsigned long long)r * hidden;
+    __nv_bfloat16* d = dst + dr * dst_stride_bf16 + slot_off_bf16;
+    if ((hidden & 7u) == 0u && (((unsigned long long)s | (unsigned long long)d) & 15ull) == 0ull) {
+        const uint4* sv = reinterpret_cast<const uint4*>(s);
+        uint4* dv = reinterpret_cast<uint4*>(d);
+        const unsigned int n4 = hidden >> 3;
+        for (unsigned int i = threadIdx.x; i < n4; i += blockDim.x) dv[i] = sv[i];
+    } else {
+        for (unsigned int i = threadIdx.x; i < hidden; i += blockDim.x) d[i] = s[i];
+    }
+}

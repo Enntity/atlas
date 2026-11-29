@@ -54,17 +54,15 @@ pub(crate) struct Inkling2SeqState {
     pub journal: DevicePtr,
     /// Rows the journal holds for the last verify (0 = none).
     pub journal_rows: usize,
+    /// True when the verify conv inputs live in `Shared::c1_verify_inputs`.
+    pub journal_in_shared: bool,
     /// A graph-padding row's state: the shared pad buffer, owned by no one.
     pub pad: bool,
 }
 
 impl LayerState for Inkling2SeqState {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+    fn as_any(&self) -> &dyn Any { self }
+    fn as_any_mut(&mut self) -> &mut dyn Any { self }
 }
 
 pub(crate) struct Inkling2Layer {
@@ -81,6 +79,8 @@ pub(crate) struct Inkling2Layer {
     pub shared: Shared,
     /// The conv-state bases this visit's state table holds on the device.
     pub bound_states: Mutex<Vec<u64>>,
+    /// The verify-journal bases this visit's journal table holds on the device.
+    pub bound_journals: Mutex<Vec<u64>>,
     /// Whether the visit's input projections run as one launch (`proj.rs`)
     pub fused_proj: bool,
     /// Whether one decode row's input projections, NVFP4 ones among them, run
@@ -110,8 +110,13 @@ impl Inkling2Layer {
     }
 
     fn journal_bytes(&self) -> usize {
-        self.conv_state_bytes()
-            + MAX_VERIFY_ROWS * (2 * self.dims.kv_dim + 2 * self.dims.hidden) * 2
+        self.conv_state_bytes() + self.dims.verify_inputs_bytes()
+    }
+
+    pub(super) fn c1_journal_inputs(&self) -> DevicePtr {
+        self.shared
+            .c1_verify_inputs
+            .offset(self.visit_idx * self.dims.verify_inputs_bytes())
     }
 }
 
@@ -134,21 +139,22 @@ impl Inkling2Layer {
     /// (when it fits) so a verify's rejected rows can be rolled back.
     #[allow(clippy::too_many_arguments)]
     fn verify_run(
-        &self,
-        hidden: DevicePtr,
-        rows: usize,
-        state: &mut dyn LayerState,
-        kv_cache: &mut PagedKvCache,
-        seq_len: usize,
-        block_table: &[u32],
-        ctx: &ForwardContext,
-        stream: u64,
+        &self, hidden: DevicePtr, rows: usize, state: &mut dyn LayerState,
+        kv_cache: &mut PagedKvCache, seq_len: usize, block_table: &[u32],
+        ctx: &ForwardContext, stream: u64,
     ) -> Result<()> {
         let st = seq_state(state)?;
         let mut batch = Batch::one(seq_len, rows, block_table);
         st.journal_rows = 0;
+        st.journal_in_shared = false;
         if rows <= MAX_VERIFY_ROWS {
-            batch.journals.push(st.journal);
+            if ctx.graph_capture {
+                batch.journals.push(self.c1_journal_inputs());
+                batch.journal_inputs_only = true;
+                st.journal_in_shared = true;
+            } else {
+                batch.journals.push(st.journal);
+            }
             st.journal_rows = rows;
         }
         self.forward(hidden, &batch, &[st.conv], kv_cache, ctx, stream)
@@ -157,81 +163,43 @@ impl Inkling2Layer {
 
 impl TransformerLayer for Inkling2Layer {
     fn decode(
-        &self,
-        hidden: DevicePtr,
-        _residual: DevicePtr,
-        state: &mut dyn LayerState,
-        kv_cache: &mut PagedKvCache,
-        seq_len: usize,
-        block_table: &mut Vec<u32>,
-        _disk_block_ids: &mut Vec<u32>,
-        _disk_last_offloaded_per_layer: &mut Vec<u32>,
-        ctx: &ForwardContext,
-        stream: u64,
+        &self, hidden: DevicePtr, _residual: DevicePtr, state: &mut dyn LayerState,
+        kv_cache: &mut PagedKvCache, seq_len: usize, block_table: &mut Vec<u32>,
+        _disk_block_ids: &mut Vec<u32>, _disk_last_offloaded_per_layer: &mut Vec<u32>,
+        ctx: &ForwardContext, stream: u64,
     ) -> Result<()> {
         let batch = Batch::one(seq_len, 1, block_table);
         self.forward(hidden, &batch, &[conv_base(state)?], kv_cache, ctx, stream)
     }
 
     fn prefill(
-        &self,
-        hidden: DevicePtr,
-        _residual: DevicePtr,
-        num_tokens: usize,
-        state: &mut dyn LayerState,
-        kv_cache: &mut PagedKvCache,
-        seq_len_start: usize,
-        block_table: &mut Vec<u32>,
-        _disk_block_ids: &mut Vec<u32>,
-        _disk_last_offloaded_per_layer: &mut Vec<u32>,
-        _kv_write_start: usize,
-        ctx: &ForwardContext,
-        stream: u64,
+        &self, hidden: DevicePtr, _residual: DevicePtr, num_tokens: usize,
+        state: &mut dyn LayerState, kv_cache: &mut PagedKvCache, seq_len_start: usize,
+        block_table: &mut Vec<u32>, _disk_block_ids: &mut Vec<u32>,
+        _disk_last_offloaded_per_layer: &mut Vec<u32>, _kv_write_start: usize,
+        ctx: &ForwardContext, stream: u64,
     ) -> Result<()> {
         let batch = Batch::one(seq_len_start, num_tokens, block_table);
         self.forward(hidden, &batch, &[conv_base(state)?], kv_cache, ctx, stream)
     }
 
-    /// Consecutive tokens of one sequence: the prefill shape.
     fn decode_batched(
-        &self,
-        hidden: DevicePtr,
-        _residual: DevicePtr,
-        num_tokens: usize,
-        state: &mut dyn LayerState,
-        kv_cache: &mut PagedKvCache,
-        seq_len: usize,
-        block_table: &mut Vec<u32>,
-        _disk_block_ids: &mut Vec<u32>,
-        _disk_last_offloaded_per_layer: &mut Vec<u32>,
-        ctx: &ForwardContext,
-        stream: u64,
+        &self, hidden: DevicePtr, _residual: DevicePtr, num_tokens: usize,
+        state: &mut dyn LayerState, kv_cache: &mut PagedKvCache, seq_len: usize,
+        block_table: &mut Vec<u32>, _disk_block_ids: &mut Vec<u32>,
+        _disk_last_offloaded_per_layer: &mut Vec<u32>, ctx: &ForwardContext, stream: u64,
     ) -> Result<()> {
-        self.verify_run(
-            hidden,
-            num_tokens,
-            state,
-            kv_cache,
-            seq_len,
-            block_table,
-            ctx,
-            stream,
-        )
+        self.verify_run(hidden, num_tokens, state, kv_cache, seq_len, block_table, ctx, stream)
     }
 
-    /// Keep the first `num_accepted` of the last verify's `k` rows in the conv
-    /// states: restore the journaled state and replay the accepted rows.
     fn rollback_aux_verify(
-        &self,
-        state: &mut dyn LayerState,
-        num_accepted: usize,
-        k: usize,
-        gpu: &dyn GpuBackend,
-        stream: u64,
+        &self, state: &mut dyn LayerState, num_accepted: usize, k: usize,
+        gpu: &dyn GpuBackend, stream: u64,
     ) -> Result<()> {
         let st = seq_state(state)?;
         if num_accepted >= k {
             st.journal_rows = 0;
+            st.journal_in_shared = false;
             return Ok(());
         }
         ensure!(
@@ -242,22 +210,28 @@ impl TransformerLayer for Inkling2Layer {
         );
         gpu.copy_d2d_async(st.journal, st.conv, self.conv_state_bytes(), stream)?;
         if num_accepted > 0 {
-            let inputs = st.journal.offset(self.conv_state_bytes());
+            let inputs = if st.journal_in_shared {
+                self.c1_journal_inputs()
+            } else {
+                st.journal.offset(self.conv_state_bytes())
+            };
             for (channels, state_off, journal_off) in self.conv_layout() {
                 ops::sconv_rewind(
-                    gpu,
-                    &self.k,
-                    inputs.offset(journal_off),
-                    st.conv.offset(state_off * 4),
-                    channels,
-                    self.p.conv_k,
-                    num_accepted,
-                    stream,
+                    gpu, &self.k, inputs.offset(journal_off), st.conv.offset(state_off * 4),
+                    channels, self.p.conv_k, num_accepted, stream,
                 )?;
             }
         }
         st.journal_rows = 0;
+        st.journal_in_shared = false;
         Ok(())
+    }
+
+    fn rollback_aux_verify_batch(
+        &self, states: &mut [&mut dyn LayerState], num_accepted: &[usize], k: usize,
+        gpu: &dyn GpuBackend, stream: u64,
+    ) -> Result<bool> {
+        self.rollback_aux_batch(states, num_accepted, k, gpu, stream)
     }
 
     /// One token each of `num_seqs` rows: `active_seqs` sequences, then graph
@@ -282,6 +256,7 @@ impl TransformerLayer for Inkling2Layer {
                 .collect(),
             rows_per_seq: 1,
             journals: Vec::new(),
+            journal_inputs_only: false,
         };
         let bases = states[..num_seqs]
             .iter_mut()
@@ -318,6 +293,7 @@ impl TransformerLayer for Inkling2Layer {
         );
         let k = runs[0].1;
         if runs.iter().all(|r| r.1 == k) && k <= MAX_VERIFY_ROWS {
+            let graphed_c1 = runs.len() == 1 && ctx.graph_capture;
             let mut batch = Batch {
                 seqs: runs
                     .iter()
@@ -325,11 +301,18 @@ impl TransformerLayer for Inkling2Layer {
                     .collect(),
                 rows_per_seq: k,
                 journals: Vec::with_capacity(runs.len()),
+                journal_inputs_only: graphed_c1,
             };
             let mut bases = Vec::with_capacity(runs.len());
             for state in seq_states.iter_mut() {
                 let st = seq_state(&mut **state)?;
-                batch.journals.push(st.journal);
+                if graphed_c1 {
+                    batch.journals.push(self.c1_journal_inputs());
+                    st.journal_in_shared = true;
+                } else {
+                    batch.journals.push(st.journal);
+                    st.journal_in_shared = false;
+                }
                 st.journal_rows = k;
                 bases.push(st.conv);
             }
@@ -363,10 +346,29 @@ impl TransformerLayer for Inkling2Layer {
             .map(|_| ())
     }
 
-    /// Verify graphs would bake one batch's state tables, and their keys do
-    /// not change with the batch's sequences here.
+    /// Bind conv state and save pre-verify state outside C1 verify CUDA graphs.
+    fn verify_prestage(
+        &self,
+        tokens: &[u32],
+        state: &mut dyn LayerState,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        let st = seq_state(state)?;
+        self.bind_states(gpu, &[st.conv], false, stream)?;
+        if tokens.len() <= MAX_VERIFY_ROWS {
+            gpu.copy_d2d_async(st.conv, st.journal, self.conv_state_bytes(), stream)?;
+            st.journal_rows = tokens.len();
+            st.journal_in_shared = true;
+        } else {
+            st.journal_rows = 0;
+            st.journal_in_shared = false;
+        }
+        Ok(())
+    }
+
     fn batched_decode_graph_unsupported(&self) -> bool {
-        true
+        false
     }
 
     /// Multi-sequence decode refreshes the tables first (`multi_seq_prestage`),
@@ -402,6 +404,7 @@ impl TransformerLayer for Inkling2Layer {
             conv,
             journal,
             journal_rows: 0,
+            journal_in_shared: false,
             pad: false,
         }))
     }
@@ -465,6 +468,7 @@ impl TransformerLayer for Inkling2Layer {
             conv: self.shared.pad_conv,
             journal: DevicePtr::NULL,
             journal_rows: 0,
+            journal_in_shared: false,
             pad: true,
         }))
     }
