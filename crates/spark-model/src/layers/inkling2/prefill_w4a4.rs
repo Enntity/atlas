@@ -22,9 +22,17 @@ use super::weights::Linear;
 use crate::weight_map::QuantizedWeight;
 
 /// Fixed per-tensor `1 / g_a` for single-pass cuBLASLt NVFP4 dense activation
-/// quantization: `g_a = 0.125` gives UE4M3 block scale range `[0.00146 .. 336.0]`.
-const DENSE_INV_G_A: f32 = 8.0;
-const DENSE_G_A: f32 = 1.0 / DENSE_INV_G_A;
+/// quantization:
+/// - `IN_INV_G_A = 32.0` (`g_a = 1/32`): RMSNorm inputs (`wq/wk/wv/wr/gate`) cover
+///   block absmax `[0.00037 .. 84.0]` (full normal UE4M3 down to `0.0029`, matching
+///   the checkpoint's `0.01..13.5` input norm weights without clipping or underflow).
+/// - `WO_INV_G_A = 128.0` (`g_a = 1/128`): `sigmoid(gate) * attn_out` is strictly
+///   bounded by `sqrt(head_dim) = 11.31` (unit-RMS `V`), so `max = 21.0` never
+///   saturates while keeping 16x finer UE4M3 precision (`normal >= 0.00073`).
+const IN_INV_G_A: f32 = 32.0;
+const IN_G_A: f32 = 1.0 / IN_INV_G_A;
+const WO_INV_G_A: f32 = 128.0;
+const WO_G_A: f32 = 1.0 / WO_INV_G_A;
 
 /// Fixed outer scale for barrier-free `BM=128 BN=256` MoE SwiGLU NVFP4 activations:
 /// `0.5` gives UE4M3 block scale range `[0.0059 .. 1344.0]` (never saturates softcap 30).
@@ -92,6 +100,7 @@ fn launch_quant_fp4(
         .launch(stream)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_quant_fp4_swizzled(
     gpu: &dyn GpuBackend,
     kernel: KernelHandle,
@@ -100,6 +109,7 @@ fn launch_quant_fp4_swizzled(
     s_swz: DevicePtr,
     rows: usize,
     k: usize,
+    inv_g_a: f32,
     stream: u64,
 ) -> Result<()> {
     let m_pad = rows.next_multiple_of(128);
@@ -113,7 +123,7 @@ fn launch_quant_fp4_swizzled(
         .arg_ptr(s_swz)
         .arg_u32(u32_of(rows, "swz quant rows")?)
         .arg_u32(u32_of(k, "swz quant k")?)
-        .arg_f32(DENSE_INV_G_A)
+        .arg_f32(inv_g_a)
         .launch(stream)
 }
 
@@ -278,6 +288,7 @@ impl Inkling2Layer {
                     sf_ptr,
                     rows,
                     k,
+                    IN_INV_G_A,
                     stream,
                 )?;
             }
@@ -304,7 +315,7 @@ impl Inkling2Layer {
                         sf_ptr.0,
                         q.weight.0,
                         sfb_swizzled.0,
-                        DENSE_G_A * q.weight_scale_2,
+                        IN_G_A * q.weight_scale_2,
                         p.y.0,
                         [
                             u32_of(rows, "lt nvfp4 m")?,
@@ -401,7 +412,7 @@ impl Inkling2Layer {
             return None;
         }
         let q_bytes = (rows * (k / 2)).next_multiple_of(256);
-        Some((self.shared.y, self.shared.y.offset(q_bytes), DENSE_INV_G_A))
+        Some((self.shared.y, self.shared.y.offset(q_bytes), WO_INV_G_A))
     }
 
     pub(super) fn launch_prefill_w4a4_wo_prequant(&self, rows: usize, stream: u64) -> Result<()> {
@@ -417,7 +428,7 @@ impl Inkling2Layer {
             sf_ptr.0,
             q.weight.0,
             sfb_swizzled.0,
-            DENSE_G_A * q.weight_scale_2,
+            WO_G_A * q.weight_scale_2,
             self.shared.proj.0,
             [u32_of(rows, "lt wo m")?, u32_of(h, "lt wo n")?, u32_of(k, "lt wo k")?],
             stream,
@@ -455,7 +466,7 @@ impl Inkling2Layer {
             let q_ptr = s.y;
             let sf_ptr = q_ptr.offset(q_bytes);
             launch_quant_fp4_swizzled(
-                gpu, self.k.quant_fp4_swizzled, s.gated, q_ptr, sf_ptr, rows, k, stream,
+                gpu, self.k.quant_fp4_swizzled, s.gated, q_ptr, sf_ptr, rows, k, WO_INV_G_A, stream,
             )?;
             self.launch_prefill_w4a4_wo_prequant(rows, stream)?;
             return Ok(true);
