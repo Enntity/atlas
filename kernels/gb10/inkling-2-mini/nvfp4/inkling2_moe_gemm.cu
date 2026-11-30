@@ -154,8 +154,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) inkling2_dense_gemm_w4a16(
     const unsigned int N,
     const unsigned int K
 ) {
-    __shared__ __align__(16) W4A16DenseSmem sm;
     atlas_pdl_enter();
+    __shared__ __align__(16) W4A16DenseSmem sm;
     const unsigned int m0 = blockIdx.y * 64u;
     if (m0 >= M) return;
     const unsigned int rows_left = min(64u, M - m0);
