@@ -60,15 +60,19 @@ __device__ __forceinline__ void ink_moe_lowp(
     const unsigned int t = (unsigned int)tiles[1 + blockIdx.y], e = t >> 16;
     const int m_start = offsets[e], m_count = offsets[e + 1] - m_start;
     const unsigned int m0 = (t & 0xFFFFu) * W4_BM;
-    const unsigned int rows_left = (unsigned int)m_count - m0, n0 = blockIdx.x * 128;
+    const unsigned int rows_left = min((unsigned int)m_count - m0, (unsigned int)W4_BM), n0 = blockIdx.x * 128;
     w4_rows(sm, rows, (unsigned int)m_start + m0, rows_left);
     const unsigned long long ne = (unsigned long long)e * N;
     const unsigned char* B = codes + ne * (MX8 ? K : K / 2);
     const unsigned char* S = scales + ne * (MX8 ? K / 32 : K / 16);
     float acc[16][4];
     w4_tile<MX8>(sm, acc, A, As, K, rows_left, B, S, n0, B, S, n0 + 64);
+    // Coalesced SMEM-staged BF16 epilogue reusing sm.a + sm.b (32,768 B = 128 x 128 x 2 B)
+    // to emit full 16-byte uint4 coalesced stores (eliminates 4x partial-sector write amplification).
+    __syncthreads();
+    __nv_bfloat16 (*c_smem)[128] = (__nv_bfloat16 (*)[128])&sm.a[0][0][0];
     const float g = MX8 ? 1.0f : s2[e];
-    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const unsigned int q = lane >> 2, c = lane & 3u, wm = warp & 1u, wn = warp >> 1;
 #pragma unroll
     for (unsigned int h = 0; h < 2; ++h) {
@@ -77,13 +81,23 @@ __device__ __forceinline__ void ink_moe_lowp(
             const unsigned int lr = wm * 64 + mt * 16 + q + 8 * h;
             if (lr >= rows_left) continue;
             const float rs = MX8 ? 1.0f : __fmul_rn(outer[sm.tok[lr]], g);
-            __nv_bfloat16* out = C + ((unsigned long long)m_start + m0 + lr) * N;
 #pragma unroll
             for (unsigned int j = 0; j < 4; ++j) {
-                const unsigned int col = n0 + w4_nt(wn, j) * 8 + 2 * c;
+                const unsigned int col = w4_nt(wn, j) * 8 + 2 * c;
                 const float* a = acc[mt * 4 + j];
-                *(__nv_bfloat162*)&out[col] = __floats2bfloat162_rn(__fmul_rn(a[2 * h], rs), __fmul_rn(a[2 * h + 1], rs));
+                *(__nv_bfloat162*)&c_smem[lr][col] =
+                    __floats2bfloat162_rn(__fmul_rn(a[2 * h], rs), __fmul_rn(a[2 * h + 1], rs));
             }
+        }
+    }
+    __syncthreads();
+    const unsigned int r_base = tid >> 4, c_vec = (tid & 15u) << 3;
+#pragma unroll
+    for (unsigned int step = 0; step < 8u; ++step) {
+        const unsigned int lr = step * 16u + r_base;
+        if (lr < rows_left) {
+            *(uint4*)(C + ((unsigned long long)m_start + m0 + lr) * N + n0 + c_vec) =
+                *(const uint4*)&c_smem[lr][c_vec];
         }
     }
 }
@@ -260,6 +274,77 @@ extern "C" __global__ void __launch_bounds__(128, 4) inkling2_dense_gemm_w4a16(
             if (v1)
                 *(__nv_bfloat162*)&out1[col] = __floats2bfloat162_rn(
                     __fmul_rn(acc[mt][nt][2], fscale), __fmul_rn(acc[mt][nt][3], fscale));
+        }
+    }
+}
+
+// Dense NVFP4 W4A4 prefill GEMM: pre-quantized NVFP4 activations A[M, K/2] (As[M, K/16],
+// a_outer[M]) x Spark NVFP4 weights (codes[N, K/2], scales[N, K/16], scalar scale2) -> BF16 C[M, N].
+// Uses fast BK=128 STAGES=2 pipeline (w4_tile<false>), GROUP_M=8 L2 swizzle, and coalesced uint4 SMEM epilogue.
+// Requires N % 128 == 0, K % 128 == 0, 16B-aligned A/codes/C, 8B-aligned As/scales.
+// grid (ceil(M / 128) * (N / 128), 1, 1), block 256.
+extern "C" __global__ void __launch_bounds__(256, 2) inkling2_dense_gemm_w4a4(
+    const unsigned char* __restrict__ A,
+    const unsigned char* __restrict__ As,
+    const float* __restrict__ a_outer,
+    const unsigned char* __restrict__ codes,
+    const unsigned char* __restrict__ scales,
+    const float scale2,
+    __nv_bfloat16* __restrict__ C,
+    const unsigned int M,
+    const unsigned int N,
+    const unsigned int K
+) {
+    atlas_pdl_enter();
+    __shared__ __align__(16) W4Smem sm;
+    const unsigned int m_tiles = (M + W4_BM - 1u) / W4_BM;
+    const unsigned int n_tiles = N / 128u;
+    constexpr unsigned int GROUP_M = 8u;
+    const unsigned int tiles_per_group = GROUP_M * n_tiles;
+    const unsigned int group_id = blockIdx.x / tiles_per_group;
+    const unsigned int first_m = group_id * GROUP_M;
+    const unsigned int group_m = min(GROUP_M, m_tiles - first_m);
+    const unsigned int in_group = blockIdx.x % tiles_per_group;
+    const unsigned int mt_id = first_m + (in_group % group_m);
+    const unsigned int nt_id = in_group / group_m;
+
+    const unsigned int m0 = mt_id * W4_BM;
+    const unsigned int n0 = nt_id * 128u;
+    if (m0 >= M || n0 >= N) return;
+    const unsigned int rows_left = min((unsigned int)W4_BM, M - m0);
+    w4_rows(sm, nullptr, m0, rows_left);
+
+    float acc[16][4];
+    w4_tile<false>(sm, acc, A, As, K, rows_left, codes, scales, n0, codes, scales, n0 + 64u);
+
+    // Coalesced SMEM-staged BF16 epilogue reusing sm.a + sm.b (32,768 B = 128 x 128 x 2 B).
+    __syncthreads();
+    __nv_bfloat16 (*c_smem)[128] = (__nv_bfloat16 (*)[128])&sm.a[0][0][0];
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned int q = lane >> 2, c = lane & 3u, wm = warp & 1u, wn = warp >> 1;
+#pragma unroll
+    for (unsigned int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (unsigned int mt = 0; mt < 4; ++mt) {
+            const unsigned int lr = wm * 64u + mt * 16u + q + 8u * h;
+            if (lr >= rows_left) continue;
+            const float rs = __fmul_rn(a_outer[m0 + lr], scale2);
+#pragma unroll
+            for (unsigned int j = 0; j < 4; ++j) {
+                const unsigned int col = w4_nt(wn, j) * 8u + 2u * c;
+                const float* a = acc[mt * 4 + j];
+                *(__nv_bfloat162*)&c_smem[lr][col] =
+                    __floats2bfloat162_rn(__fmul_rn(a[2 * h], rs), __fmul_rn(a[2 * h + 1], rs));
+            }
+        }
+    }
+    __syncthreads();
+    const unsigned int r_base = tid >> 4, c_vec = (tid & 15u) << 3;
+#pragma unroll
+    for (unsigned int step = 0; step < 8u; ++step) {
+        const unsigned int r = step * 16u + r_base;
+        if (r < rows_left) {
+            *(uint4*)(C + (size_t)(m0 + r) * N + n0 + c_vec) = *(const uint4*)&c_smem[r][c_vec];
         }
     }
 }

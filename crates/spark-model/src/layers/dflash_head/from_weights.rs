@@ -171,7 +171,7 @@ impl BlockDiffusionDraftHead {
             );
         }
         startup.diagnostics.draft_conf = draft_conf || inkling_conf;
-        let dense_gemv_tc = dense_gemv_tc_kernels(gpu, glm_series);
+        let dense_gemv_tc = dense_gemv_tc_kernels(gpu, glm_series || target_model_type == "inkling2_loop");
         let kernels = DflashKernels {
             // DFlash drafter uses HF's vanilla RMSNorm convention
             // (`out = x * w / RMS(x)`), NOT Atlas's default offset-from-1

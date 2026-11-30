@@ -25,6 +25,8 @@ fn one_tile_to_eight_rows_two_past() {
         handles: [[KernelHandle(1), KernelHandle(2)]; 3],
         wide: [[KernelHandle(0); 3]; 3],
         o2: [KernelHandle(0); 3],
+        t1_k2304: KernelHandle(0),
+        t1_k3072: KernelHandle(0),
     };
     for m in 1..=8 {
         assert_eq!(k.kernel(Family::Qg, m).0, 1, "m={m}");
@@ -40,6 +42,8 @@ fn a_wide_call_takes_the_narrowest_wide_kernel_holding_it() {
         handles: [[KernelHandle(1), KernelHandle(2)]; 3],
         wide: [[KernelHandle(4), KernelHandle(8), KernelHandle(16)]; 3],
         o2: [KernelHandle(0); 3],
+        t1_k2304: KernelHandle(0),
+        t1_k3072: KernelHandle(0),
     };
     assert!(k.wide_kernel(Family::W4a16, 16).is_none());
     assert_eq!(k.wide_kernel(Family::W4a16, 17).map(|h| h.0), Some(4));
@@ -93,6 +97,8 @@ fn only_listed_kernels_are_taken() {
             handles: [[KernelHandle(1), KernelHandle(2)]; 3],
             wide: [[KernelHandle(0); 3]; 3],
             o2: [KernelHandle(0); 3],
+            t1_k2304: KernelHandle(0),
+            t1_k3072: KernelHandle(0),
         },
         replaced: [vec![10, 11], vec![20], vec![30]],
     };

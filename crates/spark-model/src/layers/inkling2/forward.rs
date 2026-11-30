@@ -89,13 +89,15 @@ impl Inkling2Layer {
         );
         let prefill = body == ops::AttnBody::Prefill;
         // Verify batches up to 4 sequences keep the bit-exact decode path (C1..C4
-        // greedy parity with plain decode); from 8 sequences up, wide verify uses
-        // the grouped W4A4/W8A8 MoE + BF16 GEMM + fused gate/norm fast path.
+        // greedy parity with plain decode; avoids 1-CTA msg_gate_norm_r16 & padded
+        // w4a16_gemm at M=16); from 8 sequences up, wide verify uses the grouped
+        // W4A4/W8A8 MoE + dense_gemm_w4a16 + fused gate/norm fast path.
         let exact_small = exact && seqs <= 4;
         let wide_fused = prefill || (!exact_small && n >= 16);
         let gated_inputs = v.pass > 0;
         let fused_gate = gated_inputs && wide_fused && ops::fused_takes(n, false, self.p.gate_rank, h);
-        let rebuilt_msgs = fused_gate && !cfg!(atlas_scale);
+        let fused_gate_norm = fused_gate && !cfg!(atlas_scale) && self.k.msg_gate_norm_r16.0 != 0;
+        let rebuilt_msgs = fused_gate && !fused_gate_norm && !cfg!(atlas_scale);
         let sq = |plane: usize| {
             if fused_gate { s.res_sq.offset(plane * n * 4) } else { DevicePtr::NULL }
         };
@@ -123,18 +125,16 @@ impl Inkling2Layer {
         };
         let in_norm = if has_res && ws.len() == n_in { res_norm(&ws, normed(0)) } else { None };
         if has_res {
-            let out = if in_norm.is_some() { DevicePtr::NULL } else { s.res3 };
+            let (out, out_bf16) = if in_norm.is_some() {
+                (DevicePtr::NULL, DevicePtr::NULL)
+            } else if fused_gate_norm {
+                (DevicePtr::NULL, s.res3)
+            } else {
+                (s.res3, DevicePtr::NULL)
+            };
             self.block_res(
-                gpu,
-                n,
-                s.blocks,
-                v.blocks_before,
-                DevicePtr::NULL,
-                x,
-                w.attn_query,
-                n_in,
-                (out, sq(SQ_RES3), in_norm, DevicePtr::NULL),
-                stream,
+                gpu, n, s.blocks, v.blocks_before, DevicePtr::NULL, x, w.attn_query, n_in,
+                (out, out_bf16, sq(SQ_RES3), in_norm, DevicePtr::NULL), stream,
             )?;
         }
         if gated_inputs {
@@ -142,33 +142,40 @@ impl Inkling2Layer {
                 .loop_layer
                 .context("inkling2: later pass outside the loop")?;
             let q = self.msg_queries.offset(ll * 4 * h * 4);
+            let msg_out = if fused_gate_norm {
+                (DevicePtr::NULL, s.msg4, sq(SQ_MSG4), None, DevicePtr::NULL)
+            } else if rebuilt_msgs {
+                (DevicePtr::NULL, DevicePtr::NULL, sq(SQ_MSG4), None, s.msg_p)
+            } else {
+                (s.msg4, DevicePtr::NULL, sq(SQ_MSG4), None, DevicePtr::NULL)
+            };
             self.block_res(
-                gpu,
-                n,
-                s.msg_blocks,
-                v.message_blocks,
-                DevicePtr::NULL,
-                s.msg_h,
-                q,
-                4,
-                if rebuilt_msgs {
-                    (DevicePtr::NULL, sq(SQ_MSG4), None, s.msg_p)
-                } else {
-                    (s.msg4, sq(SQ_MSG4), None, DevicePtr::NULL)
-                },
+                gpu, n, s.msg_blocks, v.message_blocks, DevicePtr::NULL, s.msg_h, q, 4, msg_out,
                 stream,
             )?;
             let row_elems = n * h;
-            let gate_out = if rebuilt_msgs { s.msg4 } else { res(0) };
+            let gate_out = if fused_gate_norm {
+                DevicePtr::NULL
+            } else if rebuilt_msgs {
+                s.msg4
+            } else {
+                res(0)
+            };
+            let gate_norm = fused_gate_norm.then(|| ops::MsgNorm {
+                w: [ws[0], ws[1], ws[2]],
+                tmp_bf16: s.msg4.offset(4 * rb),
+                normed: normed(0),
+                eps: p.eps,
+            });
             self.msg_gates(
                 gpu, (n, wide_fused), 0..3,
                 (res(0), if v.full { row_elems } else { 0 }),
                 (s.msg4, row_elems), (gate_out, row_elems),
-                (sq(SQ_RES3), sq(SQ_MSG4)), msg(0), stream,
+                (sq(SQ_RES3), sq(SQ_MSG4)), msg(0), gate_norm, stream,
             )?;
         }
         // input norms -> normed3, one launch; layer 0 reads x for all three
-        if in_norm.is_none() {
+        if in_norm.is_none() && !(gated_inputs && fused_gate_norm) {
             let src_f32 = match (gated_inputs && rebuilt_msgs, has_res) {
                 (true, _) => s.msg4,
                 (false, true) => res(0),
@@ -184,35 +191,10 @@ impl Inkling2Layer {
         // each state: k, v, post-attention, post-MLP convs (fp32 elements)
         let kvs = d.kv_dim * (p.conv_k - 1);
         let hs = h * (p.conv_k - 1);
-        self.journal_inputs(gpu, batch, jtable, [s.k_lin, s.v_lin], 0, stream)?;
-        self.conv(
-            gpu,
-            n,
-            seqs,
-            s.k_lin,
-            ops::ConvOut::Plain(s.kc),
-            states,
-            0,
-            w.k_conv,
-            s.dyn_k,
-            d.kv_dim,
-            p.head_dim,
-            stream,
-        )?;
-        self.conv(
-            gpu,
-            n,
-            seqs,
-            s.v_lin,
-            ops::ConvOut::Plain(s.vc),
-            states,
-            kvs,
-            w.v_conv,
-            s.dyn_v,
-            d.kv_dim,
-            p.head_dim,
-            stream,
-        )?;
+        let (k_pool, v_pool) = (
+            kv_cache.k_pool_ptr(self.visit_idx),
+            kv_cache.v_pool_ptr(self.visit_idx),
+        );
         let clip = HeadNorm::Clip {
             threshold: p.qk_clip,
         };
@@ -228,30 +210,6 @@ impl Inkling2Layer {
         self.head_norm(
             gpu,
             n,
-            s.kc,
-            s.kn,
-            DevicePtr::NULL,
-            DevicePtr::NULL,
-            p.kv_heads,
-            p.head_dim,
-            clip,
-            stream,
-        )?;
-        self.head_norm(
-            gpu,
-            n,
-            s.vc,
-            s.vn,
-            DevicePtr::NULL,
-            DevicePtr::NULL,
-            p.kv_heads,
-            p.head_dim,
-            HeadNorm::Rms { eps: p.eps },
-            stream,
-        )?;
-        self.head_norm(
-            gpu,
-            n,
             s.r,
             s.rn,
             w.rel_scale,
@@ -263,15 +221,52 @@ impl Inkling2Layer {
             },
             stream,
         )?;
-
-        // KV of every row first, then each row attends over its own prefix
-        let (k_pool, v_pool) = (
-            kv_cache.k_pool_ptr(self.visit_idx),
-            kv_cache.v_pool_ptr(self.visit_idx),
-        );
-        gm.kv_write(
-            gpu, n, s.kn, s.vn, k_pool, v_pool, kv_slots, p.kv_heads, p.head_dim, bs, stream,
-        )?;
+        let fused_kv = !exact
+            && batch.rows_per_seq > 1
+            && self.k.kv_conv_norm_cache.0 != 0
+            && p.head_dim == 128
+            && p.kv_heads == 8
+            && p.conv_k == 4;
+        if fused_kv {
+            self.kv_conv_norm_cache(
+                gpu, 0, batch.rows_per_seq, seqs, states, k_pool, v_pool, kv_slots, bs, 0, stream,
+            )?;
+        } else {
+            self.journal_inputs(gpu, batch, jtable, [s.k_lin, s.v_lin], 0, stream)?;
+            self.conv(
+                gpu, n, seqs, s.k_lin, ops::ConvOut::Plain(s.kc), states, 0, w.k_conv, s.dyn_k,
+                d.kv_dim, p.head_dim, stream,
+            )?;
+            self.conv(
+                gpu, n, seqs, s.v_lin, ops::ConvOut::Plain(s.vc), states, kvs, w.v_conv, s.dyn_v,
+                d.kv_dim, p.head_dim, stream,
+            )?;
+            self.head_norm(
+                gpu, n, s.kc, s.kn, DevicePtr::NULL, DevicePtr::NULL, p.kv_heads, p.head_dim, clip,
+                stream,
+            )?;
+            self.head_norm(
+                gpu, n, s.vc, s.vn, DevicePtr::NULL, DevicePtr::NULL, p.kv_heads, p.head_dim,
+                HeadNorm::Rms { eps: p.eps }, stream,
+            )?;
+            gm.kv_write(
+                gpu, n, s.kn, s.vn, k_pool, v_pool, kv_slots, p.kv_heads, p.head_dim, bs, stream,
+            )?;
+        }
+        let tail_cap = if prefill && seqs == 1 {
+            super::tail_ckpt::active(self.visit_idx).filter(|&(c, _)| c >= 3 && c < n)
+        } else {
+            None
+        };
+        if let Some((cap, cap_st)) = tail_cap {
+            ops::capture_sconv_state(gpu, &self.k, s.k_lin, cap_st, 0, cap, d.kv_dim, p.conv_k, stream)?;
+            ops::capture_sconv_state(gpu, &self.k, s.v_lin, cap_st, kvs, cap, d.kv_dim, p.conv_k, stream)?;
+        }
+        let wo_fp4 = if body == ops::AttnBody::Prefill && !cfg!(atlas_scale) && p.d_rel == 16 {
+            self.prefill_wo_nvfp4_dst(n)
+        } else {
+            None
+        };
         let gated = if body == ops::AttnBody::Prefill {
             // a prefill chunk of one sequence: tensor cores
             ops::prefill_attn(
@@ -299,6 +294,7 @@ impl Inkling2Layer {
                     sliding_window: if v.full { 0 } else { p.sliding_window },
                     d_rel: p.d_rel,
                     rel_extent: p.rel_extent,
+                    wo_nvfp4: wo_fp4,
                 },
                 stream,
             )?
@@ -348,7 +344,11 @@ impl Inkling2Layer {
         if !gated {
             gm.gate_mul(gpu, s.attn, s.gate, s.gated, n * d.q_dim, stream)?;
         }
-        self.project_wo(gpu, n, exact_small, prefill, stream)?;
+        if wo_fp4.is_some() {
+            self.launch_prefill_w4a4_wo_prequant(n, stream)?;
+        } else {
+            self.project_wo(gpu, n, exact_small, prefill, stream)?;
+        }
         self.journal_inputs(gpu, batch, jtable, [s.proj], 2, stream)?;
         // the post-attention conv adds itself to the residual stream (fp32 resid)
         self.conv(
@@ -371,6 +371,9 @@ impl Inkling2Layer {
             h,
             stream,
         )?;
+        if let Some((cap, cap_st)) = tail_cap {
+            ops::capture_sconv_state(gpu, &self.k, s.proj, cap_st, 2 * kvs, cap, h, p.conv_k, stream)?;
+        }
 
         // block push, MLP input
         if v.boundary {
@@ -388,26 +391,34 @@ impl Inkling2Layer {
             w.mlp_query,
             1,
             match mlp_norm {
-                Some(_) => (DevicePtr::NULL, DevicePtr::NULL, mlp_norm, DevicePtr::NULL),
-                None => (s.mlp_in, sq(SQ_MLP), None, DevicePtr::NULL),
+                Some(_) => (DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, mlp_norm, DevicePtr::NULL),
+                None if fused_gate_norm => (DevicePtr::NULL, s.mlp_in, sq(SQ_MLP), None, DevicePtr::NULL),
+                None => (s.mlp_in, DevicePtr::NULL, sq(SQ_MLP), None, DevicePtr::NULL),
             },
             stream,
         )?;
         if gated_inputs {
-            let mlp_msg = s.msg4.offset(3 * rf);
+            let mlp_msg = s.msg4.offset(3 * if fused_gate_norm { rb } else { rf });
+            let mlp_gate_norm = fused_gate_norm.then(|| ops::MsgNorm {
+                w: [w.mlp_norm; 3],
+                tmp_bf16: s.msg4.offset(4 * rb),
+                normed: s.mlp_normed,
+                eps: p.eps,
+            });
             self.msg_gates(
                 gpu,
                 (n, wide_fused),
                 3..4,
                 (s.mlp_in, 0),
                 (mlp_msg, 0),
-                (s.mlp_in, 0),
+                (if fused_gate_norm { DevicePtr::NULL } else { s.mlp_in }, 0),
                 (sq(SQ_MLP), sq(SQ_MSG4 + 3)),
                 msg(3),
+                mlp_gate_norm,
                 stream,
             )?;
         }
-        if mlp_norm.is_none() {
+        if mlp_norm.is_none() && !(gated_inputs && fused_gate_norm) {
             gm.rmsnorm(
                 gpu,
                 n,
@@ -435,25 +446,25 @@ impl Inkling2Layer {
             p.route_scale,
             stream,
         )?;
-        self.routed_experts(gpu, n, seqs, exact, prefill, stream)?;
-        self.journal_inputs(gpu, batch, jtable, [s.moe_out], 3, stream)?;
-        self.conv(
-            gpu,
-            n,
-            seqs,
-            s.moe_out,
-            ops::ConvOut::Finish {
-                r: s.resid,
-                out: hidden,
-            },
-            states,
-            2 * kvs + hs,
-            KvConv::Static { weight: w.mlp_conv },
-            DevicePtr::NULL,
-            h,
-            h,
-            stream,
-        )?;
+        match self.routed_experts(gpu, n, seqs, exact, !exact, stream)? {
+            super::calls::MoePost::FusedUnpermuteSconv => {
+                let cap_r = tail_cap.map_or(0, |(c, _)| c);
+                self.moe_reduce_sconv(
+                    gpu, n, 0, batch.rows_per_seq, seqs, states, 2 * kvs + hs, hidden, cap_r, stream,
+                )?;
+            }
+            super::calls::MoePost::Standard => {
+                self.journal_inputs(gpu, batch, jtable, [s.moe_out], 3, stream)?;
+                self.conv(
+                    gpu, n, seqs, s.moe_out, ops::ConvOut::Finish { r: s.resid, out: hidden },
+                    states, 2 * kvs + hs, KvConv::Static { weight: w.mlp_conv }, DevicePtr::NULL,
+                    h, h, stream,
+                )?;
+            }
+        }
+        if let Some((cap, cap_st)) = tail_cap {
+            ops::capture_sconv_state(gpu, &self.k, s.moe_out, cap_st, 2 * kvs + hs, cap, h, p.conv_k, stream)?;
+        }
 
         if v.save_prelude {
             gpu.copy_d2d_async(hidden, s.prelude_h, rb, stream)?;
@@ -470,7 +481,7 @@ impl Inkling2Layer {
                 hidden,
                 self.g.output_query,
                 1,
-                (s.final_out, DevicePtr::NULL, None, DevicePtr::NULL),
+                (s.final_out, DevicePtr::NULL, DevicePtr::NULL, None, DevicePtr::NULL),
                 stream,
             )?;
             let out = if leaves { s.loopcd_ref } else { hidden };

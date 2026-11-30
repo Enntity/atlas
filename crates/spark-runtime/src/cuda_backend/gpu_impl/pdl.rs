@@ -458,6 +458,8 @@ pub(super) const QWEN38_PDL_DECODE_KERNELS: &[&str] = &[
     // The row-invariant tensor-core twins of the GEMVs above
     // (ATLAS_SKINNY_MMA), which take their place in decode and verify.
     "skinny_w4a16_t1",
+    "skinny_w4a16_t1_k2304",
+    "skinny_w4a16_t1_k3072",
     "skinny_w4a16_t2",
     "skinny_qg_t1",
     "skinny_qg_t2",

@@ -103,9 +103,10 @@ extern "C" __global__ void inkling2_proj_gemv_mixed(
 }
 
 #if !(defined(__SCALE__) || defined(__HIP_PLATFORM_AMD__))
-// Small-N BF16 Tensor Core GEMM (BM=16, BN=16, 4 K-warps = 128 threads, 4 KB SMEM)
+// Small-N BF16 Tensor Core GEMM (BM=16, BN=32, 4 K-warps = 128 threads, 8 KB SMEM)
 // replacing cuBLASLt on Inkling 2's tiny BF16 projections (sink N=24, dyn_k/v N=32,
-// router N=128) at M > 8. Exact BF16 x BF16 -> FP32 MMA. Requires K % 32 == 0 and
+// router N=128). BN=32 covers sink/dyn_k/dyn_v in 1 N-tile (reads A once!) and halves
+// A traffic on router. Exact BF16 x BF16 -> FP32 MMA. Requires K % 32 == 0 and
 // 16-byte aligned A/W rows.
 template <bool F32Out>
 __device__ __forceinline__ void ink_small_bf16_body(
@@ -118,38 +119,40 @@ __device__ __forceinline__ void ink_small_bf16_body(
     const unsigned int m0,
     const unsigned int n0
 ) {
-    __shared__ float s_red[4][2][32][4];
+    __shared__ float s_red[4][4][32][4];
     const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const unsigned int g = lane >> 2, c = lane & 3u;
     const unsigned int r0 = m0 + g, r1 = r0 + 8u;
     const bool vr0 = r0 < M, vr1 = r1 < M;
-    const unsigned int c0 = n0 + g, c1 = c0 + 8u;
-    const bool vc0 = c0 < N, vc1 = c1 < N;
     const unsigned int chunks = K / 32u;
 
-    float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    float acc[4][4];
+#pragma unroll
+    for (unsigned int nt = 0; nt < 4u; ++nt)
+        acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
     const uint4 z = make_uint4(0u, 0u, 0u, 0u);
     for (unsigned int ch = warp; ch < chunks; ch += 4u) {
         const unsigned int kb = ch * 32u + 8u * c;
         const uint4 a0 = vr0 ? *(const uint4*)(A + (size_t)r0 * K + kb) : z;
         const uint4 a1 = vr1 ? *(const uint4*)(A + (size_t)r1 * K + kb) : z;
-        const uint4 b0 = vc0 ? *(const uint4*)(W + (size_t)c0 * K + kb) : z;
-        const uint4 b1 = vc1 ? *(const uint4*)(W + (size_t)c1 * K + kb) : z;
-        bm_mma(acc[0], a0.x, a1.x, a0.y, a1.y, b0.x, b0.y);
-        bm_mma(acc[0], a0.z, a1.z, a0.w, a1.w, b0.z, b0.w);
-        bm_mma(acc[1], a0.x, a1.x, a0.y, a1.y, b1.x, b1.y);
-        bm_mma(acc[1], a0.z, a1.z, a0.w, a1.w, b1.z, b1.w);
+#pragma unroll
+        for (unsigned int nt = 0; nt < 4u; ++nt) {
+            const unsigned int col = n0 + 8u * nt + g;
+            const uint4 b = col < N ? *(const uint4*)(W + (size_t)col * K + kb) : z;
+            bm_mma(acc[nt], a0.x, a1.x, a0.y, a1.y, b.x, b.y);
+            bm_mma(acc[nt], a0.z, a1.z, a0.w, a1.w, b.z, b.w);
+        }
     }
 
 #pragma unroll
-    for (unsigned int nt = 0; nt < 2; ++nt)
+    for (unsigned int nt = 0; nt < 4u; ++nt)
 #pragma unroll
         for (unsigned int i = 0; i < 4; ++i) s_red[warp][nt][lane][i] = acc[nt][i];
     __syncthreads();
 
     if (warp == 0u) {
 #pragma unroll
-        for (unsigned int nt = 0; nt < 2; ++nt) {
+        for (unsigned int nt = 0; nt < 4u; ++nt) {
             float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
 #pragma unroll
             for (unsigned int w = 0; w < 4; ++w) {
@@ -189,7 +192,7 @@ __device__ __forceinline__ void ink_small_bf16_body(
 }
 
 // Router logits [M, N] FP32 from BF16 A[M, K] and W[N, K].
-// grid (ceil(N / 16), ceil(M / 16), 1), block 128.
+// grid (ceil(N / 32), ceil(M / 16), 1), block 128.
 extern "C" __global__ void __launch_bounds__(128) inkling2_small_bf16_gemm_f32(
     const __nv_bfloat16* __restrict__ A,
     const __nv_bfloat16* __restrict__ W,
@@ -199,11 +202,11 @@ extern "C" __global__ void __launch_bounds__(128) inkling2_small_bf16_gemm_f32(
     const unsigned int K
 ) {
     atlas_pdl_enter();
-    ink_small_bf16_body<true>(A, W, C, M, N, K, blockIdx.y * 16u, blockIdx.x * 16u);
+    ink_small_bf16_body<true>(A, W, C, M, N, K, blockIdx.y * 16u, blockIdx.x * 32u);
 }
 
 // Up to three small BF16 projections (sink, dyn_k, dyn_v) fused into one launch.
-// grid (ceil(N0/16) + ceil(N1/16) + ceil(N2/16), ceil(M / 16), 1), block 128.
+// grid (ceil(N0/32) + ceil(N1/32) + ceil(N2/32), ceil(M / 16), 1), block 128.
 extern "C" __global__ void __launch_bounds__(128) inkling2_small_bf16_gemm_3(
     const __nv_bfloat16* __restrict__ A0, const __nv_bfloat16* __restrict__ W0, __nv_bfloat16* __restrict__ C0, unsigned int N0,
     const __nv_bfloat16* __restrict__ A1, const __nv_bfloat16* __restrict__ W1, __nv_bfloat16* __restrict__ C1, unsigned int N1,
@@ -212,14 +215,14 @@ extern "C" __global__ void __launch_bounds__(128) inkling2_small_bf16_gemm_3(
     const unsigned int K
 ) {
     atlas_pdl_enter();
-    const unsigned int t0 = (N0 + 15u) / 16u, t1 = (N1 + 15u) / 16u;
+    const unsigned int t0 = (N0 + 31u) / 32u, t1 = (N1 + 31u) / 32u;
     const unsigned int bx = blockIdx.x, m0 = blockIdx.y * 16u;
     if (bx < t0) {
-        ink_small_bf16_body<false>(A0, W0, C0, M, N0, K, m0, bx * 16u);
+        ink_small_bf16_body<false>(A0, W0, C0, M, N0, K, m0, bx * 32u);
     } else if (bx < t0 + t1) {
-        ink_small_bf16_body<false>(A1, W1, C1, M, N1, K, m0, (bx - t0) * 16u);
+        ink_small_bf16_body<false>(A1, W1, C1, M, N1, K, m0, (bx - t0) * 32u);
     } else {
-        ink_small_bf16_body<false>(A2, W2, C2, M, N2, K, m0, (bx - t0 - t1) * 16u);
+        ink_small_bf16_body<false>(A2, W2, C2, M, N2, K, m0, (bx - t0 - t1) * 32u);
     }
 }
 #endif

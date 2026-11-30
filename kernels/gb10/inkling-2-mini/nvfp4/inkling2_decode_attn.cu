@@ -46,8 +46,19 @@
 #define MAX_D_REL 32
 
 __device__ __forceinline__ void ink_unpack2(unsigned int packed, float& v0, float& v1) {
-    v0 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(packed & 0xFFFF)));
-    v1 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(packed >> 16)));
+    v0 = __uint_as_float(packed << 16);
+    v1 = __uint_as_float(packed & 0xFFFF0000u);
+}
+
+__device__ __forceinline__ uint2 ink_ld_kv(const void* p) {
+#if defined(__SCALE__) || defined(__HIP_PLATFORM_AMD__)
+    return *(const uint2*)p;
+#else
+    uint2 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+#endif
 }
 
 // partials[((row * num_q_heads + head) * splits + split) * (HDIM + 2)]: m, l, o[HDIM]
@@ -117,12 +128,17 @@ extern "C" __global__ void inkling2_decode_attn(
     const int* table = block_tables + row * max_blocks_per_seq;
     const unsigned long long head_stride_kv = (unsigned long long)num_kv_heads * HDIM;
     const unsigned long long page_stride = (unsigned long long)block_size * head_stride_kv;
+    const bool bs_pow2 = (block_size & (block_size - 1u)) == 0u;
+    const unsigned int bs_shift = bs_pow2 ? (__ffs(block_size) - 1u) : 0u;
+    const unsigned int bs_mask = block_size - 1u;
     for (unsigned int pos = s_start + warp_id; pos < s_end; pos += NUM_WARPS) {
-        const unsigned long long base = (unsigned long long)(unsigned int)table[pos / block_size] * page_stride
-                                      + (unsigned long long)(pos % block_size) * head_stride_kv
+        const unsigned int blk_i = bs_pow2 ? (pos >> bs_shift) : (pos / block_size);
+        const unsigned int blk_o = bs_pow2 ? (pos & bs_mask) : (pos % block_size);
+        const unsigned long long base = (unsigned long long)(unsigned int)table[blk_i] * page_stride
+                                      + (unsigned long long)blk_o * head_stride_kv
                                       + (unsigned long long)kv_head * HDIM + vec_offset;
-        const uint2 kv = *(const uint2*)(K_cache + base);
-        const uint2 vv = *(const uint2*)(V_cache + base);
+        const uint2 kv = ink_ld_kv(K_cache + base);
+        const uint2 vv = ink_ld_kv(V_cache + base);
         float k[VEC_BF16], v[VEC_BF16];
         ink_unpack2(kv.x, k[0], k[1]);
         ink_unpack2(kv.y, k[2], k[3]);
@@ -326,14 +342,19 @@ __device__ __forceinline__ void inkling2_decode_attn_mr_body(
     const unsigned int q_pos0 = q_pos[0];
     const unsigned long long head_stride_kv = (unsigned long long)num_kv_heads * HDIM;
     const unsigned long long page_stride = (unsigned long long)block_size * head_stride_kv;
+    const bool bs_pow2 = (block_size & (block_size - 1u)) == 0u;
+    const unsigned int bs_shift = bs_pow2 ? (__ffs(block_size) - 1u) : 0u;
+    const unsigned int bs_mask = block_size - 1u;
 
     for (unsigned int pos = min_start + warp_id; pos < max_end; pos += NUM_WARPS) {
         const int* tbl = (pos <= q_pos0) ? table0 : table_last;
-        const unsigned long long base = (unsigned long long)(unsigned int)tbl[pos / block_size] * page_stride
-                                      + (unsigned long long)(pos % block_size) * head_stride_kv
+        const unsigned int blk_i = bs_pow2 ? (pos >> bs_shift) : (pos / block_size);
+        const unsigned int blk_o = bs_pow2 ? (pos & bs_mask) : (pos % block_size);
+        const unsigned long long base = (unsigned long long)(unsigned int)tbl[blk_i] * page_stride
+                                      + (unsigned long long)blk_o * head_stride_kv
                                       + (unsigned long long)kv_head * HDIM + vec_offset;
-        const uint2 kv = *(const uint2*)(K_cache + base);
-        const uint2 vv = *(const uint2*)(V_cache + base);
+        const uint2 kv = ink_ld_kv(K_cache + base);
+        const uint2 vv = ink_ld_kv(V_cache + base);
         float k[VEC_BF16], v[VEC_BF16];
         ink_unpack2(kv.x, k[0], k[1]);
         ink_unpack2(kv.y, k[2], k[3]);
@@ -450,6 +471,66 @@ extern "C" __global__ void inkling2_decode_attn_mr4(
     const unsigned int d_rel, const unsigned int rel_extent) {
     atlas_pdl_enter();
     inkling2_decode_attn_mr_body<4>(Q, K_cache, V_cache, partials, block_tables, positions, rel, rel_proj,
+        max_blocks_per_seq, num_q_heads, num_kv_heads, block_size, inv_sqrt_d, q_stride, sliding_window,
+        d_rel, rel_extent);
+}
+
+extern "C" __global__ void inkling2_decode_attn_mr5(
+    const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K_cache,
+    const __nv_bfloat16* __restrict__ V_cache, float* __restrict__ partials,
+    const int* __restrict__ block_tables, const int* __restrict__ positions,
+    const __nv_bfloat16* __restrict__ rel, const __nv_bfloat16* __restrict__ rel_proj,
+    const unsigned int max_blocks_per_seq, const unsigned int num_q_heads,
+    const unsigned int num_kv_heads, const unsigned int block_size, const float inv_sqrt_d,
+    const unsigned int q_stride, const unsigned int sliding_window,
+    const unsigned int d_rel, const unsigned int rel_extent) {
+    atlas_pdl_enter();
+    inkling2_decode_attn_mr_body<5>(Q, K_cache, V_cache, partials, block_tables, positions, rel, rel_proj,
+        max_blocks_per_seq, num_q_heads, num_kv_heads, block_size, inv_sqrt_d, q_stride, sliding_window,
+        d_rel, rel_extent);
+}
+
+extern "C" __global__ void inkling2_decode_attn_mr6(
+    const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K_cache,
+    const __nv_bfloat16* __restrict__ V_cache, float* __restrict__ partials,
+    const int* __restrict__ block_tables, const int* __restrict__ positions,
+    const __nv_bfloat16* __restrict__ rel, const __nv_bfloat16* __restrict__ rel_proj,
+    const unsigned int max_blocks_per_seq, const unsigned int num_q_heads,
+    const unsigned int num_kv_heads, const unsigned int block_size, const float inv_sqrt_d,
+    const unsigned int q_stride, const unsigned int sliding_window,
+    const unsigned int d_rel, const unsigned int rel_extent) {
+    atlas_pdl_enter();
+    inkling2_decode_attn_mr_body<6>(Q, K_cache, V_cache, partials, block_tables, positions, rel, rel_proj,
+        max_blocks_per_seq, num_q_heads, num_kv_heads, block_size, inv_sqrt_d, q_stride, sliding_window,
+        d_rel, rel_extent);
+}
+
+extern "C" __global__ void inkling2_decode_attn_mr7(
+    const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K_cache,
+    const __nv_bfloat16* __restrict__ V_cache, float* __restrict__ partials,
+    const int* __restrict__ block_tables, const int* __restrict__ positions,
+    const __nv_bfloat16* __restrict__ rel, const __nv_bfloat16* __restrict__ rel_proj,
+    const unsigned int max_blocks_per_seq, const unsigned int num_q_heads,
+    const unsigned int num_kv_heads, const unsigned int block_size, const float inv_sqrt_d,
+    const unsigned int q_stride, const unsigned int sliding_window,
+    const unsigned int d_rel, const unsigned int rel_extent) {
+    atlas_pdl_enter();
+    inkling2_decode_attn_mr_body<7>(Q, K_cache, V_cache, partials, block_tables, positions, rel, rel_proj,
+        max_blocks_per_seq, num_q_heads, num_kv_heads, block_size, inv_sqrt_d, q_stride, sliding_window,
+        d_rel, rel_extent);
+}
+
+extern "C" __global__ void inkling2_decode_attn_mr8(
+    const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ K_cache,
+    const __nv_bfloat16* __restrict__ V_cache, float* __restrict__ partials,
+    const int* __restrict__ block_tables, const int* __restrict__ positions,
+    const __nv_bfloat16* __restrict__ rel, const __nv_bfloat16* __restrict__ rel_proj,
+    const unsigned int max_blocks_per_seq, const unsigned int num_q_heads,
+    const unsigned int num_kv_heads, const unsigned int block_size, const float inv_sqrt_d,
+    const unsigned int q_stride, const unsigned int sliding_window,
+    const unsigned int d_rel, const unsigned int rel_extent) {
+    atlas_pdl_enter();
+    inkling2_decode_attn_mr_body<8>(Q, K_cache, V_cache, partials, block_tables, positions, rel, rel_proj,
         max_blocks_per_seq, num_q_heads, num_kv_heads, block_size, inv_sqrt_d, q_stride, sliding_window,
         d_rel, rel_extent);
 }

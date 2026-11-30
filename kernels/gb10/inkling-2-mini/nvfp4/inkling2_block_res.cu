@@ -200,7 +200,8 @@ __device__ __forceinline__ void ink_bf16x8(const uint4 u, float* f) {
     }
 }
 
-extern "C" __global__ void __launch_bounds__(1024) inkling2_block_res_row(
+template <int MAX_Q>
+__device__ __forceinline__ void ink_block_res_row_impl(
     const __nv_bfloat16* __restrict__ blocks,
     const float* __restrict__ partial_f32,
     const __nv_bfloat16* __restrict__ partial_bf16,
@@ -211,7 +212,7 @@ extern "C" __global__ void __launch_bounds__(1024) inkling2_block_res_row(
     const unsigned int nb,
     const unsigned int row_stride,
     const unsigned long long block_stride,
-    const unsigned int nq,
+    const unsigned int nq_arg,
     const float eps,
     float* __restrict__ sq,                     // [nq, rows] or NULL
     const __nv_bfloat16* __restrict__ nw0,      // output q's norm weight (normed only)
@@ -219,11 +220,13 @@ extern "C" __global__ void __launch_bounds__(1024) inkling2_block_res_row(
     const __nv_bfloat16* __restrict__ nw2,
     __nv_bfloat16* __restrict__ normed,         // [nq, rows, H] or NULL
     const float norm_eps,
-    float* __restrict__ p_out                   // [rows, INK_MAX_Q, INK_MAX_STATES] or NULL
+    float* __restrict__ p_out,                  // [rows, INK_MAX_Q, INK_MAX_STATES] or NULL
+    __nv_bfloat16* __restrict__ out_bf16        // [nq, rows, H] BF16 or NULL
 ) {
-    atlas_pdl_enter();
-    __shared__ float red[32][INK_RES_PER];
-    __shared__ float p[INK_MAX_Q][INK_MAX_STATES];   // softmax weight x rstd
+    constexpr unsigned int PER = INK_MAX_STATES * (1 + MAX_Q);
+    const unsigned int nq = MAX_Q == 1 ? 1u : nq_arg;
+    __shared__ float red[32][PER];
+    __shared__ float p[MAX_Q][INK_MAX_STATES];   // softmax weight x rstd
     const unsigned long long row = blockIdx.x;
     const unsigned int ns = nb + 1, e0 = threadIdx.x * 8, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned int warps = blockDim.x / 32;
@@ -247,43 +250,51 @@ extern "C" __global__ void __launch_bounds__(1024) inkling2_block_res_row(
 #pragma unroll
             for (int i = 0; i < 8; i++) f[i] = pt[i];
     };
-    float qv[INK_MAX_Q][8];
+    float qv[MAX_Q][8];
 #pragma unroll
-    for (unsigned int q = 0; q < INK_MAX_Q; q++)
+    for (unsigned int q = 0; q < (unsigned int)MAX_Q; q++) {
+        if (MAX_Q == 1 || q < nq) {
+            const float* qp = queries + (unsigned long long)q * H + e0;
+            const float4 qa = *(const float4*)qp, qb = *(const float4*)(qp + 4);
+            qv[q][0] = qa.x; qv[q][1] = qa.y; qv[q][2] = qa.z; qv[q][3] = qa.w;
+            qv[q][4] = qb.x; qv[q][5] = qb.y; qv[q][6] = qb.z; qv[q][7] = qb.w;
+        } else {
 #pragma unroll
-        for (int i = 0; i < 8; i++) qv[q][i] = q < nq ? queries[(unsigned long long)q * H + e0 + i] : 0.0f;
+            for (int i = 0; i < 8; i++) qv[q][i] = 0.0f;
+        }
+    }
 
     // per state: sum of squares and each query's dot, reduced over the CTA
 #pragma unroll
     for (unsigned int j = 0; j < INK_MAX_STATES; j++) {
         if (j >= ns) break;
-        float f[8], acc[1 + INK_MAX_Q] = {};
+        float f[8], acc[1 + MAX_Q] = {};
         state(j, f);
 #pragma unroll
         for (int i = 0; i < 8; i++) {
             acc[0] += f[i] * f[i];
 #pragma unroll
-            for (unsigned int q = 0; q < INK_MAX_Q; q++) acc[1 + q] += qv[q][i] * f[i];
+            for (unsigned int q = 0; q < (unsigned int)MAX_Q; q++) acc[1 + q] += qv[q][i] * f[i];
         }
 #pragma unroll
-        for (unsigned int q = 0; q <= INK_MAX_Q; q++) {
+        for (unsigned int q = 0; q <= (unsigned int)MAX_Q; q++) {
             float v = acc[q];
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffff, v, off);
-            if (lane == 0) red[warp][j * (1 + INK_MAX_Q) + q] = v;
+            if (lane == 0) red[warp][j * (1 + MAX_Q) + q] = v;
         }
     }
     __syncthreads();
     if (threadIdx.x < nq) {
-        const unsigned int q = threadIdx.x;
+        const unsigned int q = MAX_Q == 1 ? 0u : threadIdx.x;
         float logit[INK_MAX_STATES], rstd[INK_MAX_STATES], mx = -1e30f;
 #pragma unroll
         for (unsigned int j = 0; j < INK_MAX_STATES; j++) {
             if (j >= ns) break;
             float ss = 0.0f, d = 0.0f;
             for (unsigned int w = 0; w < warps; w++) {
-                ss += red[w][j * (1 + INK_MAX_Q)];
-                d += red[w][j * (1 + INK_MAX_Q) + 1 + q];
+                ss += red[w][j * (1 + MAX_Q)];
+                d += red[w][j * (1 + MAX_Q) + 1 + q];
             }
             rstd[j] = rsqrtf(ss / (float)H + eps);
             logit[j] = d * rstd[j] * rsqrtf((float)H);
@@ -305,38 +316,48 @@ extern "C" __global__ void __launch_bounds__(1024) inkling2_block_res_row(
     }
     __syncthreads();
 
-    // outputs from the registers
-    float o[INK_MAX_Q][8] = {};
+    // Single pass over states in registers (zero re-unpacking of bs[j]).
+    float o[MAX_Q][8] = {};
 #pragma unroll
     for (unsigned int j = 0; j < INK_MAX_STATES; j++) {
         if (j >= ns) break;
         float f[8];
         state(j, f);
 #pragma unroll
-        for (unsigned int q = 0; q < INK_MAX_Q; q++) {
-            const float w = q < nq ? p[q][j] : 0.0f;
+        for (unsigned int q = 0; q < (unsigned int)MAX_Q; q++) {
+            const float w = (MAX_Q == 1 || q < nq) ? p[q][j] : 0.0f;
 #pragma unroll
             for (int i = 0; i < 8; i++) o[q][i] += w * f[i];
         }
     }
-    float ss[INK_MAX_Q];
+    float ss[MAX_Q];
 #pragma unroll
-    for (unsigned int q = 0; q < INK_MAX_Q; q++) {
+    for (unsigned int q = 0; q < (unsigned int)MAX_Q; q++) {
         ss[q] = 0.0f;
-        if (q >= nq) break;
+        if (MAX_Q > 1 && q >= nq) break;
         if (out != nullptr) {
             float* dst = out + ((unsigned long long)q * rows + row) * H + e0;
             *(float4*)dst = make_float4(o[q][0], o[q][1], o[q][2], o[q][3]);
             *(float4*)(dst + 4) = make_float4(o[q][4], o[q][5], o[q][6], o[q][7]);
+        }
+        if (out_bf16 != nullptr) {
+            unsigned int pk[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const __nv_bfloat162 b = __floats2bfloat162_rn(o[q][2 * i], o[q][2 * i + 1]);
+                pk[i] = *(const unsigned int*)&b;
+            }
+            *(uint4*)(out_bf16 + ((unsigned long long)q * rows + row) * H + e0) =
+                make_uint4(pk[0], pk[1], pk[2], pk[3]);
         }
 #pragma unroll
         for (int i = 0; i < 8; i++) ss[q] += o[q][i] * o[q][i];
     }
     if (sq == nullptr && normed == nullptr) return;
     __syncthreads();   // red is reused
-    __shared__ float tot[INK_MAX_Q];
+    __shared__ float tot[MAX_Q];
 #pragma unroll
-    for (unsigned int q = 0; q < INK_MAX_Q; q++) {
+    for (unsigned int q = 0; q < (unsigned int)MAX_Q; q++) {
         float v = ss[q];
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffff, v, off);
@@ -344,17 +365,18 @@ extern "C" __global__ void __launch_bounds__(1024) inkling2_block_res_row(
     }
     __syncthreads();
     if (threadIdx.x < nq) {
+        const unsigned int q = MAX_Q == 1 ? 0u : threadIdx.x;
         float v = 0.0f;
-        for (unsigned int w = 0; w < warps; w++) v += red[w][threadIdx.x];
-        tot[threadIdx.x] = v;
-        if (sq != nullptr) sq[(unsigned long long)threadIdx.x * rows + row] = v;
+        for (unsigned int w = 0; w < warps; w++) v += red[w][q];
+        tot[q] = v;
+        if (sq != nullptr) sq[(unsigned long long)q * rows + row] = v;
     }
     if (normed == nullptr) return;
     __syncthreads();
 #pragma unroll
-    for (unsigned int q = 0; q < INK_MAX_Q; q++) {
-        if (q >= nq) break;
-        const __nv_bfloat16* w = q == 0 ? nw0 : (q == 1 ? nw1 : nw2);
+    for (unsigned int q = 0; q < (unsigned int)MAX_Q; q++) {
+        if (MAX_Q > 1 && q >= nq) break;
+        const __nv_bfloat16* w = (MAX_Q == 1 || q == 0) ? nw0 : (q == 1 ? nw1 : nw2);
         const float rstd = rsqrtf(tot[q] / (float)H + norm_eps);
         float wf[8];
         ink_bf16x8(*(const uint4*)(w + e0), wf);
@@ -368,4 +390,28 @@ extern "C" __global__ void __launch_bounds__(1024) inkling2_block_res_row(
         }
         *(uint4*)(normed + ((unsigned long long)q * rows + row) * H + e0) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
     }
+}
+
+#define INK_BRR_ARGS                                                                                        \
+    const __nv_bfloat16 *__restrict__ blocks, const float *__restrict__ partial_f32,                        \
+        const __nv_bfloat16 *__restrict__ partial_bf16, const float *__restrict__ queries,                  \
+        float *__restrict__ out, const unsigned int rows, const unsigned int H, const unsigned int nb,      \
+        const unsigned int row_stride, const unsigned long long block_stride, const unsigned int nq,        \
+        const float eps, float *__restrict__ sq, const __nv_bfloat16 *__restrict__ nw0,                     \
+        const __nv_bfloat16 *__restrict__ nw1, const __nv_bfloat16 *__restrict__ nw2,                       \
+        __nv_bfloat16 *__restrict__ normed, const float norm_eps, float *__restrict__ p_out,                \
+        __nv_bfloat16 *__restrict__ out_bf16
+
+extern "C" __global__ void __launch_bounds__(512) inkling2_block_res_row(INK_BRR_ARGS) {
+    atlas_pdl_enter();
+    ink_block_res_row_impl<INK_MAX_Q>(
+        blocks, partial_f32, partial_bf16, queries, out, rows, H, nb, row_stride, block_stride, nq, eps,
+        sq, nw0, nw1, nw2, normed, norm_eps, p_out, out_bf16);
+}
+
+extern "C" __global__ void __launch_bounds__(512) inkling2_block_res_row_q1(INK_BRR_ARGS) {
+    atlas_pdl_enter();
+    ink_block_res_row_impl<1>(
+        blocks, partial_f32, partial_bf16, queries, out, rows, H, nb, row_stride, block_stride, nq, eps,
+        sq, nw0, nw1, nw2, normed, norm_eps, p_out, out_bf16);
 }

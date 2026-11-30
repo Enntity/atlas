@@ -28,16 +28,9 @@
 //!   (tensor-core tiers, any row count), `mxfp8` 44 MB (up to 32 rows).
 //!
 //! Two upload levers change no value at all:
-//! `ATLAS_DFLASH_CTX_ASYNC_POS=1` uploads the precompute's RoPE positions in
-//! stream order instead of after a drain of the stream (`precompute_ctx_kv`
-//! step 4). Without it the host waits for the `fc` and K/V projections and
-//! then launches the ~17 small ops of the append's tail one by one while the
-//! GPU idles (a ~0.4 ms gap a C1 propose in the 2026-10-03 nsys profiles).
-//! `ATLAS_DFLASH_ASYNC_UPLOADS=1` does the same for the block forward's
-//! positions, query tokens and attention arguments (`forward_block`): each
-//! drained the stream behind the context append, ~0.3 ms of host wait and
-//! ~0.03 ms of idle GPU a C1 prose propose (RC2 nsys, 2026-10-12). Pageable
-//! sources are staged by the driver when the call returns.
+//! - `ATLAS_DFLASH_CTX_ASYNC_POS=1`: uploads context precompute positions in
+//!   stream order without draining the stream.
+//! - `ATLAS_DFLASH_ASYNC_UPLOADS=1`: same for block forward uploads.
 //!
 //! Row blocks the tiers cannot take fall back to the BF16 weights.
 
@@ -131,9 +124,10 @@ fn env_on(name: &str) -> bool {
 /// Shared install/dispatch eligibility: every 32-row piece must have a tier.
 pub(super) fn nvfp4_tc_supported(m: u32) -> bool {
     m > 0
-        && (0..m)
-            .step_by(32)
-            .all(|r0| crate::layers::w4a16_gemv_tiers::tc_kernel((m - r0).min(32)).0 != 0)
+        && (ops::skinny_mma::active().is_some()
+            || (0..m)
+                .step_by(32)
+                .all(|r0| crate::layers::w4a16_gemv_tiers::tc_kernel((m - r0).min(32)).0 != 0))
 }
 
 impl BlockDiffusionDraftHead {
@@ -186,10 +180,12 @@ impl BlockDiffusionDraftHead {
 
     /// A twin of every conv's `kernel_projection` (`ATLAS_DFLASH_CONV_TWIN`).
     fn install_conv_twins(&mut self, gpu: &dyn GpuBackend, kind: ConvTwinKind) -> Result<()> {
-        if kind == ConvTwinKind::Nvfp4 && crate::layers::w4a16_gemv_tiers::tc_kernel(8).0 == 0 {
+        if kind == ConvTwinKind::Nvfp4
+            && crate::layers::w4a16_gemv_tiers::tc_kernel(8).0 == 0
+            && ops::skinny_mma::active().is_none()
+        {
             tracing::warn!(
-                "ATLAS_DFLASH_CONV_TWIN=nvfp4 without the tensor-core w4a16 tiers \
-                 (ATLAS_W4A16_TC=1): the convs keep reading BF16"
+                "ATLAS_DFLASH_CONV_TWIN=nvfp4 without tensor-core/skinny tiers: convs keep BF16"
             );
         }
         for i in 0..self.layers.len() {
@@ -445,8 +441,9 @@ impl BlockDiffusionDraftHead {
     ) -> Result<bool> {
         let tier = crate::layers::w4a16_gemv_tiers::tc_kernel;
         let pieces = || (0..m).step_by(32).map(move |r0| (r0, (m - r0).min(32)));
-        if !nvfp4_tc_supported(m) {
-            return Ok(false);
+        let tc_ok = m > 0 && pieces().all(|(_, rows)| tier(rows).0 != 0);
+        if !tc_ok {
+            return self.nvfp4_skinny_rows(gpu, w, input, out, m, n, k, stream);
         }
         for (r0, rows) in pieces() {
             ops::w4a16_gemv_batchm(

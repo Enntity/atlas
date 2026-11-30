@@ -9,6 +9,12 @@ use super::layer::Inkling2Layer;
 use super::ops::{self, BlockRes, HeadNorm, HeadNormArgs, MoeDecode, MsgGate, ShortConv};
 use super::weights::KvConv;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MoePost {
+    Standard,
+    FusedUnpermuteSconv,
+}
+
 impl Inkling2Layer {
     /// One short conv over the batch's rows; `states` is this visit's state
     /// table, `state_offset` the conv's place (fp32 elements) in each state.
@@ -67,7 +73,13 @@ impl Inkling2Layer {
         partial_bf16: DevicePtr,
         queries: DevicePtr,
         nq: usize,
-        (out, sq, norm, p_out): (DevicePtr, DevicePtr, Option<ops::ResNorm>, DevicePtr),
+        (out, out_bf16, sq, norm, p_out): (
+            DevicePtr,
+            DevicePtr,
+            DevicePtr,
+            Option<ops::ResNorm>,
+            DevicePtr,
+        ),
         stream: u64,
     ) -> Result<()> {
         ops::block_res(
@@ -89,6 +101,7 @@ impl Inkling2Layer {
                 sq,
                 norm,
                 p_out,
+                out_bf16,
                 eps: 1e-6,
             },
             stream,
@@ -110,6 +123,7 @@ impl Inkling2Layer {
         (out, out_stride): (DevicePtr, usize),
         (sq_h, sq_m): (DevicePtr, DevicePtr),
         msg: Option<ops::MsgSources>,
+        norm: Option<ops::MsgNorm>,
         stream: u64,
     ) -> Result<()> {
         let gates = self
@@ -130,6 +144,7 @@ impl Inkling2Layer {
                 sq_h,
                 sq_m,
                 msg,
+                norm,
                 z: self.shared.gate_z,
                 rows: n,
                 decode_rows: !prefill,
@@ -181,29 +196,29 @@ impl Inkling2Layer {
     /// `ids` / `weights`, input `mlp_normed`, output `moe_out`): grouped GEMMs
     /// for prefill-sized row counts, the decode GEMVs otherwise and for every
     /// verify run (`exact`: the decode numerics, BF16 expert inputs).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn routed_experts(
         &self,
         gpu: &dyn GpuBackend,
         n: usize,
         seqs: usize,
         exact: bool,
-        prefill: bool,
+        allow_fuse_sconv: bool,
         stream: u64,
-    ) -> Result<()> {
+    ) -> Result<MoePost> {
         let (s, w, d, p, h) = (&self.shared, &self.w, &self.dims, &self.p, self.dims.hidden);
         if n > 1 {
-            // C1..C4 verify keeps exact decode MoE (`moe_batched`); above 4 seqs,
-            // grouped W4A4/W8A8 MoE reads each expert once on tensor cores.
-            // Decode/verify rows use `w.experts` (Spark NVFP4 overlay for L20-23);
-            // prefill chunks keep `w.prefill_experts` (checkpoint MXFP8).
             let grouped = n >= ops::MOE_GROUPED_MIN_ROWS && (!exact || seqs > 4);
+            let skip_unpermute = allow_fuse_sconv
+                && grouped
+                && !cfg!(atlas_scale)
+                && self.k.moe_reduce_sconv.0 != 0
+                && p.conv_k == 4
+                && h.is_multiple_of(8)
+                && d.top_k <= 16;
             let args = ops::MoePrefill {
                 x: s.mlp_normed,
-                experts: if prefill {
-                    w.prefill_experts
-                } else {
-                    w.experts
-                },
+                experts: w.experts,
                 expert_ids: s.ids,
                 weights: s.weights,
                 gu: s.gu,
@@ -218,12 +233,18 @@ impl Inkling2Layer {
                 num_experts: d.experts,
                 gate_softcap: p.gate_softcap,
                 up_softcap: p.up_softcap,
+                skip_unpermute,
             };
             if grouped {
                 ops::moe_prefill(gpu, &self.k, &args, stream)?;
             } else {
                 ops::moe_batched(gpu, &self.k, &args, stream)?;
             }
+            return Ok(if skip_unpermute {
+                MoePost::FusedUnpermuteSconv
+            } else {
+                MoePost::Standard
+            });
         } else {
             ops::moe_decode(
                 gpu,
@@ -247,7 +268,102 @@ impl Inkling2Layer {
                 stream,
             )?;
         }
-        Ok(())
+        Ok(MoePost::Standard)
+    }
+
+    /// Fused K+V conv (k=4, static/dynamic) + K L2-clip + V RMSNorm + paged KV cache write.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn kv_conv_norm_cache(
+        &self,
+        gpu: &dyn GpuBackend,
+        row0: usize,
+        rows_per_seq: usize,
+        num_seqs: usize,
+        states: DevicePtr,
+        k_pool: DevicePtr,
+        v_pool: DevicePtr,
+        slots: DevicePtr,
+        block_size: usize,
+        kv_write_start: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let (s, w, d, p) = (&self.shared, &self.w, &self.dims, &self.p);
+        let kvs = d.kv_dim * (p.conv_k - 1);
+        let (kw, dyn_k) = match w.k_conv {
+            KvConv::Static { weight } => (weight, DevicePtr::NULL),
+            KvConv::Dynamic { static_w, .. } => (static_w, s.dyn_k.offset(row0 * d.dyn_dim * 2)),
+        };
+        let (vw, dyn_v) = match w.v_conv {
+            KvConv::Static { weight } => (weight, DevicePtr::NULL),
+            KvConv::Dynamic { static_w, .. } => (static_w, s.dyn_v.offset(row0 * d.dyn_dim * 2)),
+        };
+        ops::kv_conv_norm_cache(
+            gpu,
+            &self.k,
+            &ops::KvConvNormCache {
+                k_lin: s.k_lin.offset(row0 * d.kv_dim * 2),
+                v_lin: s.v_lin.offset(row0 * d.kv_dim * 2),
+                states,
+                k_state_off: 0,
+                v_state_off: kvs,
+                kw,
+                vw,
+                dyn_k,
+                dyn_v,
+                k_pool,
+                v_pool,
+                slots,
+                rows_per_seq,
+                num_seqs,
+                dyn_stride: p.kv_heads * p.conv_k,
+                block_size,
+                kv_write_start,
+                qk_clip: p.qk_clip,
+                eps: p.eps,
+            },
+            stream,
+        )
+    }
+
+    /// Fused MoE weighted unpermute-reduce + post-MLP static short conv + Finish residual add.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn moe_reduce_sconv(
+        &self,
+        gpu: &dyn GpuBackend,
+        total_rows: usize,
+        row0: usize,
+        rows_per_seq: usize,
+        num_seqs: usize,
+        states: DevicePtr,
+        state_off: usize,
+        out_hidden: DevicePtr,
+        cap_local: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let (s, w, d) = (&self.shared, &self.w, &self.dims);
+        let h = d.hidden;
+        let to_perm = ops::moe_to_perm_ptr(s.moe_sort, total_rows, d.top_k, d.experts);
+        ops::moe_reduce_sconv(
+            gpu,
+            &self.k,
+            &ops::MoeReduceSconv {
+                expert_out: s.y,
+                to_perm: to_perm.offset(row0 * d.top_k * 4),
+                topk_weights: s.weights.offset(row0 * d.top_k * 4),
+                states,
+                state_off,
+                weight: w.mlp_conv,
+                res_r: s.resid.offset(row0 * h * 4),
+                out_bf16: out_hidden.offset(row0 * h * 2),
+                moe_out_tail: s.moe_out.offset(row0 * h * 2),
+                rows_per_seq,
+                num_seqs,
+                hidden: h,
+                top_k: d.top_k,
+                cap_local,
+            },
+            stream,
+        )
     }
 
     /// Pre-stage per-visit conv/journal tables, journal row counts, and Cascade

@@ -28,6 +28,8 @@ pub(crate) struct MsgGate<'a> {
     /// gb10's fused gate rebuilds the messages from these instead of reading
     /// `m` (which may then be unwritten)
     pub msg: Option<MsgSources>,
+    /// gb10's fused BF16-message gate + in-CTA L2-hot RMSNorm epilogue
+    pub norm: Option<MsgNorm>,
     /// `[gates, rows, rank]` fp32 scratch
     pub z: DevicePtr,
     pub rows: usize,
@@ -39,8 +41,18 @@ pub(crate) struct MsgGate<'a> {
     pub eps: f32,
 }
 
+/// Fused in-CTA RMSNorm for `inkling2_msg_gate_norm_r16` / `_r64` (reads BF16 `m`
+/// from `MsgGate::m`, stages BF16 intermediate in `tmp_bf16`, writes `normed`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MsgNorm {
+    pub w: [DevicePtr; 3],
+    pub tmp_bf16: DevicePtr,
+    pub normed: DevicePtr,
+    pub eps: f32,
+}
+
 const MAX_GATES: usize = 3;
-const Z_WARPS: usize = 4;
+const Z_WARPS: usize = 2;
 /// `inkling2_head_ops.cu` INK_Z_ROWS / INK_OUT_ROWS: rows a gate block covers.
 const Z_ROWS: u32 = 8;
 const OUT_ROWS: u32 = 16;
@@ -109,6 +121,71 @@ pub(crate) fn msg_gate(
             !a.sq_h.is_null() && !a.sq_m.is_null(),
             "inkling2: fused message gate without its rows' sums of squares"
         );
+        if !cfg!(atlas_scale)
+            && let Some(mn) = a.norm
+            && kernels.msg_gate_norm_r16.0 != 0
+        {
+            static MGN_SMEM_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let mgn_smem_on = *MGN_SMEM_ON
+                .get_or_init(|| std::env::var("ATLAS_NO_INKLING2_MGN_SMEM").ok().as_deref() != Some("1"));
+            let use_smem = a.rows >= 256
+                && a.hidden == 2304
+                && kernels.msg_gate_norm_r16_smem.0 != 0
+                && mgn_smem_on;
+            let r32 = !use_smem && a.rows >= 64 && kernels.msg_gate_norm_r32.0 != 0;
+            let fg_rows: usize = if r32 { 32 } else { 16 };
+            let smem = if use_smem {
+                (16 * a.hidden * 2 + 18_432 + 2_304) as u32
+            } else {
+                (fg_rows * 144 + 36_864) as u32
+            };
+            let k = if use_smem {
+                kernels.msg_gate_norm_r16_smem
+            } else if r32 {
+                kernels.msg_gate_norm_r32
+            } else {
+                kernels.msg_gate_norm_r16
+            };
+            let m_tiles = rows.div_ceil(fg_rows as u32);
+            let grid = if use_smem && a.h_stride != 0 {
+                [m_tiles, n as u32, 1]
+            } else {
+                [n as u32, m_tiles, 1]
+            };
+            let mut f = KernelLaunch::new(gpu, k)
+                .grid(grid)
+                .block([256, 1, 1])
+                .shared_mem(smem)
+                .arg_ptr(a.h)
+                .arg_ptr(a.m)
+                .arg_ptr(a.sq_h)
+                .arg_ptr(a.sq_m);
+            for w in [
+                |g: &MessageGate| g.down,
+                |g: &MessageGate| g.forget,
+                |g: &MessageGate| g.gain,
+            ] {
+                for i in 0..MAX_GATES {
+                    f = f.arg_ptr(pick(w, i));
+                }
+            }
+            return f
+                .arg_ptr(mn.w[0])
+                .arg_ptr(mn.w[1])
+                .arg_ptr(mn.w[2])
+                .arg_ptr(mn.tmp_bf16)
+                .arg_ptr(mn.normed)
+                .arg_ptr(a.out)
+                .arg_u32(rows)
+                .arg_u32(u32_of(a.hidden, "hidden")?)
+                .arg_u32(n as u32)
+                .arg_u64(a.h_stride as u64)
+                .arg_u64(a.m_stride as u64)
+                .arg_u64(a.out_stride as u64)
+                .arg_f32(a.eps)
+                .arg_f32(mn.eps)
+                .launch(stream);
+        }
         // gb10 rebuilds the messages (`msg`); the AMD WMMA port reads `m`
         let ms = if cfg!(atlas_scale) {
             None
@@ -236,9 +313,13 @@ pub(crate) fn head_norm(
         HeadNorm::Clip { threshold } => (0u32, threshold),
         HeadNorm::Rms { eps } => (1u32, eps),
     };
-    let warps = a.rows * a.heads;
+    let grid_x = if a.head_dim == 16 {
+        u32_of((a.rows * a.heads).div_ceil(64), "heads")?
+    } else {
+        u32_of((a.rows * a.heads * 32).div_ceil(256), "warps")?
+    };
     KernelLaunch::new(gpu, k)
-        .grid([u32_of((warps * 32).div_ceil(256), "warps")?, 1, 1])
+        .grid([grid_x, 1, 1])
         .block([256, 1, 1])
         .arg_ptr(a.x)
         .arg_ptr(a.y)

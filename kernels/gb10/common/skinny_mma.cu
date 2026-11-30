@@ -312,7 +312,7 @@ __device__ __forceinline__ void sk_run(const __nv_bfloat16* __restrict__ A, unsi
                 for (int i = 0; i < F::XV; i++) xc[tt][i] = xn[tt][i];
         }
     }
-    // Fixed-order combine of the 8 warps' K slices.
+    // Fixed-order combine of the 8 warps' K slices + coalesced row-wise epilogue.
 #pragma unroll
     for (int tt = 0; tt < NT; tt++)
 #pragma unroll
@@ -320,12 +320,40 @@ __device__ __forceinline__ void sk_run(const __nv_bfloat16* __restrict__ A, unsi
     __syncthreads();
     if (warp != 0u) return;
     const SkPart& p = part ? p1 : p0;
+    if (p.col.head_dim == 0u) {
+        const unsigned r0_base = r0 - g;
+        __shared__ __align__(16) __nv_bfloat16 s_out[8][16];
+#pragma unroll
+        for (int tt = 0; tt < NT; tt++) {
+            __nv_bfloat16 bv[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float v = 0.0f;
+#pragma unroll
+                for (unsigned ww = 0; ww < SK_WARPS; ww++) v = __fadd_rn(v, s_red[ww][4 * tt + i][lane]);
+                bv[i] = __float2bfloat16_rn(__fmul_rn(v, p.fscale));
+            }
+            __syncwarp();
+            s_out[2u * c][g] = bv[0];
+            s_out[2u * c + 1u][g] = bv[1];
+            s_out[2u * c][g + 8u] = bv[2];
+            s_out[2u * c + 1u][g + 8u] = bv[3];
+            __syncwarp();
+            const unsigned col = lane & 15u, row_hi = lane >> 4;
+            if (r0_base + col < p.N) {
+#pragma unroll
+                for (unsigned rm = 0; rm < 8u; rm += 2u) {
+                    const unsigned m = 8u * tt + rm + row_hi;
+                    if (m < M) p.C[(unsigned long long)m * c_stride + r0_base + col] = s_out[rm + row_hi][col];
+                }
+            }
+        }
+        return;
+    }
 #pragma unroll
     for (int tt = 0; tt < NT; tt++)
 #pragma unroll
         for (int i = 0; i < 4; i++) {
-            // C fragment: acc[0..1] -> output g, acc[2..3] -> g + 8; token
-            // columns 2c, 2c + 1 of tile tt.
             const unsigned n = i < 2 ? r0 : r0 + 8u;
             const unsigned m = 8u * tt + 2u * c + (i & 1u);
             float v = 0.0f;
@@ -334,6 +362,69 @@ __device__ __forceinline__ void sk_run(const __nv_bfloat16* __restrict__ A, unsi
             if (n < p.N && m < M)
                 p.C[(unsigned long long)m * c_stride + p.col(n)] = __float2bfloat16_rn(__fmul_rn(v, p.fscale));
         }
+}
+
+// Balanced-warp row-invariant NVFP4 skinny GEMM for M <= 8 on K = 2304 (9 warps x 1 chunk)
+// and K = 3072 (6 warps x 2 chunks): eliminates the 8-warp K-tail imbalance (43.8% idle on
+// K=2304, 25% idle on K=3072), doubles occupancy (2-3 CTAs/SM), and writes coalesced 32-byte
+// sectors per row (bit-exact across M = 1..8).
+template <unsigned WARPS, unsigned CHUNKS>
+__device__ __forceinline__ void sk_run_w4_balanced(const __nv_bfloat16* __restrict__ A, unsigned M, unsigned K,
+                                                   unsigned c_stride, const SkPart& p0, const SkPart& p1) {
+    __shared__ float s_red[WARPS][4][32];
+    __shared__ __align__(16) __nv_bfloat16 s_out[8][16];
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned g = lane >> 2, c = lane & 3u;
+    unsigned part, r0;
+    const SkTile w = sk_tile_at<false>(p0, p1, (p0.N + SK_ROWS - 1u) / SK_ROWS, K, blockIdx.x, g, part, r0);
+    float acc[1][4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    if constexpr (CHUNKS == WARPS) {
+        SkW cur;
+        uint4 xc[1][8];
+        sk_load_w<false>(cur, w, warp, c);
+        sk_load_a<false, 1>(xc, A, K, M, g, warp, c);
+        sk_mma_w4<1>(acc, cur, xc);
+    } else {
+        SkW cur, nxt;
+        uint4 xc[1][8];
+        sk_load_w<false>(cur, w, warp, c);
+        nxt = cur;
+#pragma unroll
+        for (unsigned ch = warp; ch < CHUNKS; ch += WARPS) {
+            if (ch + WARPS < CHUNKS) sk_load_w<false>(nxt, w, ch + WARPS, c);
+            sk_load_a<false, 1>(xc, A, K, M, g, ch, c);
+            sk_mma_w4<1>(acc, cur, xc);
+            cur = nxt;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) s_red[warp][i][lane] = acc[0][i];
+    __syncthreads();
+    if (warp != 0u) return;
+    const SkPart& p = part ? p1 : p0;
+    const unsigned r0_base = r0 - g;
+    __nv_bfloat16 bv[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        float v = 0.0f;
+#pragma unroll
+        for (unsigned ww = 0; ww < WARPS; ww++) v = __fadd_rn(v, s_red[ww][i][lane]);
+        bv[i] = __float2bfloat16_rn(__fmul_rn(v, p.fscale));
+    }
+    __syncwarp();
+    s_out[2u * c][g] = bv[0];
+    s_out[2u * c + 1u][g] = bv[1];
+    s_out[2u * c][g + 8u] = bv[2];
+    s_out[2u * c + 1u][g + 8u] = bv[3];
+    __syncwarp();
+    const unsigned col = lane & 15u, row_hi = lane >> 4;
+    if (r0_base + col < p.N) {
+#pragma unroll
+        for (unsigned rm = 0; rm < 8u; rm += 2u) {
+            const unsigned m = rm + row_hi;
+            if (m < M) p.C[(unsigned long long)m * c_stride + r0_base + col] = s_out[m][col];
+        }
+    }
 }
 
 // ── Wide: up to 8 x NT rows in one launch ──────────────────────────────────
@@ -603,6 +694,18 @@ __device__ __forceinline__ void sk_w4a16(const __nv_bfloat16* __restrict__ A, un
 
 extern "C" __global__ void __launch_bounds__(SK_WARPS * 32, 1) skinny_w4a16_t1(SK_W4_PARAMS) {
     sk_w4a16<1>(SK_W4_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(9 * 32, 2) skinny_w4a16_t1_k2304(SK_W4_PARAMS) {
+    atlas_pdl_enter();
+    const SkPart p0{P0, S0, nullptr, __fmul_rn(s0, 256.0f), C0, N0, SkCol{0u, 0u}};
+    const SkPart p1{P1, S1, nullptr, __fmul_rn(s1, 256.0f), C1, N1, SkCol{0u, 0u}};
+    sk_run_w4_balanced<9u, 9u>(A, M, K, c_stride, p0, p1);
+}
+extern "C" __global__ void __launch_bounds__(6 * 32, 3) skinny_w4a16_t1_k3072(SK_W4_PARAMS) {
+    atlas_pdl_enter();
+    const SkPart p0{P0, S0, nullptr, __fmul_rn(s0, 256.0f), C0, N0, SkCol{0u, 0u}};
+    const SkPart p1{P1, S1, nullptr, __fmul_rn(s1, 256.0f), C1, N1, SkCol{0u, 0u}};
+    sk_run_w4_balanced<6u, 12u>(A, M, K, c_stride, p0, p1);
 }
 extern "C" __global__ void __launch_bounds__(SK_WARPS * 32, 1) skinny_w4a16_t2(SK_W4_PARAMS) {
     sk_w4a16<2>(SK_W4_ARGS);

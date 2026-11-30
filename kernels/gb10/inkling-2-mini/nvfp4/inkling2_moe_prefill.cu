@@ -26,16 +26,30 @@
 // The softcapped SwiGLU of one (gate, up) pair (gate_up rows interleave them, as the
 // checkpoint's w13 rows do), rounded to BF16 as the reference does:
 //   BF16(tanh(g / cg) * cg * sigmoid(g) * tanh(u / cu) * cu).
-__device__ __forceinline__ float ink_situ(const float g, const float u, const float cg, const float cu) {
-    const float v = tanhf(g / cg) * cg * (1.0f / (1.0f + __expf(-g))) * tanhf(u / cu) * cu;
+#if !(defined(__SCALE__) || defined(__HIP_PLATFORM_AMD__))
+__device__ __forceinline__ float ink_situ(const float g, const float u, const float inv_cg, const float cg,
+                                          const float inv_cu, const float cu) {
+    float tg, tu;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(tg) : "f"(g * inv_cg));
+    asm("tanh.approx.f32 %0, %1;" : "=f"(tu) : "f"(u * inv_cu));
+    const float sig = __frcp_rn(1.0f + __expf(-g));
+    const float v = (tg * cg) * sig * (tu * cu);
     return __bfloat162float(__float2bfloat16(v));
 }
+#else
+__device__ __forceinline__ float ink_situ(const float g, const float u, const float inv_cg, const float cg,
+                                          const float inv_cu, const float cu) {
+    const float v = tanhf(g * inv_cg) * cg * (1.0f / (1.0f + __expf(-g))) * tanhf(u * inv_cu) * cu;
+    return __bfloat162float(__float2bfloat16(v));
+}
+#endif
 
 #if defined(__SCALE__) || defined(__HIP_PLATFORM_AMD__)
 // AMD (strix-hip): the activation quantizers are e2m1 / e4m3 cvt PTX. They feed only
 // the block-scaled W4A4 / W8A8 prefill GEMMs, which spark-model does not take under
 // cfg!(atlas_scale) (the experts take BF16 rows there; kernels/strix-hip/inkling-2-mini).
 extern "C" __global__ void inkling2_quant_fp4() { atlas_pdl_enter(); __builtin_trap(); }
+extern "C" __global__ void inkling2_quant_fp4_fast() { atlas_pdl_enter(); __builtin_trap(); }
 extern "C" __global__ void inkling2_quant_mxfp8() { atlas_pdl_enter(); __builtin_trap(); }
 extern "C" __global__ void inkling2_moe_fused_gate_up_mx8() { atlas_pdl_enter(); __builtin_trap(); }
 extern "C" __global__ void inkling2_moe_fused_gate_up_fp4() { atlas_pdl_enter(); __builtin_trap(); }
@@ -77,8 +91,9 @@ __device__ __forceinline__ unsigned int ink_e2m1x2(const float lo, const float h
     asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %3, %2; cvt.u32.u8 %0, q; cvt.rn.f16x2.e2m1x2 %1, q; }"
         : "=r"(b), "=r"(h)
         : "f"(lo), "f"(hi));
-    rlo = __half2float(__ushort_as_half((unsigned short)(h & 0xFFFFu)));
-    rhi = __half2float(__ushort_as_half((unsigned short)(h >> 16)));
+    const float2 v = __half22float2(*(const __half2*)&h);
+    rlo = v.x;
+    rhi = v.y;
     return b;
 }
 
@@ -86,6 +101,7 @@ __device__ __forceinline__ unsigned int ink_e2m1x2(const float lo, const float h
 // its absolute reconstruction error, summed pairwise.
 __device__ __forceinline__ float ink_fp4_candidate(const float (&x)[16], const float s, const float inv,
                                                    const float outer, uint2& packed) {
+    const float so = __fmul_rn(s, outer);
     float e[8];
     unsigned int w[2] = {0u, 0u};
 #pragma unroll
@@ -93,8 +109,8 @@ __device__ __forceinline__ float ink_fp4_candidate(const float (&x)[16], const f
         float a, b;
         const unsigned int byte = ink_e2m1x2(__fmul_rn(x[2 * k], inv), __fmul_rn(x[2 * k + 1], inv), a, b);
         w[k / 4] |= byte << (8 * (k % 4));
-        e[k] = __fadd_rn(fabsf(__fsub_rn(__fmul_rn(__fmul_rn(a, s), outer), x[2 * k])),
-                         fabsf(__fsub_rn(__fmul_rn(__fmul_rn(b, s), outer), x[2 * k + 1])));
+        e[k] = __fadd_rn(fabsf(__fsub_rn(__fmul_rn(a, so), x[2 * k])),
+                         fabsf(__fsub_rn(__fmul_rn(b, so), x[2 * k + 1])));
     }
     packed = make_uint2(w[0], w[1]);
 #pragma unroll
@@ -112,14 +128,36 @@ __device__ __forceinline__ unsigned int ink_fp4_block(const float (&x)[16], cons
     const unsigned int b6 = nvfp4q_e4m3(fminf(__fmul_rn(bm, __fmul_rn(r.enc, 1.0f / 6.0f)), 448.0f));
     const unsigned int b4 = nvfp4q_e4m3(fminf(__fmul_rn(bm, __fmul_rn(r.enc, 0.25f)), 448.0f));
     const float s6 = nvfp4q_e4m3_value(b6), s4 = nvfp4q_e4m3_value(b4);
-    const float i6 = fminf(__fdiv_rn(1.0f, __fmul_rn(s6, r.dec)), FLT_MAX);
-    const float i4 = fminf(__fdiv_rn(1.0f, __fmul_rn(s4, r.dec)), FLT_MAX);
+    const float i6 = fminf(__frcp_rn(__fmul_rn(s6, r.dec)), FLT_MAX);
+    const float i4 = fminf(__frcp_rn(__fmul_rn(s4, r.dec)), FLT_MAX);
     uint2 p6, p4;
     const float e6 = ink_fp4_candidate(x, s6, i6, r.outer, p6);
     const float e4 = ink_fp4_candidate(x, s4, i4, r.outer, p4);
     const bool four = e4 < e6;
     packed = four ? p4 : p6;
     return four ? b4 : b6;
+}
+
+// Fast single-pass 6-scale NVFP4 quantizer (no dequant/reconstruct/MAE search) for Spark
+// dense prefill projections whose weights use standard amax/6 scaling (~7x fewer insns).
+__device__ __forceinline__ unsigned int ink_fp4_block_6(const float (&x)[16], const InkFp4Row& r, uint2& packed) {
+    float bm = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; j++) bm = fmaxf(bm, fabsf(x[j]));
+    const unsigned int b6 = nvfp4q_e4m3(fminf(__fmul_rn(bm, __fmul_rn(r.enc, 1.0f / 6.0f)), 448.0f));
+    const float s6 = nvfp4q_e4m3_value(b6);
+    const float inv = fminf(__frcp_rn(__fmul_rn(s6, r.dec)), FLT_MAX);
+    unsigned int w[2] = {0u, 0u};
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        unsigned int b;
+        asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+            : "=r"(b)
+            : "f"(__fmul_rn(x[2 * k], inv)), "f"(__fmul_rn(x[2 * k + 1], inv)));
+        w[k / 4] |= b << (8 * (k % 4));
+    }
+    packed = make_uint2(w[0], w[1]);
+    return b6;
 }
 
 // 16 BF16 at p (32-byte aligned) as floats.
@@ -137,38 +175,117 @@ __device__ __forceinline__ void ink_load16(const __nv_bfloat16* p, float (&x)[16
 __device__ __forceinline__ void ink_situ16(const __nv_bfloat16* gu, const unsigned int b, const float cg,
                                            const float cu, float (&x)[16]) {
     float lo[16], hi[16];  // pairs 0..7 and 8..15 of the block, (gate, up) each
+    const float inv_cg = __frcp_rn(cg), inv_cu = __frcp_rn(cu);
     ink_load16(gu + 32 * b, lo);
     ink_load16(gu + 32 * b + 16, hi);
 #pragma unroll
     for (int j = 0; j < 8; j++) {
-        x[j] = ink_situ(lo[2 * j], lo[2 * j + 1], cg, cu);
-        x[8 + j] = ink_situ(hi[2 * j], hi[2 * j + 1], cg, cu);
+        x[j] = ink_situ(lo[2 * j], lo[2 * j + 1], inv_cg, cg, inv_cu, cu);
+        x[8 + j] = ink_situ(hi[2 * j], hi[2 * j + 1], inv_cg, cg, inv_cu, cu);
     }
 }
 
 // Rows of x [rows, K] BF16 to NVFP4: codes q [rows, K/2], E4M3 block scales
-// s [rows, K/16], outer scales outer [rows]. A warp a row (two passes: the row
-// max, then the blocks). grid (ceil(rows / 8)), block 256.
-extern "C" __global__ void __launch_bounds__(256) inkling2_quant_fp4(
+// s [rows, K/16], outer scales outer [rows]. A warp a row; stages rows up to K=3072
+// in 24 KB SMEM (4 CTAs/SM) so x is read from DRAM ONCE instead of twice.
+// grid (ceil(rows / 4)), block 128.
+extern "C" __global__ void __launch_bounds__(128, 4) inkling2_quant_fp4(
     const __nv_bfloat16* __restrict__ x, unsigned char* __restrict__ q, unsigned char* __restrict__ s,
     float* __restrict__ outer, const unsigned int rows, const unsigned int K) {
     atlas_pdl_enter();
-    const unsigned int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    __shared__ __align__(16) __nv_bfloat16 sx[4][3072];
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned int row = blockIdx.x * 4u + warp;
     if (row >= rows) return;
     const __nv_bfloat16* xr = x + (unsigned long long)row * K;
     float amax = 0.0f, v[16];
-    for (unsigned int b = lane; b < K / 16; b += 32) {
-        ink_load16(xr + 16 * b, v);
+    if (K <= 3072u) {
+        __nv_bfloat16* sr = sx[warp];
+        for (unsigned int b = lane; b < K / 16u; b += 32u) {
+            const uint4 w0 = ((const uint4*)(xr + 16u * b))[0];
+            const uint4 w1 = ((const uint4*)(xr + 16u * b))[1];
+            ((uint4*)(sr + 16u * b))[0] = w0;
+            ((uint4*)(sr + 16u * b))[1] = w1;
+            const unsigned int w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                amax = fmaxf(amax, fabsf(__uint_as_float(w[k] << 16)));
+                amax = fmaxf(amax, fabsf(__uint_as_float(w[k] & 0xFFFF0000u)));
+            }
+        }
+        const InkFp4Row r = ink_fp4_row(ink_warp_max(amax));
+        if (lane == 0) outer[row] = r.outer;
+        for (unsigned int b = lane; b < K / 16u; b += 32u) {
+            ink_load16(sr + 16u * b, v);
+            uint2 p;
+            s[(unsigned long long)row * (K / 16u) + b] = (unsigned char)ink_fp4_block(v, r, p);
+            ((uint2*)(q + (unsigned long long)row * (K / 2u)))[b] = p;
+        }
+        return;
+    }
+    for (unsigned int b = lane; b < K / 16u; b += 32u) {
+        ink_load16(xr + 16u * b, v);
 #pragma unroll
         for (int j = 0; j < 16; j++) amax = fmaxf(amax, fabsf(v[j]));
     }
     const InkFp4Row r = ink_fp4_row(ink_warp_max(amax));
     if (lane == 0) outer[row] = r.outer;
-    for (unsigned int b = lane; b < K / 16; b += 32) {
-        ink_load16(xr + 16 * b, v);
+    for (unsigned int b = lane; b < K / 16u; b += 32u) {
+        ink_load16(xr + 16u * b, v);
         uint2 p;
-        s[(unsigned long long)row * (K / 16) + b] = (unsigned char)ink_fp4_block(v, r, p);
-        ((uint2*)(q + (unsigned long long)row * (K / 2)))[b] = p;
+        s[(unsigned long long)row * (K / 16u) + b] = (unsigned char)ink_fp4_block(v, r, p);
+        ((uint2*)(q + (unsigned long long)row * (K / 2u)))[b] = p;
+    }
+}
+
+// Fast 6-scale NVFP4 row quantizer for Spark dense prefill projections (single-DRAM-read
+// SMEM staged for K <= 3072, 4 CTAs/SM). grid (ceil(rows / 4)), block 128.
+extern "C" __global__ void __launch_bounds__(128, 4) inkling2_quant_fp4_fast(
+    const __nv_bfloat16* __restrict__ x, unsigned char* __restrict__ q, unsigned char* __restrict__ s,
+    float* __restrict__ outer, const unsigned int rows, const unsigned int K) {
+    atlas_pdl_enter();
+    __shared__ __align__(16) __nv_bfloat16 sx[4][3072];
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned int row = blockIdx.x * 4u + warp;
+    if (row >= rows) return;
+    const __nv_bfloat16* xr = x + (unsigned long long)row * K;
+    float amax = 0.0f, v[16];
+    if (K <= 3072u) {
+        __nv_bfloat16* sr = sx[warp];
+        for (unsigned int b = lane; b < K / 16u; b += 32u) {
+            const uint4 w0 = ((const uint4*)(xr + 16u * b))[0];
+            const uint4 w1 = ((const uint4*)(xr + 16u * b))[1];
+            ((uint4*)(sr + 16u * b))[0] = w0;
+            ((uint4*)(sr + 16u * b))[1] = w1;
+            const unsigned int w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                amax = fmaxf(amax, fabsf(__uint_as_float(w[k] << 16)));
+                amax = fmaxf(amax, fabsf(__uint_as_float(w[k] & 0xFFFF0000u)));
+            }
+        }
+        const InkFp4Row r = ink_fp4_row(ink_warp_max(amax));
+        if (lane == 0) outer[row] = r.outer;
+        for (unsigned int b = lane; b < K / 16u; b += 32u) {
+            ink_load16(sr + 16u * b, v);
+            uint2 p;
+            s[(unsigned long long)row * (K / 16u) + b] = (unsigned char)ink_fp4_block_6(v, r, p);
+            ((uint2*)(q + (unsigned long long)row * (K / 2u)))[b] = p;
+        }
+        return;
+    }
+    for (unsigned int b = lane; b < K / 16u; b += 32u) {
+        ink_load16(xr + 16u * b, v);
+#pragma unroll
+        for (int j = 0; j < 16; j++) amax = fmaxf(amax, fabsf(v[j]));
+    }
+    const InkFp4Row r = ink_fp4_row(ink_warp_max(amax));
+    if (lane == 0) outer[row] = r.outer;
+    for (unsigned int b = lane; b < K / 16u; b += 32u) {
+        ink_load16(xr + 16u * b, v);
+        uint2 p;
+        s[(unsigned long long)row * (K / 16u) + b] = (unsigned char)ink_fp4_block_6(v, r, p);
+        ((uint2*)(q + (unsigned long long)row * (K / 2u)))[b] = p;
     }
 }
 
@@ -230,6 +347,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) inkling2_moe_fused_gate_up_
     const unsigned int items = row_tiles * nx;
     const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const unsigned int qr = lane >> 2, c = lane & 3u, wm = warp & 1u, wn = warp >> 1;
+    const float inv_cg = __frcp_rn(cg), inv_cu = __frcp_rn(cu);
     for (;;) {
         __syncthreads();   // every thread has read the previous item's `next`
         if (tid == 0) next = atomicAdd((unsigned int*)&done[row_tiles], 1u);
@@ -259,17 +377,27 @@ extern "C" __global__ void __launch_bounds__(256, 2) inkling2_moe_fused_gate_up_
                 for (unsigned int j = 0; j < 4; ++j) {
                     const float* a = acc[mt * 4 + j];
                     const __nv_bfloat162 p = __floats2bfloat162_rn(__fmul_rn(a[2 * h], rs), __fmul_rn(a[2 * h + 1], rs));
-                    sw[lr][w4_nt(wn, j) * 4 + c] = __float2bfloat16(ink_situ(__low2float(p), __high2float(p), cg, cu));
+                    sw[lr][w4_nt(wn, j) * 4 + c] =
+                        __float2bfloat16(ink_situ(__low2float(p), __high2float(p), inv_cg, cg, inv_cu, cu));
                 }
             }
         __syncthreads();
-        // the rows' maxima over this tile's 64 values (rows past the expert's: unused)
+        // the rows' maxima over this tile's 64 values (vectorized uint4 SMEM reads)
         {
             const unsigned int r = tid >> 1, half = tid & 1u;
             float m = 0.0f;
             if (r < rows_left) {
+                const uint4* sp = (const uint4*)&sw[r][32u * half];
 #pragma unroll
-                for (unsigned int i = 0; i < 32; i++) m = fmaxf(m, fabsf(__bfloat162float(sw[r][32 * half + i])));
+                for (unsigned int i = 0; i < 4u; i++) {
+                    const uint4 u = sp[i];
+                    const unsigned int w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        m = fmaxf(m, fabsf(__uint_as_float(w[j] << 16)));
+                        m = fmaxf(m, fabsf(__uint_as_float(w[j] & 0xFFFF0000u)));
+                    }
+                }
             }
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
             if (half == 0 && r < rows_left) partial[((unsigned long long)rt * nx + n0 / 128) * 128 + r] = m;
@@ -294,8 +422,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) inkling2_moe_fused_gate_up_
             const unsigned int item = tid + 256 * k, r = item >> 2, b = item & 3u;
             if (r >= rows_left) continue;
             float v[16];
-#pragma unroll
-            for (int i = 0; i < 16; i++) v[i] = __bfloat162float(sw[r][16 * b + i]);
+            ink_load16(&sw[r][16u * b], v);
             uint2 p;
             const unsigned long long grow = (unsigned long long)m_start + m0 + r;
             s[grow * (I / 16) + n0 / 32 + b] = (unsigned char)ink_fp4_block(v, rinfo[r], p);
@@ -334,6 +461,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) inkling2_moe_fused_gate_up_
     __syncthreads();   // the ring is free for the staging
     const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const unsigned int qr = lane >> 2, c = lane & 3u, wm = warp & 1u, wn = warp >> 1;
+    const float inv_cg = __frcp_rn(cg), inv_cu = __frcp_rn(cu);
 #pragma unroll
     for (unsigned int h = 0; h < 2; ++h)
 #pragma unroll
@@ -344,7 +472,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) inkling2_moe_fused_gate_up_
             for (unsigned int j = 0; j < 4; ++j) {
                 const float* a = acc[mt * 4 + j];
                 const __nv_bfloat162 p = __floats2bfloat162_rn(a[2 * h], a[2 * h + 1]);
-                sw[lr][w4_nt(wn, j) * 4 + c] = __float2bfloat16(ink_situ(__low2float(p), __high2float(p), cg, cu));
+                sw[lr][w4_nt(wn, j) * 4 + c] =
+                    __float2bfloat16(ink_situ(__low2float(p), __high2float(p), inv_cg, cg, inv_cu, cu));
             }
         }
     __syncthreads();

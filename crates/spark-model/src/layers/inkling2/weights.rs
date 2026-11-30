@@ -36,6 +36,8 @@ pub(crate) enum Linear {
     Nvfp4 {
         q: QuantizedWeight,
         prefill: DevicePtr,
+        /// Load-time `128x4` swizzled UE4M3 weight scales for cuBLASLt NVFP4 prefill (NULL if unused).
+        sfb_swizzled: DevicePtr,
     },
 }
 
@@ -94,12 +96,8 @@ pub(crate) struct PhysicalWeights {
     pub mlp_norm: DevicePtr,
     pub router: DevicePtr,
     pub router_bias: DevicePtr,
-    /// The routed experts decode and verify rows read: the Spark overlay's where it
-    /// has them, else the checkpoint's
+    /// The routed experts (Spark NVFP4 overlay where present, else checkpoint native)
     pub experts: StackedExperts,
-    /// The checkpoint's routed experts, which prefill rows read in both modes (at
-    /// its declared numerics)
-    pub prefill_experts: StackedExperts,
     /// q, k, v, mlp message gates (loop core only)
     pub messages: Option<[MessageGate; 4]>,
     /// Block-residual query for the attention input: `[H]` (SWA) or `[3, H]`
@@ -328,13 +326,50 @@ pub(crate) fn physical(
     // Spark overlay: an attention projection quantized with the transformers
     // module names (`{SPARK}.layers.{l}.self_attn.*`, ModelOpt NVFP4) replaces
     // the checkpoint's BF16 tensor
-    let linear = |ckpt: &str, spark: &str| -> Result<Linear> {
+    let swizzle_k = if cfg!(atlas_scale) {
+        spark_runtime::gpu::KernelHandle(0)
+    } else {
+        crate::layers::try_kernel(gpu, "inkling2_moe_bm256", "inkling2_swizzle_sf_nvfp4")
+    };
+    let mut prewarm_shapes: Vec<(u32, u32)> = Vec::new();
+    let mut linear = |ckpt: &str, spark: &str| -> Result<Linear> {
         let q = format!("{SPARK}.layers.{l}.self_attn.{spark}");
         let bf16 = p(&format!("{a}.{ckpt}.weight"))?;
         Ok(if store.contains(&format!("{q}.weight")) {
+            let qw = crate::weight_map::quantized(store, &q, gpu)?;
+            let sfb_swizzled = if swizzle_k.0 != 0
+                && qw.weight_scale_2_vec.is_null()
+                && let Ok(sc_t) = store.get(&format!("{q}.weight_scale"))
+                && let [n, k_blks] = sc_t.shape[..]
+            {
+                let n_pad = n.next_multiple_of(128);
+                let k_pad = k_blks.next_multiple_of(4);
+                let dst = gpu
+                    .alloc(n_pad * k_pad)
+                    .with_context(|| format!("allocate {q} swizzled sfb"))?;
+                let total = u32::try_from(n_pad * k_pad)?;
+                KernelLaunch::new(gpu, swizzle_k)
+                    .grid([total.div_ceil(256), 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(qw.weight_scale)
+                    .arg_ptr(dst)
+                    .arg_u32(u32::try_from(n)?)
+                    .arg_u32(u32::try_from(k_blks)?)
+                    .launch(0)?;
+                if l == 0 {
+                    let sh = (u32::try_from(n)?, u32::try_from(k_blks * 16)?);
+                    if !prewarm_shapes.contains(&sh) {
+                        prewarm_shapes.push(sh);
+                    }
+                }
+                dst
+            } else {
+                DevicePtr::NULL
+            };
             Linear::Nvfp4 {
-                q: crate::weight_map::quantized(store, &q, gpu)?,
+                q: qw,
                 prefill: bf16,
+                sfb_swizzled,
             }
         } else {
             Linear::Bf16(bf16)
@@ -355,6 +390,18 @@ pub(crate) fn physical(
     } else {
         None
     };
+    let wq = linear("wq_du", "q_proj.linear")?;
+    let wk = linear("wk_dv", "k_proj.linear")?;
+    let wv = linear("wv_dv", "v_proj.linear")?;
+    let wr = linear("wr_du", "relative_position_bias.linear")?;
+    let gate = linear("gate_attn", "o_proj.gate_proj")?;
+    let wo = linear("wo_ud", "o_proj.linear")?;
+    if swizzle_k.0 != 0 {
+        gpu.synchronize(0)?;
+        if !prewarm_shapes.is_empty() && spark_runtime::cublaslt::available() {
+            spark_runtime::cublaslt::prewarm_nvfp4(&prewarm_shapes, 0);
+        }
+    }
     Ok(PhysicalWeights {
         input_norms: if full {
             InputNorms::Separate {
@@ -365,10 +412,10 @@ pub(crate) fn physical(
         } else {
             InputNorms::Shared(p(&format!("{lp}.attn_norm.weight"))?)
         },
-        wq: linear("wq_du", "q_proj.linear")?,
-        wk: linear("wk_dv", "k_proj.linear")?,
-        wv: linear("wv_dv", "v_proj.linear")?,
-        wr: linear("wr_du", "relative_position_bias.linear")?,
+        wq,
+        wk,
+        wv,
+        wr,
         rel_proj: p(&format!("{a}.rel_logits_proj.proj"))?,
         rel_proj_t: if cfg!(atlas_scale) {
             transposed_f32(store, gpu, &format!("{a}.rel_logits_proj.proj"))?
@@ -377,8 +424,8 @@ pub(crate) fn physical(
         },
         q_scale: p(&format!("{a}.q_l2_clip.scale"))?,
         rel_scale: p(&format!("{a}.rel_l2_clip.scale"))?,
-        gate: linear("gate_attn", "o_proj.gate_proj")?,
-        wo: linear("wo_ud", "o_proj.linear")?,
+        gate,
+        wo,
         sink: p(&format!("{a}.attn_sink_proj.weight"))?,
         k_conv: conv("k")?,
         v_conv: conv("v")?,
@@ -388,7 +435,6 @@ pub(crate) fn physical(
         router: p(&format!("{lp}.mlp.gate.weight"))?,
         router_bias: p(&format!("{lp}.mlp.gate.bias"))?,
         experts: stacked,
-        prefill_experts,
         messages,
         // checkpoint index N feeds layer N + 1's attention input
         attn_query: if l == 0 {

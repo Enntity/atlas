@@ -32,6 +32,7 @@ mod exact_direct;
 mod finalize_last;
 mod forward_layers;
 mod h_state_ptrs;
+mod inkling2_ckpt;
 mod midchunk_capture;
 mod multi;
 mod multi_ep;

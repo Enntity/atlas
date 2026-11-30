@@ -28,7 +28,7 @@ use crate::weight_map::QuantizedWeight;
 
 /// Minimum rows for `inkling2_dense_gemm_w4a16` (`ATLAS_INKLING2_W4A16_GEMM_MIN`,
 /// default `32`: covers C8 `R=40` through C128 `R=640`, while C1..C4 keep
-/// bit-exact `skinny_w4a16`).
+/// zero-padding `skinny_w4a16`).
 fn w4a16_gemm_min_rows() -> usize {
     static MIN: OnceLock<usize> = OnceLock::new();
     *MIN.get_or_init(|| {
@@ -44,7 +44,7 @@ fn wide_nvfp4_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("ATLAS_NO_INKLING2_NVFP4_WIDE").ok().as_deref() != Some("1"))
 }
 
-fn small_bf16_enabled() -> bool {
+pub(super) fn small_bf16_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("ATLAS_NO_INKLING2_SMALL_BF16").ok().as_deref() != Some("1"))
 }
@@ -135,7 +135,7 @@ fn launch_skinny_chunked(
     Ok(true)
 }
 
-fn launch_small_bf16_3(
+pub(super) fn launch_small_bf16_3(
     gpu: &dyn GpuBackend,
     kernel: KernelHandle,
     segs: &[Proj],
@@ -155,7 +155,7 @@ fn launch_small_bf16_3(
     let (a0, w0, c0, n0) = entry(0);
     let (a1, w1, c1, n1) = entry(1);
     let (a2, w2, c2, n2) = entry(2);
-    let n_tiles = n0.div_ceil(16) + n1.div_ceil(16) + n2.div_ceil(16);
+    let n_tiles = n0.div_ceil(32) + n1.div_ceil(32) + n2.div_ceil(32);
     KernelLaunch::new(gpu, kernel)
         .grid([n_tiles, u32_of(rows.div_ceil(16), "small bf16 m tiles")?, 1])
         .block([128, 1, 1])
@@ -189,8 +189,10 @@ impl Inkling2Layer {
         stream: u64,
     ) -> Result<bool> {
         let k = self.dims.hidden;
+        if prefill && self.try_prefill_w4a4_inputs(gpu, projs, rows, stream)? {
+            return Ok(true);
+        }
         let small_bf16_ok = !prefill
-            && !exact_small
             && rows > BATCHM_MAX_ROWS
             && k.is_multiple_of(32)
             && self.k.small_bf16_gemm_3.0 != 0
@@ -302,6 +304,9 @@ impl Inkling2Layer {
         stream: u64,
     ) -> Result<()> {
         let (s, d, h) = (&self.shared, &self.dims, self.dims.hidden);
+        if prefill && self.try_prefill_w4a4_wo(gpu, rows, stream)? {
+            return Ok(());
+        }
         if !prefill
             && (wide_nvfp4_enabled() || exact_small)
             && let Linear::Nvfp4 { q, .. } = self.w.wo
@@ -343,7 +348,8 @@ impl Inkling2Layer {
     }
 
     /// Router logits projection `[rows, experts]` FP32: uses our small-N BF16
-    /// Tensor Core kernel for `!prefill && !exact_small && rows > BATCHM_MAX_ROWS`.
+    /// Tensor Core kernel (BN=32) for `!prefill && rows > BATCHM_MAX_ROWS`
+    /// (kills cuBLASLt `Kernel2` across C2..C128 while prefill uses CUTLASS).
     pub(super) fn project_router(
         &self,
         gpu: &dyn GpuBackend,
@@ -354,7 +360,6 @@ impl Inkling2Layer {
     ) -> Result<()> {
         let (s, w, d) = (&self.shared, &self.w, &self.dims);
         if !prefill
-            && !exact_small
             && rows > BATCHM_MAX_ROWS
             && d.hidden.is_multiple_of(32)
             && s.mlp_normed.0.is_multiple_of(16)
@@ -364,7 +369,7 @@ impl Inkling2Layer {
         {
             return KernelLaunch::new(gpu, self.k.small_bf16_gemm_f32)
                 .grid([
-                    u32_of(d.experts.div_ceil(16), "router n tiles")?,
+                    u32_of(d.experts.div_ceil(32), "router n tiles")?,
                     u32_of(rows.div_ceil(16), "router m tiles")?,
                     1,
                 ])

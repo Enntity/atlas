@@ -152,6 +152,8 @@ pub struct SkinnyKernels {
     handles: [[KernelHandle; 2]; 3],
     wide: [[KernelHandle; 3]; 3],
     o2: [KernelHandle; 3],
+    t1_k2304: KernelHandle,
+    t1_k3072: KernelHandle,
 }
 
 impl SkinnyKernels {
@@ -165,6 +167,8 @@ impl SkinnyKernels {
             o2: Family::ALL.map(|f| {
                 o2_kernel_name(f).map_or(KernelHandle(0), |name| try_kernel(gpu, MODULE, &name))
             }),
+            t1_k2304: try_kernel(gpu, MODULE, "skinny_w4a16_t1_k2304"),
+            t1_k3072: try_kernel(gpu, MODULE, "skinny_w4a16_t1_k3072"),
         }
     }
 
@@ -257,8 +261,19 @@ pub fn launch_w4a16(
         parts.len()
     );
     let tiles: u32 = parts.iter().map(|p| div_ceil(p.2, CTA_OUTPUTS)).sum();
-    for (kernel, first, rows, per_cta) in kernels.launches(Family::W4a16, m) {
-        let mut l = launch(gpu, kernel, div_ceil(tiles, per_cta))
+    let bal = {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("ATLAS_NO_SKINNY_BALANCED").ok().as_deref() != Some("1"))
+    };
+    for (mut kernel, first, rows, per_cta) in kernels.launches(Family::W4a16, m) {
+        let block = if bal && m <= TILE_ROWS && k == 2304 && kernels.t1_k2304.0 != 0 {
+            kernel = kernels.t1_k2304; 9 * 32
+        } else if bal && m <= TILE_ROWS && k == 3072 && kernels.t1_k3072.0 != 0 {
+            kernel = kernels.t1_k3072; 6 * 32
+        } else { BLOCK };
+        let mut l = KernelLaunch::new(gpu, kernel)
+            .grid([div_ceil(tiles, per_cta).max(1), 1, 1])
+            .block([block, 1, 1])
             .arg_ptr(input.offset(row_off(first, k)))
             .arg_u32(rows)
             .arg_u32(k)

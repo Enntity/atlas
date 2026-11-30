@@ -77,9 +77,12 @@ pub(crate) fn decode_attn(
     let rows = u32_of(a.num_seqs, "seqs")?;
     let group = a.heads / a.kv_heads;
     let mr = a.rows_per_seq;
-    let mr_kernel = if (2..=4).contains(&mr)
+    static ALLOW_C1_MR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow_c1_mr = *ALLOW_C1_MR
+        .get_or_init(|| std::env::var("ATLAS_NO_DECODE_MR_C1").ok().as_deref() != Some("1"));
+    let mr_kernel = if (2..=8).contains(&mr)
         && a.num_seqs.is_multiple_of(mr)
-        && a.num_seqs > mr
+        && (a.num_seqs > mr || (allow_c1_mr && a.num_seqs == mr))
         && group <= 3
     {
         kernels.decode_attn_mr[mr - 2]
@@ -279,6 +282,9 @@ pub(crate) struct PrefillAttn {
     pub sliding_window: usize,
     pub d_rel: usize,
     pub rel_extent: usize,
+    /// Optional direct NVFP4 `(q_out, s_swz, inv_g_a)` epilogue for cuBLASLt `wo`
+    /// (requires `q_len % 128 == 0`, skips `gated` BF16 write + `quant_fp4_swizzled`).
+    pub wo_nvfp4: Option<(DevicePtr, DevicePtr, f32)>,
 }
 
 /// Rows from which a prefill run takes `inkling2_flash_prefill` (64-token
@@ -315,7 +321,7 @@ pub(crate) fn prefill_attn(
     // AMD (strix-hip): `inkling2_flash_prefill` is mma.sync / cp.async PTX and builds as a
     // stub there; every row count takes the per-head body below.
     if !cfg!(atlas_scale)
-        && a.q_len >= FLASH_MIN_ROWS
+        && a.q_len > 0
         && a.heads.is_multiple_of(a.kv_heads)
         && a.d_rel == FLASH_D_REL
     {
@@ -326,8 +332,14 @@ pub(crate) fn prefill_attn(
         );
         // a prefill chunk: one CTA per (query head, 64 tokens), computing the
         // bias where it adds it and gating its output
+        let (wo_q, wo_sf, wo_inv) = a.wo_nvfp4.unwrap_or((DevicePtr::NULL, DevicePtr::NULL, 0.0));
+        let m_tiles = if a.wo_nvfp4.is_some() {
+            u32_of(a.q_len.next_multiple_of(128) / 64, "m_tiles")?
+        } else {
+            q_len.div_ceil(64)
+        };
         KernelLaunch::new(gpu, k.flash_prefill)
-            .grid([heads * q_len.div_ceil(64), 1, 1])
+            .grid([heads * m_tiles, 1, 1])
             .block([128, 1, 1])
             .shared_mem(FLASH_SMEM)
             .arg_ptr(a.q)
@@ -347,6 +359,9 @@ pub(crate) fn prefill_attn(
             .arg_u32(u32_of(a.sliding_window, "window")?)
             .arg_u32(extent)
             .arg_f32((a.head_dim as f32).powf(-0.5))
+            .arg_ptr(wo_q)
+            .arg_ptr(wo_sf)
+            .arg_f32(wo_inv)
             .launch(stream)?;
         return Ok(true);
     }

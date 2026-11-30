@@ -45,18 +45,24 @@ impl KvWindow {
     /// Queue a pin of the window a snapshot of `seq` at its current length
     /// resumes from, ranked by whether that length is inside the prompt.
     pub(crate) fn queue_pin(&self, seq: &SequenceState) {
+        self.queue_pin_at(seq, seq.seq_len);
+    }
+
+    /// Queue a pin of the window a snapshot of `seq` at logical length `at_len`
+    /// resumes from (used by in-pass checkpoints before `trim` releases blocks).
+    pub(crate) fn queue_pin_at(&self, seq: &SequenceState, at_len: usize) {
         let Some((plan, bs)) = &self.plan else {
             return;
         };
-        let end = seq.seq_len.div_ceil(*bs).min(seq.block_table.len());
-        let start = plan.first_block(seq.seq_len, *bs).min(end);
+        let end = at_len.div_ceil(*bs).min(seq.block_table.len());
+        let start = plan.first_block(at_len, *bs).min(end);
         if start < end {
-            let rank = if seq.seq_len <= seq.prompt_len {
+            let rank = if at_len <= seq.prompt_len {
                 PinRank::Prompt
             } else {
                 PinRank::Generated
             };
-            let full = seq.seq_len / *bs;
+            let full = at_len / *bs;
             self.pins
                 .lock()
                 .push((seq.block_table[..end].to_vec(), start, full, rank));

@@ -25,20 +25,9 @@
 //!
 //! # Off the block grid (`ATLAS_QWEN4EXP_FINISH_LEAF=1`)
 //!
-//! `cp` is a 64-row chunk boundary of the PASS, so it is a block boundary
-//! only when the pass starts on one. A prompt's last pass starts at a chunk
-//! boundary of the prefill, and an idle prefill's chunk is the arena
-//! (`max_batch_tokens` = the prefill budget plus the decode rows, 16388 for a
-//! 16384 budget at 4 sequences: `initial_chunk_budget`). Every chunk after
-//! the first then starts 4 tokens past a block boundary (65540 for the fifth),
-//! no `cp` of the last pass is a block boundary, and a multi-chunk prompt got
-//! no tail checkpoint at all: its next turn restored the last chunk boundary
-//! and replayed up to a whole chunk. With the switch `cp` only has to be a
-//! QSA pool-block boundary (the indexer blob is rebuilt from whole pooled
-//! blocks, [`qsa_blob_at`]). A checkpoint off the block grid is an ordinary
-//! one: the index and the restore take any length (the chunk-boundary
-//! checkpoints are already such), and a lookup restores it whenever the
-//! whole-block match reaches it.
+//! `cp` is a 64-row chunk boundary of the pass, so with this switch `cp` only
+//! needs to land on a QSA pool-block boundary (`qsa_blob_at`). Any length works
+//! as an ordinary checkpoint when the whole-block match reaches it.
 
 use anyhow::Result;
 use atlas_core::config::LayerType;
@@ -135,6 +124,9 @@ impl TransformerModel {
         if let Some(p) =
             self.prepare_qwen4exp_ckpt(tokens, seq, kv_cache, span, is_last_chunk, stream)?
         {
+            return Ok(Some(p));
+        }
+        if let Some(p) = self.prepare_inkling2_ckpt(tokens, seq, kv_cache, span, stream)? {
             return Ok(Some(p));
         }
         let [start, count] = span;
@@ -251,7 +243,9 @@ impl TransformerModel {
         stream: u64,
     ) -> Result<PassAuxScope> {
         let scope = PassAuxScope::new();
-        if let Some(plan) = plan.as_ref().filter(|p| p.ckpt) {
+        if self.qwen4exp_ckpt_takes_tail()
+            && let Some(plan) = plan.as_ref().filter(|p| p.ckpt)
+        {
             self.finalize_qwen4exp_ckpt(tokens, seq, kv_cache, plan, stream)?;
         }
         Ok(scope)

@@ -10,6 +10,7 @@ use spark_runtime::kernel_args::KernelLaunch;
 
 pub(crate) use super::attn_ops::*;
 pub(crate) use super::cascade_ops::*;
+pub(crate) use super::conv_ops::*;
 pub(crate) use super::gate_ops::*;
 pub(crate) use super::moe_ops::*;
 
@@ -26,7 +27,7 @@ pub(crate) const MAX_GATE_RANK: usize = 64;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Inkling2Kernels {
     pub decode_attn: KernelHandle,
-    pub decode_attn_mr: [KernelHandle; 3],
+    pub decode_attn_mr: [KernelHandle; 7],
     pub decode_attn_combine: KernelHandle,
     pub prefill_attn: KernelHandle,
     pub rel_bias_table: KernelHandle,
@@ -37,16 +38,23 @@ pub(crate) struct Inkling2Kernels {
     pub sconv: KernelHandle,
     pub sconv_state: KernelHandle,
     pub sconv_rewind: KernelHandle,
+    pub kv_conv_norm_cache: KernelHandle,
+    pub sconv_strip: KernelHandle,
+    pub moe_reduce_sconv: KernelHandle,
     pub journal_save_batch: KernelHandle,
     pub journal_inputs_batch: KernelHandle,
     pub rollback_batch: KernelHandle,
     pub block_res_sums: KernelHandle,
     pub block_res_out: KernelHandle,
     pub block_res_row: KernelHandle,
+    pub block_res_row_q1: KernelHandle,
     pub head_norm: KernelHandle,
     pub msg_gate_z: KernelHandle,
     pub msg_gate_out: KernelHandle,
     pub msg_gate_fused: KernelHandle,
+    pub msg_gate_norm_r16: KernelHandle,
+    pub msg_gate_norm_r32: KernelHandle,
+    pub msg_gate_norm_r16_smem: KernelHandle,
     pub moe_gate_up_nvfp4: KernelHandle,
     pub moe_gate_up_mxfp8: KernelHandle,
     pub moe_down_nvfp4: KernelHandle,
@@ -64,10 +72,15 @@ pub(crate) struct Inkling2Kernels {
     pub moe_gemm_w4a4: KernelHandle,
     pub moe_gemm_w8a8: KernelHandle,
     pub moe_tiles: KernelHandle,
+    pub moe_fused_gate_up_fp4_bm256: KernelHandle,
+    pub moe_gemm_w4a4_bm256: KernelHandle,
+    pub quant_fp4_swizzled: KernelHandle,
     pub dense_gemm_w4a16: KernelHandle,
+    pub dense_gemm_w4a4: KernelHandle,
     pub small_bf16_gemm_f32: KernelHandle,
     pub small_bf16_gemm_3: KernelHandle,
     pub quant_fp4: KernelHandle,
+    pub quant_fp4_fast: KernelHandle,
     /// the experts' gate_up GEMMs with the SwiGLU quantized in their epilogues
     pub moe_fused_gate_up_fp4: KernelHandle,
     pub quant_mxfp8: KernelHandle,
@@ -97,6 +110,10 @@ impl Inkling2Kernels {
                 crate::layers::try_kernel(gpu, "inkling2_decode_attn", "inkling2_decode_attn_mr2"),
                 crate::layers::try_kernel(gpu, "inkling2_decode_attn", "inkling2_decode_attn_mr3"),
                 crate::layers::try_kernel(gpu, "inkling2_decode_attn", "inkling2_decode_attn_mr4"),
+                crate::layers::try_kernel(gpu, "inkling2_decode_attn", "inkling2_decode_attn_mr5"),
+                crate::layers::try_kernel(gpu, "inkling2_decode_attn", "inkling2_decode_attn_mr6"),
+                crate::layers::try_kernel(gpu, "inkling2_decode_attn", "inkling2_decode_attn_mr7"),
+                crate::layers::try_kernel(gpu, "inkling2_decode_attn", "inkling2_decode_attn_mr8"),
             ],
             decode_attn_combine: gpu
                 .kernel("inkling2_decode_attn", "inkling2_decode_attn_combine")?,
@@ -121,6 +138,21 @@ impl Inkling2Kernels {
             sconv: gpu.kernel("inkling2_sconv", "inkling2_sconv")?,
             sconv_state: gpu.kernel("inkling2_sconv", "inkling2_sconv_state")?,
             sconv_rewind: gpu.kernel("inkling2_sconv", "inkling2_sconv_rewind")?,
+            kv_conv_norm_cache: crate::layers::try_kernel(
+                gpu,
+                "inkling2_sconv",
+                "inkling2_kv_conv_norm_cache",
+            ),
+            sconv_strip: crate::layers::try_kernel(
+                gpu,
+                "inkling2_sconv",
+                "inkling2_sconv_strip",
+            ),
+            moe_reduce_sconv: crate::layers::try_kernel(
+                gpu,
+                "inkling2_sconv",
+                "inkling2_moe_reduce_sconv",
+            ),
             journal_save_batch: crate::layers::try_kernel(
                 gpu,
                 "inkling2_sconv",
@@ -139,10 +171,30 @@ impl Inkling2Kernels {
             block_res_sums: gpu.kernel("inkling2_block_res", "inkling2_block_res_sums")?,
             block_res_out: gpu.kernel("inkling2_block_res", "inkling2_block_res_out")?,
             block_res_row: gpu.kernel("inkling2_block_res", "inkling2_block_res_row")?,
+            block_res_row_q1: crate::layers::try_kernel(
+                gpu,
+                "inkling2_block_res",
+                "inkling2_block_res_row_q1",
+            ),
             head_norm: gpu.kernel("inkling2_head_ops", "inkling2_head_norm")?,
             msg_gate_z: gpu.kernel("inkling2_head_ops", "inkling2_msg_gate_z")?,
             msg_gate_out: gpu.kernel("inkling2_head_ops", "inkling2_msg_gate_out")?,
             msg_gate_fused: gpu.kernel("inkling2_head_ops", "inkling2_msg_gate_fused")?,
+            msg_gate_norm_r16: crate::layers::try_kernel(
+                gpu,
+                "inkling2_head_ops",
+                "inkling2_msg_gate_norm_r16",
+            ),
+            msg_gate_norm_r32: crate::layers::try_kernel(
+                gpu,
+                "inkling2_head_ops",
+                "inkling2_msg_gate_norm_r32",
+            ),
+            msg_gate_norm_r16_smem: crate::layers::try_kernel(
+                gpu,
+                "inkling2_head_ops",
+                "inkling2_msg_gate_norm_r16_smem",
+            ),
             moe_gate_up_nvfp4: gpu.kernel("inkling2_moe_decode", "inkling2_moe_gate_up_nvfp4")?,
             moe_gate_up_mxfp8: gpu.kernel("inkling2_moe_decode", "inkling2_moe_gate_up_mxfp8")?,
             moe_down_nvfp4: gpu.kernel("inkling2_moe_decode", "inkling2_moe_down_nvfp4")?,
@@ -161,10 +213,30 @@ impl Inkling2Kernels {
             moe_gemm_w4a4: gpu.kernel("inkling2_moe_gemm", "inkling2_moe_gemm_w4a4")?,
             moe_gemm_w8a8: gpu.kernel("inkling2_moe_gemm", "inkling2_moe_gemm_w8a8")?,
             moe_tiles: gpu.kernel("inkling2_moe_gemm", "inkling2_moe_tiles")?,
+            moe_fused_gate_up_fp4_bm256: crate::layers::try_kernel(
+                gpu,
+                "inkling2_moe_bm256",
+                "inkling2_moe_fused_gate_up_fp4_bm256",
+            ),
+            moe_gemm_w4a4_bm256: crate::layers::try_kernel(
+                gpu,
+                "inkling2_moe_bm256",
+                "inkling2_moe_gemm_w4a4_bm256",
+            ),
+            quant_fp4_swizzled: crate::layers::try_kernel(
+                gpu,
+                "inkling2_moe_bm256",
+                "inkling2_quant_fp4_swizzled",
+            ),
             dense_gemm_w4a16: crate::layers::try_kernel(
                 gpu,
                 "inkling2_moe_gemm",
                 "inkling2_dense_gemm_w4a16",
+            ),
+            dense_gemm_w4a4: crate::layers::try_kernel(
+                gpu,
+                "inkling2_moe_gemm",
+                "inkling2_dense_gemm_w4a4",
             ),
             small_bf16_gemm_f32: crate::layers::try_kernel(
                 gpu,
@@ -177,6 +249,11 @@ impl Inkling2Kernels {
                 "inkling2_small_bf16_gemm_3",
             ),
             quant_fp4: gpu.kernel("inkling2_moe_prefill", "inkling2_quant_fp4")?,
+            quant_fp4_fast: crate::layers::try_kernel(
+                gpu,
+                "inkling2_moe_prefill",
+                "inkling2_quant_fp4_fast",
+            ),
             moe_fused_gate_up_fp4: gpu.kernel("inkling2_moe_prefill", "inkling2_moe_fused_gate_up_fp4")?,
             quant_mxfp8: gpu.kernel("inkling2_moe_prefill", "inkling2_quant_mxfp8")?,
             moe_fused_gate_up_mx8: gpu.kernel("inkling2_moe_prefill", "inkling2_moe_fused_gate_up_mx8")?,
@@ -189,104 +266,6 @@ impl Inkling2Kernels {
 
 pub(super) fn u32_of(v: usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| anyhow::anyhow!("inkling2 {what} {v} does not fit u32"))
-}
-
-/// Short convolution over flat rows, then the state roll.
-pub(crate) struct ShortConv {
-    pub x: DevicePtr,
-    pub out: ConvOut,
-    /// `[num_seqs]` device pointers, one state base per sequence
-    pub states: DevicePtr,
-    /// fp32 elements from a base to this conv's `[channels, k - 1]` state
-    pub state_offset: usize,
-    /// sequence `s` owns rows `s * rows_per_seq ..`
-    pub rows_per_seq: usize,
-    /// static `[C, k]`, or dynamic static taps `[k, C]`
-    pub weight: DevicePtr,
-    /// dynamic per-token taps `[rows, dyn_stride]`; NULL for a static conv
-    pub dyn_taps: DevicePtr,
-    pub rows: usize,
-    pub num_seqs: usize,
-    pub channels: usize,
-    pub k: usize,
-    pub x_stride: usize,
-    pub out_stride: usize,
-    pub dyn_stride: usize,
-    pub head_dim: usize,
-}
-
-/// Where a short conv's BF16 output `y` goes: as is, or straight into the
-/// residual add that reads it (the post-attention and post-MLP convs, which
-/// had their own elementwise kernels: same roundings and adds).
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ConvOut {
-    Plain(DevicePtr),
-    /// `r = (restart ? 0 : x) + y`, fp32
-    AddTo { x: DevicePtr, restart: bool, r: DevicePtr },
-    /// `out = BF16(r + y)`
-    Finish { r: DevicePtr, out: DevicePtr },
-}
-
-pub(crate) fn short_conv(
-    gpu: &dyn GpuBackend,
-    kernels: &Inkling2Kernels,
-    a: &ShortConv,
-    stream: u64,
-) -> Result<()> {
-    ensure!(
-        (2..=MAX_CONV_K).contains(&a.k),
-        "inkling2 conv kernel size {}",
-        a.k
-    );
-    ensure!(a.head_dim > 0, "inkling2 conv head_dim");
-    let cblocks = u32_of(a.channels.div_ceil(256), "channels")?;
-    // decode rows: the conv kernel rolls its own state (one row a sequence)
-    let roll = a.rows_per_seq == 1;
-    let n = DevicePtr::NULL;
-    let (out, res_x, res_r, res_f32, res_bf16, restart) = match a.out {
-        ConvOut::Plain(y) => (y, n, n, n, n, false),
-        ConvOut::AddTo { x, restart, r } => (n, x, n, r, n, restart),
-        ConvOut::Finish { r, out } => (n, n, r, n, out, false),
-    };
-    KernelLaunch::new(gpu, kernels.sconv)
-        .grid([cblocks, u32_of(a.rows, "rows")?, 1])
-        .block([256, 1, 1])
-        .arg_ptr(a.x)
-        .arg_ptr(out)
-        .arg_ptr(a.states)
-        .arg_u32(u32_of(a.state_offset, "state offset")?)
-        .arg_u32(u32_of(a.rows_per_seq, "rows per seq")?)
-        .arg_ptr(a.weight)
-        .arg_ptr(a.dyn_taps)
-        .arg_u32(u32_of(a.rows, "rows")?)
-        .arg_u32(u32_of(a.channels, "channels")?)
-        .arg_u32(u32_of(a.k, "k")?)
-        .arg_u32(u32_of(a.x_stride, "x stride")?)
-        .arg_u32(u32_of(a.out_stride, "out stride")?)
-        .arg_u32(u32_of(a.dyn_stride, "dyn stride")?)
-        .arg_u32(u32_of(a.head_dim, "head dim")?)
-        .arg_u32(u32::from(roll))
-        .arg_ptr(res_x)
-        .arg_ptr(res_r)
-        .arg_ptr(res_f32)
-        .arg_ptr(res_bf16)
-        .arg_u32(u32::from(restart))
-        .launch(stream)?;
-    if roll {
-        return Ok(());
-    }
-    KernelLaunch::new(gpu, kernels.sconv_state)
-        .grid([cblocks, u32_of(a.num_seqs, "seqs")?, 1])
-        .block([256, 1, 1])
-        .arg_ptr(a.x)
-        .arg_ptr(a.states)
-        .arg_u32(u32_of(a.state_offset, "state offset")?)
-        .arg_u32(u32_of(a.rows_per_seq, "rows per seq")?)
-        .arg_u32(u32_of(a.num_seqs, "seqs")?)
-        .arg_u32(u32_of(a.channels, "channels")?)
-        .arg_u32(u32_of(a.k, "k")?)
-        .arg_u32(u32_of(a.x_stride, "x stride")?)
-        .launch(stream)
 }
 
 /// Verify rollback of one sequence's conv state (already restored to its
@@ -339,6 +318,8 @@ pub(crate) struct BlockRes {
     /// `[rows, 4, 9]` fp32 for the row's mix weights (a fused message gate
     /// rebuilds the outputs from them; `out` may then be NULL), or NULL
     pub p_out: DevicePtr,
+    /// `[nq, rows, hidden]` BF16 outputs for `inkling2_msg_gate_norm_*`, or NULL
+    pub out_bf16: DevicePtr,
     pub eps: f32,
 }
 
@@ -367,11 +348,16 @@ pub(crate) fn block_res(
         a.partial_f32.is_null() != a.partial_bf16.is_null(),
         "inkling2 block residual needs exactly one partial"
     );
-    if a.rows > RES_ROW_CTA_MIN_ROWS || !a.sq.is_null() || a.norm.is_some() || !a.p_out.is_null() {
+    if a.rows > RES_ROW_CTA_MIN_ROWS
+        || !a.sq.is_null()
+        || a.norm.is_some()
+        || !a.p_out.is_null()
+        || !a.out_bf16.is_null()
+    {
         // prefill rows (and any whose sums of squares a gate or a norm reads: they
         // need a row in one CTA): both passes in one CTA a row, 8 channels a thread
         ensure!(
-            a.hidden.is_multiple_of(256) && a.hidden / 8 <= 1024,
+            a.hidden.is_multiple_of(256) && a.hidden / 8 <= 512,
             "inkling2 block residual rows: hidden {} not 256-aligned",
             a.hidden
         );
@@ -385,7 +371,12 @@ pub(crate) fn block_res(
             y: DevicePtr::NULL,
             eps: 0.0,
         });
-        return KernelLaunch::new(gpu, kernels.block_res_row)
+        let br_kernel = if a.num_queries == 1 && kernels.block_res_row_q1.0 != 0 {
+            kernels.block_res_row_q1
+        } else {
+            kernels.block_res_row
+        };
+        return KernelLaunch::new(gpu, br_kernel)
             .grid([u32_of(a.rows, "rows")?, 1, 1])
             .block([u32_of(a.hidden / 8, "hidden")?, 1, 1])
             .arg_ptr(a.blocks)
@@ -407,6 +398,7 @@ pub(crate) fn block_res(
             .arg_ptr(n.y)
             .arg_f32(n.eps)
             .arg_ptr(a.p_out)
+            .arg_ptr(a.out_bf16)
             .launch(stream);
     }
     ensure!(!a.out.is_null(), "inkling2 block residual: decode rows need the fp32 output");

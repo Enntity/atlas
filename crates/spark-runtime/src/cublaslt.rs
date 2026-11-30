@@ -34,6 +34,8 @@ mod mx_sweep;
 pub use mx_sweep::{MX_SWEEP, MxSweepShape};
 mod tf32;
 pub use tf32::tf32_gemm_act_weight_t;
+mod nvfp4;
+pub use nvfp4::{nvfp4_gemm_act_weight_t, prewarm_nvfp4};
 mod fixed_algo;
 mod gemm_bf16;
 mod kchain_pin;
@@ -64,6 +66,7 @@ type cublasLtMatmulPreference_t = *mut c_void;
 const CUDA_R_16BF: i32 = 14;
 const CUDA_R_32F: i32 = 0;
 const CUDA_R_8F_E4M3: i32 = 28;
+const CUDA_R_4F_E2M1: i32 = 33;
 const CUBLAS_COMPUTE_32F: i32 = 68;
 const CUBLAS_COMPUTE_32F_FAST_TF32: i32 = 77;
 const CUBLAS_OP_N: i32 = 0;
@@ -74,6 +77,9 @@ const DESC_A_SCALE_POINTER: u32 = 17;
 const DESC_B_SCALE_POINTER: u32 = 18;
 const DESC_A_SCALE_MODE: u32 = 31;
 const DESC_B_SCALE_MODE: u32 = 32;
+/// `CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`: one UE4M3 scale per 16 K
+/// values (NVFP4), in cuBLASLt's `128x4` tiled scale layout.
+const SCALE_MODE_VEC16_UE4M3: i32 = 1;
 /// `CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0`: one UE8M0 scale per 32 K
 /// values (MXFP8), in cuBLASLt's tiled scale layout.
 const SCALE_MODE_VEC32_UE8M0: i32 = 2;

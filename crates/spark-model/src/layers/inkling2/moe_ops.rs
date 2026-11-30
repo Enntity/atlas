@@ -146,6 +146,13 @@ pub(crate) struct MoePrefill {
     pub num_experts: usize,
     pub gate_softcap: f32,
     pub up_softcap: f32,
+    /// When true, stop after the `down` GEMM (caller runs `inkling2_moe_reduce_sconv`).
+    pub skip_unpermute: bool,
+}
+
+pub(crate) fn moe_to_perm_ptr(sort: DevicePtr, rows: usize, top_k: usize, experts: usize) -> DevicePtr {
+    let te = rows * top_k;
+    sort.offset(te * 8 + (experts + 1) * 4)
 }
 
 /// Output columns per CTA of `inkling2_moe_gemm_w4a4` / `_w8a8` (and of the strix-hip
@@ -271,8 +278,8 @@ fn moe_prefill_lowp(
             .launch(stream)?;
     } else {
         KernelLaunch::new(gpu, k.quant_fp4)
-            .grid([rows.div_ceil(8), 1, 1])
-            .block([256, 1, 1])
+            .grid([rows.div_ceil(4), 1, 1])
+            .block([128, 1, 1])
             .arg_ptr(a.x)
             .arg_ptr(xq)
             .arg_ptr(xs)
@@ -280,6 +287,18 @@ fn moe_prefill_lowp(
             .arg_u32(rows)
             .arg_u32(h)
             .launch(stream)?;
+    }
+    // High-throughput barrier-free BM=256 path for large NVFP4 prefill chunks.
+    if !mx
+        && super::prefill_w4a4::try_moe_prefill_bm256(
+            gpu, k, a, sorted_rows, offsets, to_perm, xq, xs, xo, aq, as_, stream,
+        )?
+    {
+        if a.skip_unpermute { return Ok(()); }
+        return super::super::ops::moe_unpermute_reduce_indexed(
+            gpu, k.moe_unpermute, a.y, a.out, to_perm, a.weights, h, rows,
+            u32_of(a.top_k, "top_k")?, stream,
+        );
     }
     // the experts' row tiles, one CTA row each; for NVFP4 the fused gate_up's per-row
     // partial maxima [row tiles, 2 I / 128, 128] and its row-tile and work counters, in gu
@@ -372,18 +391,8 @@ fn moe_prefill_lowp(
             .arg_f32(a.up_softcap)
             .launch(stream)?;
     }
-    gemm(
-        aq,
-        as_,
-        ao,
-        e.w2,
-        e.w2_scale,
-        e.w2_global,
-        a.y,
-        DevicePtr::NULL,
-        h,
-        i,
-    )?;
+    gemm(aq, as_, ao, e.w2, e.w2_scale, e.w2_global, a.y, DevicePtr::NULL, h, i)?;
+    if a.skip_unpermute { return Ok(()); }
     super::super::ops::moe_unpermute_reduce_indexed(
         gpu,
         k.moe_unpermute,

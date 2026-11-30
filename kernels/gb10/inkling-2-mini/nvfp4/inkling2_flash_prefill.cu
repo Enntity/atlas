@@ -41,6 +41,7 @@ extern "C" __global__ void inkling2_flash_decode_m32() { atlas_pdl_enter(); __bu
 #else
 #include "../../common/atlas_pdl.cuh"
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #define FP_BQ 64        // query tokens a CTA
 #define FP_BC 64        // keys a tile
@@ -103,7 +104,10 @@ extern "C" __global__ void __launch_bounds__(FP_THREADS, 2) inkling2_flash_prefi
     const unsigned int block_size,
     const unsigned int sliding_window,           // 0 = full attention
     const unsigned int rel_extent,
-    const float inv_sqrt_d
+    const float inv_sqrt_d,
+    unsigned char* __restrict__ q_out,           // optional [q_len, heads * 64] NVFP4 for wo (NULL = BF16 O)
+    unsigned char* __restrict__ s_swz,           // optional [q_len, heads * 8] 128x4 swizzled UE4M3 scales
+    const float inv_g_a                          // fixed 1 / g_a when q_out != NULL
 ) {
     atlas_pdl_enter();
     __shared__ __align__(128) __nv_bfloat16 Ks[FP_BC * FP_HD];
@@ -115,6 +119,18 @@ extern "C" __global__ void __launch_bounds__(FP_THREADS, 2) inkling2_flash_prefi
     const unsigned int head = lin % num_q_heads, q0 = (lin / num_q_heads) * FP_BQ;
     const unsigned int kvh = head / (num_q_heads / num_kv_heads);
     const unsigned int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    if (q0 >= q_len) {
+        if (q_out != nullptr) {
+            const unsigned int lr = tid >> 1, grp = tid & 1u;
+            const unsigned int gr = q0 + lr;
+            const unsigned int kb0 = head * 8u + grp * 4u;
+            const unsigned int k_pad = num_q_heads * 8u;
+            const size_t off = ((size_t)(gr >> 7) * (k_pad >> 2) + (kb0 >> 2)) * 512u
+                             + (gr & 31u) * 16u + ((gr >> 5) & 3u) * 4u;
+            *(unsigned int*)(s_swz + off) = 0u;
+        }
+        return;
+    }
     const unsigned int g8 = lane / 4, t2 = (lane % 4) * 2;
     const unsigned int r_base = q0 + warp * 16;                    // this warp's first row
     const unsigned int r0 = r_base + g8, r1 = r0 + 8;              // this thread's two rows
@@ -337,12 +353,12 @@ extern "C" __global__ void __launch_bounds__(FP_THREADS, 2) inkling2_flash_prefi
         }
     }
     asm volatile("cp.async.wait_group 0;\n" ::);
-    if (!warp_rows) return;
 
     // the sink: one extra logit with a zero value joins the normaliser
-    const float sg0 = __bfloat162float(sinks[(unsigned long long)min(r0, q_len - 1) * num_q_heads + head]);
-    const float sg1 = __bfloat162float(sinks[(unsigned long long)min(r1, q_len - 1) * num_q_heads + head]);
-    {
+    float inv0 = 0.0f, inv1 = 0.0f;
+    if (warp_rows) {
+        const float sg0 = __bfloat162float(sinks[(unsigned long long)min(r0, q_len - 1) * num_q_heads + head]);
+        const float sg1 = __bfloat162float(sinks[(unsigned long long)min(r1, q_len - 1) * num_q_heads + head]);
         const float n0 = fmaxf(m0, sg0), n1 = fmaxf(m1, sg1);
         const float e0 = __expf(m0 - n0), e1 = __expf(m1 - n1);
         l0 = l0 * e0 + __expf(sg0 - n0);
@@ -354,22 +370,100 @@ extern "C" __global__ void __launch_bounds__(FP_THREADS, 2) inkling2_flash_prefi
             acc[i][2] *= e1;
             acc[i][3] *= e1;
         }
+        inv0 = 1.0f / l0;
+        inv1 = 1.0f / l1;
     }
-    // the attention output BF16(acc / l), then the output gate as inkling2_gate_mul applies
-    // it: BF16(o * sigmoid(g))
-    const float inv0 = 1.0f / l0, inv1 = 1.0f / l1;
     const unsigned long long os = (unsigned long long)num_q_heads * FP_HD;
-    auto gated = [&](float a, float b, float inv, unsigned long long at) {
-        const __nv_bfloat162 o = __floats2bfloat162_rn(a * inv, b * inv);
-        const __nv_bfloat162 g = *(const __nv_bfloat162*)&gate[at];
-        *(__nv_bfloat162*)&O[at] = __floats2bfloat162_rn(__low2float(o) / (1.0f + __expf(-__low2float(g))),
-                                                          __high2float(o) / (1.0f + __expf(-__high2float(g))));
-    };
+    if (q_out == nullptr) {
+        if (!warp_rows) return;
+        // the attention output BF16(acc / l), then the output gate as inkling2_gate_mul applies
+        // it: BF16(o * sigmoid(g))
+        auto gated = [&](float a, float b, float inv, unsigned long long at) {
+            const __nv_bfloat162 o = __floats2bfloat162_rn(a * inv, b * inv);
+            const __nv_bfloat162 g = *(const __nv_bfloat162*)&gate[at];
+            *(__nv_bfloat162*)&O[at] = __floats2bfloat162_rn(__low2float(o) / (1.0f + __expf(-__low2float(g))),
+                                                              __high2float(o) / (1.0f + __expf(-__high2float(g))));
+        };
 #pragma unroll
-    for (int d = 0; d < FP_HD / 8; d++) {
-        const unsigned int col = head * FP_HD + d * 8 + t2;
-        if (r0 < q_len) gated(acc[d][0], acc[d][1], inv0, (unsigned long long)r0 * os + col);
-        if (r1 < q_len) gated(acc[d][2], acc[d][3], inv1, (unsigned long long)r1 * os + col);
+        for (int d = 0; d < FP_HD / 8; d++) {
+            const unsigned int col = head * FP_HD + d * 8 + t2;
+            if (r0 < q_len) gated(acc[d][0], acc[d][1], inv0, (unsigned long long)r0 * os + col);
+            if (r1 < q_len) gated(acc[d][2], acc[d][3], inv1, (unsigned long long)r1 * os + col);
+        }
+        return;
+    }
+
+    // Fused direct NVFP4 epilogue for cuBLASLt wo: skips the 50 MB BF16 s.gated write and
+    // separate inkling2_quant_fp4_swizzled launch. Stages 64x64 B codes + 64x8 B scales in
+    // idle SMEM Ks for coalesced uint4 / uint32 stores (caller guarantees q_len % 128 == 0).
+    __syncthreads();
+    unsigned char (*sq)[64] = (unsigned char (*)[64])Ks;
+    unsigned char (*ss)[8] = (unsigned char (*)[8])((unsigned char*)Ks + 4096u);
+    if (warp_rows) {
+        const unsigned int c = lane & 3u;
+        const float inv_sf = inv_g_a * (1.0f / 6.0f);
+        const float g_a = __frcp_rn(inv_g_a);
+        auto gate2 = [&](float a, float b, float inv, unsigned long long at, float& v0, float& v1) {
+            const __nv_bfloat162 o = __floats2bfloat162_rn(a * inv, b * inv);
+            const __nv_bfloat162 g = *(const __nv_bfloat162*)&gate[at];
+            const __nv_bfloat162 y = __floats2bfloat162_rn(
+                __low2float(o) * __frcp_rn(1.0f + __expf(-__low2float(g))),
+                __high2float(o) * __frcp_rn(1.0f + __expf(-__high2float(g))));
+            v0 = __low2float(y);
+            v1 = __high2float(y);
+        };
+#pragma unroll
+        for (unsigned int dp = 0; dp < 8u; ++dp) {
+            const unsigned int col0 = head * FP_HD + dp * 16u + t2;
+            const unsigned int col1 = col0 + 8u;
+#pragma unroll
+            for (int jr = 0; jr < 2; ++jr) {
+                const unsigned int r = jr ? r1 : r0;
+                const float inv = jr ? inv1 : inv0;
+                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                if (r < q_len) {
+                    const unsigned long long rbase = (unsigned long long)r * os;
+                    gate2(acc[2 * dp][2 * jr], acc[2 * dp][2 * jr + 1], inv, rbase + col0, v0, v1);
+                    gate2(acc[2 * dp + 1][2 * jr], acc[2 * dp + 1][2 * jr + 1], inv, rbase + col1, v2, v3);
+                }
+                float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+                __nv_fp8_e4m3 f8(mx * inv_sf);
+                const float dec = __fmul_rn((float)f8, g_a);
+                const float iq = dec > 0.0f ? __frcp_rn(dec) : 0.0f;
+                unsigned int b0, b1;
+                asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+                    : "=r"(b0) : "f"(__fmul_rn(v0, iq)), "f"(__fmul_rn(v1, iq)));
+                asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+                    : "=r"(b1) : "f"(__fmul_rn(v2, iq)), "f"(__fmul_rn(v3, iq)));
+                const unsigned int lr = warp * 16u + g8 + 8u * (unsigned int)jr;
+                sq[lr][dp * 8u + c] = (unsigned char)b0;
+                sq[lr][dp * 8u + 4u + c] = (unsigned char)b1;
+                if (c == 0u) ss[lr][dp] = f8.__x;
+            }
+        }
+    }
+    __syncthreads();
+    const size_t q_row_bytes = (size_t)num_q_heads * (FP_HD / 2);
+#pragma unroll
+    for (unsigned int step = 0; step < 2u; ++step) {
+        const unsigned int idx = step * 128u + tid;
+        const unsigned int lr = idx >> 2, seg = idx & 3u;
+        const unsigned int gr = q0 + lr;
+        if (gr < q_len) {
+            *(uint4*)(q_out + (size_t)gr * q_row_bytes + head * 64u + seg * 16u) =
+                *(const uint4*)&sq[lr][seg * 16u];
+        }
+    }
+    {
+        const unsigned int lr = tid >> 1, grp = tid & 1u;
+        const unsigned int gr = q0 + lr;
+        const unsigned int kb0 = head * 8u + grp * 4u;
+        const unsigned int k_pad = num_q_heads * 8u;
+        const size_t off = ((size_t)(gr >> 7) * (k_pad >> 2) + (kb0 >> 2)) * 512u
+                         + (gr & 31u) * 16u + ((gr >> 5) & 3u) * 4u;
+        *(unsigned int*)(s_swz + off) = (gr < q_len) ? *(const unsigned int*)&ss[lr][grp * 4u] : 0u;
     }
 }
 

@@ -293,6 +293,48 @@ impl BlockDiffusionDraftHead {
         }
         self.drafter_dense_gemm(gpu, src, w_bf16, dst, m, n_out, k_in, stream)
     }
+
+    /// Fallback NVFP4 tensor-core dispatch via `ATLAS_SKINNY_MMA` (`skinny_w4a16`)
+    /// on targets without `w4a16_gemv_tc*` (e.g. Inkling 2 Mini on GB10).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn nvfp4_skinny_rows(
+        &self,
+        gpu: &dyn GpuBackend,
+        w: &QuantizedWeight,
+        input: DevicePtr,
+        out: DevicePtr,
+        m: u32,
+        n: u32,
+        k: u32,
+        stream: u64,
+    ) -> Result<bool> {
+        let hook = self.kernels.w4a16_gemv_batch16;
+        let max_r = ops::skinny_mma::MAX_ROWS;
+        // Above 4 skinny waves (64 rows, e.g. C16..C128), re-reading the NVFP4
+        // weight >4x exceeds one BF16 GEMM read; let cuBLASLt BF16 take over.
+        if hook.0 == 0
+            || m == 0
+            || m > 64
+            || !ops::skinny_mma::serves_rows(ops::skinny_mma::Family::W4a16, m.min(max_r), k)
+        {
+            return Ok(false);
+        }
+        for r0 in (0..m).step_by(max_r as usize) {
+            let rows = (m - r0).min(max_r);
+            ops::w4a16_gemv_batchm(
+                gpu,
+                hook,
+                input.offset(r0 as usize * k as usize * 2),
+                w,
+                out.offset(r0 as usize * n as usize * 2),
+                rows,
+                n,
+                k,
+                stream,
+            )?;
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

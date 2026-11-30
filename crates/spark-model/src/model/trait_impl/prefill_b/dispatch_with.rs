@@ -456,8 +456,8 @@ impl TransformerModel {
         {
             return None;
         }
-        // ATLAS_QWEN4EXP_PREFILL_MIDCHUNK_CKPT: one pass, checkpoint in-pass.
-        let in_pass = self.qwen4exp_ckpt_takes_tail();
+        // ATLAS_QWEN4EXP_PREFILL_MIDCHUNK_CKPT / Inkling2 in-pass tail ckpt: one pass.
+        let in_pass = self.qwen4exp_ckpt_takes_tail() || self.inkling2_ckpt_takes_tail();
         // ATLAS_QWEN4EXP_PREFILL_ROWINV: a block-grid cut is off the GDN
         // grid; without the in-pass checkpoint the last chunk stays whole.
         if in_pass || pc_policy::tail_split_disabled() || pc_policy::rowinv_tail_unsplit(in_pass) {
