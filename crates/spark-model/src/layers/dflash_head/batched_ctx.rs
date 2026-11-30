@@ -93,6 +93,48 @@ pub(super) fn plan_ctx_chunks(
     (total > 0).then_some(offsets)
 }
 
+/// Decide the per-chunk row offsets for [`BlockDiffusionDraftHead::run_batched_ctx_stage`].
+///
+/// - Inkling DSpark (`inkling_mode`) always batches 2+ pending chunks into `ink_tmp_cap`.
+/// - Generic DFlash (`!native_batch_authoritative`, e.g. Inkling 2 Mini DFlash2)
+///   always batches 2+ pending chunks into `batch_ctx_rows`, even when NVFP4
+///   context twins (`ctx_q4`) or `small_m_gemv` are active: `ctx_projection`
+///   takes the NVFP4 skinny path up to 32 combined rows and cuBLASLt BF16 above
+///   instead of re-reading `fc` and `fused_kv` serially `B` times per step.
+/// - Authoritative native Lightning (`native_batch_authoritative`) preserves
+///   serial-vs-batched kernel identity by skipping batching when the twin /
+///   small-M GEMV / cuBLAS levers would diverge from the pipelined arm.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_batched_ctx_stage(
+    counts: &[usize],
+    inkling_mode: bool,
+    ink_tmp_cap: usize,
+    native_batch_authoritative: bool,
+    small_m_gemv_active: bool,
+    small_m_gemv: bool,
+    ctx_q4: bool,
+    drafter_cublas: bool,
+    batch_ctx_rows: usize,
+) -> Option<Vec<Option<usize>>> {
+    if inkling_mode {
+        if counts.len() >= 2 && ink_tmp_cap > 0 {
+            plan_ctx_chunks(counts, false, ink_tmp_cap)
+        } else {
+            None
+        }
+    } else if !native_batch_authoritative {
+        if counts.len() >= 2 {
+            plan_ctx_chunks(counts, false, batch_ctx_rows)
+        } else {
+            None
+        }
+    } else if ctx_q4 || small_m_gemv || drafter_cublas {
+        None
+    } else {
+        plan_ctx_chunks(counts, small_m_gemv_active, batch_ctx_rows)
+    }
+}
+
 impl BlockDiffusionDraftHead {
     /// Second half of the batched prepare loop: gather every recorded
     /// chunk into `batch_ctx_in`, run ONE `ctx_kv_project` over Σn_i rows,
@@ -119,7 +161,6 @@ impl BlockDiffusionDraftHead {
         let small_m_gemv_active =
             self.kernels.small_m_gemv && self.kernels.dense_gemv_batchm.0 != 0;
         let counts: Vec<usize> = pending.iter().map(|c| c.count).collect();
-        let offsets = plan_ctx_chunks(&counts, small_m_gemv_active, self.batch_ctx_rows);
 
         // Serial per-chunk path: the original precompute_ctx_kv — the
         // fallback for excluded (GEMV-arm) chunks and cap overflow.
@@ -156,20 +197,17 @@ impl BlockDiffusionDraftHead {
         } else {
             0
         };
-        let offsets = if self.inkling.is_some() {
-            if pending.len() >= 2 && ink_tmp_cap > 0 {
-                plan_ctx_chunks(&counts, false, ink_tmp_cap)
-            } else {
-                None
-            }
-        } else if self.twins.ctx_q4.is_some()
-            || self.kernels.small_m_gemv
-            || self.drafter_cublas
-        {
-            None
-        } else {
-            offsets
-        };
+        let offsets = plan_batched_ctx_stage(
+            &counts,
+            self.inkling.is_some(),
+            ink_tmp_cap,
+            self.startup.native_batch_authoritative,
+            small_m_gemv_active,
+            self.kernels.small_m_gemv,
+            self.twins.ctx_q4.is_some(),
+            self.drafter_cublas,
+            self.batch_ctx_rows,
+        );
 
         let Some(offsets) = offsets else {
             for chunk in pending {
@@ -302,7 +340,7 @@ impl BlockDiffusionDraftHead {
 #[cfg(test)]
 mod tests {
     use super::super::precompute_ctx_kv::carve_region;
-    use super::{BATCH_CTX_ROWS_PER_SEQ, plan_ctx_chunks};
+    use super::{BATCH_CTX_ROWS_PER_SEQ, plan_batched_ctx_stage, plan_ctx_chunks};
     use crate::layers::ops::DENSE_GEMV_BATCHM_MAX_M;
     use std::sync::atomic::AtomicUsize;
 
@@ -368,5 +406,30 @@ mod tests {
         let src = src.split("#[cfg(test)]").next().unwrap();
         assert_eq!(src.matches("self.ctx_kv_project(").count(), 1);
         assert_eq!(src.matches("self.precompute_ctx_kv(").count(), 1); // serial fallback only
+    }
+
+    #[test]
+    fn generic_dflash_batches_ctx_with_q4_and_small_m_gemv() {
+        let cap = 128 * BATCH_CTX_ROWS_PER_SEQ;
+        // Generic DFlash (native_batch_authoritative = false) with ctx_q4 +
+        // small_m_gemv enabled must still batch 2+ pending chunks into one
+        // ctx_kv_project (regression guard for the 0.5.4 C32-C128 propose dip).
+        let offs = plan_batched_ctx_stage(&[3, 4, 2, 5], false, 0, false, true, true, true, false, cap);
+        assert_eq!(offs, Some(vec![Some(0), Some(3), Some(7), Some(9)]));
+        // Single pending chunk stays serial (C1 untouched).
+        assert_eq!(
+            plan_batched_ctx_stage(&[3], false, 0, false, true, true, true, false, cap),
+            None
+        );
+        // Authoritative native Lightning keeps the parity gate when twins /
+        // small_m_gemv / drafter_cublas are on.
+        assert_eq!(
+            plan_batched_ctx_stage(&[3, 4], false, 0, true, true, true, true, false, cap),
+            None
+        );
+        assert_eq!(
+            plan_batched_ctx_stage(&[3, 4], false, 0, true, false, false, false, false, cap),
+            Some(vec![Some(0), Some(3)])
+        );
     }
 }
