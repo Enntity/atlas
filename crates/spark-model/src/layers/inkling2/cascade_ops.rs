@@ -56,6 +56,7 @@ pub(crate) fn flash_prefix(
     partials: DevicePtr,
     k_start: usize,
     k_end: usize,
+    k_bounds: DevicePtr,
     stream: u64,
 ) -> Result<()> {
     let total_rows = a.num_seqs * a.rows_per_seq;
@@ -80,6 +81,7 @@ pub(crate) fn flash_prefix(
         .arg_u32(u32_of(a.block_size, "block size")?)
         .arg_u32(u32_of(a.q_stride, "q stride")?)
         .arg_f32((a.head_dim as f32).powf(-0.5))
+        .arg_ptr(k_bounds)
         .launch(stream)
 }
 

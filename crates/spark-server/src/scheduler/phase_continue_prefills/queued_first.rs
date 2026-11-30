@@ -45,6 +45,8 @@ pub(super) fn run(
     let total = p.prompt_tokens.len();
     let is_last = chunk_len >= total;
     if p.paused.is_none() {
+        let _ = model.record_event(prefill_event, model.default_stream());
+        let _ = model.stream_wait_event(prefill_stream, prefill_event);
         tracing::info!(
             "Queued prefill start: {total} prompt tokens, chunk_size={chunk_len}, queued {:.0} ms",
             p.request_start.elapsed().as_secs_f64() * 1e3,

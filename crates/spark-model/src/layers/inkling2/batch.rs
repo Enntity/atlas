@@ -454,40 +454,25 @@ impl Inkling2Layer {
             return Ok(false);
         }
         let sliding_window = if v.full { 0 } else { p.sliding_window };
+        let graph_cascade = graph_capture && seqs >= 16 && self.k.flash_prefix.0 != 0;
         let cascade = (!graph_capture && self.k.flash_prefix.0 != 0)
-            .then(|| {
-                super::ops::cascade_prefix_range(
-                    &batch.seqs, rows_per_seq, bs, sliding_window, p.rel_extent,
-                )
-            })
+            .then(|| super::ops::cascade_prefix_range(&batch.seqs, rows_per_seq, bs, sliding_window, p.rel_extent))
             .flatten();
         let mut fd = super::ops::FlashDecode {
-            q: s.qn,
-            k_cache: k_pool,
-            v_cache: v_pool,
-            gated: s.gated,
-            gate: s.gate,
-            block_tables: kv_table,
-            positions: meta.positions,
-            rel: s.rn,
-            rel_proj_t: w.rel_proj_t,
-            sinks: s.sink,
-            max_blocks_per_seq: meta.table_stride,
-            num_seqs: seqs,
-            rows_per_seq,
-            heads: p.heads,
-            kv_heads: p.kv_heads,
-            head_dim: p.head_dim,
-            block_size: bs,
-            q_stride: d.q_dim,
-            sliding_window,
-            rel_extent: p.rel_extent,
-            pre_partials: DevicePtr::NULL,
-            skip_tlo: 0,
-            skip_thi: 0,
+            q: s.qn, k_cache: k_pool, v_cache: v_pool, gated: s.gated, gate: s.gate,
+            block_tables: kv_table, positions: meta.positions, rel: s.rn, rel_proj_t: w.rel_proj_t,
+            sinks: s.sink, max_blocks_per_seq: meta.table_stride, num_seqs: seqs, rows_per_seq,
+            heads: p.heads, kv_heads: p.kv_heads, head_dim: p.head_dim, block_size: bs,
+            q_stride: d.q_dim, sliding_window, rel_extent: p.rel_extent,
+            pre_partials: DevicePtr::NULL, skip_tlo: 0, skip_thi: 0, k_bounds: DevicePtr::NULL,
         };
-        if let Some((k_start, k_end)) = cascade {
-            super::ops::flash_prefix(gpu, &self.k, &fd, s.attn_partials, k_start, k_end, stream)?;
+        if graph_cascade {
+            let kb = if v.full { s.cascade_bounds } else { s.cascade_bounds.offset(8) };
+            super::ops::flash_prefix(gpu, &self.k, &fd, s.attn_partials, 0, 0, kb, stream)?;
+            fd.pre_partials = s.attn_partials;
+            fd.k_bounds = kb;
+        } else if let Some((k_start, k_end)) = cascade {
+            super::ops::flash_prefix(gpu, &self.k, &fd, s.attn_partials, k_start, k_end, DevicePtr::NULL, stream)?;
             fd.pre_partials = s.attn_partials;
             fd.skip_tlo = k_start / 16;
             fd.skip_thi = k_end / 16;

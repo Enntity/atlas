@@ -289,16 +289,43 @@ impl TransformerModel {
         // hiddens. Eager forward still collapses the per-seq weight reads —
         // the scaling win — while a proper owner-in-key (or owner-in-entry)
         // replay is follow-up.
-        let inkling2_ragged =
-            self.config.model_type == "inkling2_loop" && !ks.iter().all(|&k| k == ks[0]);
+        let is_inkling2 = self.config.model_type == "inkling2_loop";
+        let inkling2_ragged = is_inkling2 && !ks.iter().all(|&k| k == ks[0]);
+        let actual_mb = seqs
+            .iter()
+            .map(|s| s.block_table.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let inkling2_max_blocks = actual_mb
+            .next_power_of_two()
+            .max(32)
+            .min(self.max_blocks_per_seq as usize) as u32;
+        let dflash_rows_staged = if is_inkling2 && !inkling2_ragged && dflash_save_slots.is_some() {
+            self.stage_dflash_capture_rows(ks, &off, dflash_save_slots.as_deref(), stream)?
+        } else {
+            false
+        };
+        let inkling2_graph_ok = is_inkling2
+            && !inkling2_ragged
+            && super::verify_e2::inkling2_verify_graphs_enabled()
+            && (dflash_save_slots.is_none() || dflash_rows_staged);
         let graphs_on = super::verify_e2::verify_graphs_enabled()
             && !k4_diag
             && !layer_veto
             && !time_layers
-            && !inkling2_ragged
-            && dflash_save_slots.is_none();
+            && (inkling2_graph_ok || (!is_inkling2 && dflash_save_slots.is_none()));
         let graph_key = if graphs_on {
-            self.verify_batched_graph_key(&*seqs, ks, wy_tables_base.is_null())
+            if is_inkling2 {
+                Some(super::verify_e2::inkling2_verify_graph_key(
+                    n,
+                    ks[0],
+                    inkling2_max_blocks,
+                    dflash_save_slots.is_some(),
+                ))
+            } else {
+                self.verify_batched_graph_key(&*seqs, ks, wy_tables_base.is_null())
+            }
         } else {
             None
         };
@@ -321,7 +348,7 @@ impl TransformerModel {
                 e.1 = tick;
                 replay = Some(e.0);
                 outcome = super::verify_e2::VerifyGraphOutcome::Replay;
-            } else if super::graph_borrow::graph_borrow_enabled() {
+            } else if !is_inkling2 && super::graph_borrow::graph_borrow_enabled() {
                 let wy_present = !wy_tables_base.is_null();
                 let borrowed =
                     super::graph_borrow::find_borrowable_verify_key(key, g.0.keys(), |s, k| {
@@ -393,15 +420,12 @@ impl TransformerModel {
         // replay) re-uploads its own layout pre-dispatch, so verify_c2 /
         // decode_a2 keeping the narrow 32-row gaps is not a conflict. ──
         let meta_base = self.buffers.scratch().offset(32768);
-        let max_blocks = if replay.is_some() || graph_key.is_some() {
+        let max_blocks = if is_inkling2 && (replay.is_some() || graph_key.is_some()) {
+            inkling2_max_blocks
+        } else if replay.is_some() || graph_key.is_some() {
             self.max_blocks_per_seq
         } else {
-            seqs.iter()
-                .map(|s| s.block_table.len())
-                .max()
-                .unwrap_or(1)
-                .max(1)
-                .min(self.max_blocks_per_seq as usize) as u32
+            actual_mb.min(self.max_blocks_per_seq as usize) as u32
         };
         let mb = max_blocks as usize;
 
@@ -516,6 +540,31 @@ impl TransformerModel {
             moe_row_adapter: spark_runtime::gpu::DevicePtr::NULL,
         };
 
+        if is_inkling2 && !inkling2_ragged {
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let mut state_refs: Vec<&mut dyn LayerState> = Vec::with_capacity(n);
+                let mut seq_metas: Vec<(usize, &[u32])> = Vec::with_capacity(n);
+                for s in seqs.iter_mut() {
+                    let SequenceState {
+                        seq_len,
+                        block_table,
+                        layer_states,
+                        ..
+                    } = &mut **s;
+                    seq_metas.push((*seq_len, block_table.as_slice()));
+                    state_refs.push(layer_states[layer_idx].as_mut());
+                }
+                layer.verify_multi_prestage(
+                    &mut state_refs,
+                    ks[0],
+                    &seq_metas,
+                    bs,
+                    self.gpu.as_ref(),
+                    stream,
+                )?;
+            }
+        }
+
         // ── Phase 3: CUDA graph replay, or capture/eager forward ──
         // The graph decision (exact hit / drain-tail borrow) ran above,
         // before the metadata fill, so ghost rows were prepared with the
@@ -532,7 +581,11 @@ impl TransformerModel {
             // the body, capturing. A full cache no longer disables capture —
             // the LRU entry is destroyed at insert time (see below), so
             // slot-vector churn can never push the path permanently eager.
-            let capture = graphs.is_some();
+            let capture = graphs.is_some()
+                && (!is_inkling2
+                    || graph_key
+                        .as_deref()
+                        .is_some_and(|k| super::verify_e2::inkling2_should_capture_key(k, n)));
 
             // No PLE prestage here: the PLE layer hashes and gathers each
             // sequence's rows inside its forward (`forward_rows`, the ids
@@ -744,11 +797,12 @@ impl TransformerModel {
                 // layers. This lane runs eager — the graphs veto above keeps
                 // owner-scoped copy destinations out of replayed graphs.
                 if let Some(ref save_slots) = dflash_save_slots {
-                    self.try_dflash_capture_batched_at(
+                    self.try_dflash_capture_batched_staged(
                         layer_idx,
                         ks,
                         &off,
                         Some(save_slots.as_slice()),
+                        dflash_rows_staged,
                         stream,
                     )?;
                 }

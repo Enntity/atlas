@@ -148,6 +148,8 @@ pub(crate) struct FlashDecode {
     pub pre_partials: DevicePtr,
     pub skip_tlo: usize,
     pub skip_thi: usize,
+    /// Optional device `[k_start, k_end]` u32 bounds for graph-safe Cascade.
+    pub k_bounds: DevicePtr,
 }
 
 pub(crate) fn flash_decode(
@@ -189,6 +191,7 @@ pub(crate) fn flash_decode(
         .arg_ptr(a.pre_partials)
         .arg_u32(u32_of(a.skip_tlo, "skip_tlo")?)
         .arg_u32(u32_of(a.skip_thi, "skip_thi")?)
+        .arg_ptr(a.k_bounds)
         .launch(stream)
 }
 

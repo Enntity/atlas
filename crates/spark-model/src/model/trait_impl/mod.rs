@@ -342,6 +342,9 @@ impl Model for TransformerModel {
     fn supports_prefill_multi(&self) -> bool {
         self.prefill_multi_supported()
     }
+    fn prefill_multi_limits(&self) -> (usize, usize, bool) {
+        self.prefill_multi_limits_impl()
+    }
     fn prefill_multi(
         &self,
         streams: &mut [PrefillSlice<'_>],
@@ -1065,10 +1068,20 @@ impl Model for TransformerModel {
         num_committed: usize,
         base_pos: usize,
     ) -> Result<()> {
+        self.commit_ctx_from_slot(seq, 0, num_committed, base_pos)
+    }
+
+    fn commit_ctx_from_slot(
+        &self,
+        seq: &mut SequenceState,
+        owner_slot: usize,
+        num_committed: usize,
+        base_pos: usize,
+    ) -> Result<()> {
         if num_committed == 0 {
             return Ok(());
         }
-        let base = match self.dflash_hidden_save {
+        let save = match self.dflash_hidden_save {
             Some(p) => p,
             None => return Ok(()),
         };
@@ -1095,6 +1108,14 @@ impl Model for TransformerModel {
         if d.max_ctx_len == 0 {
             return Ok(());
         }
+        anyhow::ensure!(
+            owner_slot < self.dflash_hidden_save_nseq
+                && num_committed <= self.dflash_hidden_save_rows,
+            "commit_ctx_from_slot: slot={owner_slot}/{} rows={num_committed}/{}",
+            self.dflash_hidden_save_nseq,
+            self.dflash_hidden_save_rows,
+        );
+        let base = save.offset(owner_slot * self.dflash_hidden_save_rows * ctx_slot_bytes);
 
         // Watermark slide FIRST, on the ctx_len (row-index) axis. If the
         // incoming rows would exceed capacity, keep the NEWEST rows and drop
@@ -1122,18 +1143,15 @@ impl Model for TransformerModel {
             }
         }
 
-        // Append num_committed rows at the TAIL (ctx_len axis). dst uses
-        // ctx_len (acc row index); base_pos stamps ctx_positions (RoPE axis).
-        // Conflating the two axes is the DDD §4.1 landmine: they coincide
-        // only until the first slide — and the sliding prompts ARE the reds.
+        // Append num_committed contiguous rows at the TAIL (ctx_len axis) in
+        // ONE D2D copy instead of per-row launches.
         debug_assert_eq!(d.ctx_positions.len(), d.ctx_len);
-        for t in 0..num_committed {
-            let row = base.offset(t * ctx_slot_bytes);
-            let dst = d.ctx_hidden_acc.offset(d.ctx_len * ctx_slot_bytes);
-            self.gpu.copy_d2d_async(row, dst, ctx_slot_bytes, stream)?;
-            d.ctx_positions.push((base_pos + t) as i32);
-            d.ctx_len += 1;
-        }
+        let dst = d.ctx_hidden_acc.offset(d.ctx_len * ctx_slot_bytes);
+        self.gpu
+            .copy_d2d_async(base, dst, num_committed * ctx_slot_bytes, stream)?;
+        d.ctx_positions
+            .extend((0..num_committed).map(|t| (base_pos + t) as i32));
+        d.ctx_len += num_committed;
         // Freshest ctx slot = row (num_committed-1) = the bonus generator
         // (EAGLE order, matches kgamma_append). Block the next propose()'s
         // internal decode-append so this capture is never double-appended.

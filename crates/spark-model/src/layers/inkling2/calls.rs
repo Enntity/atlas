@@ -249,4 +249,56 @@ impl Inkling2Layer {
         }
         Ok(())
     }
+
+    /// Pre-stage per-visit conv/journal tables, journal row counts, and Cascade
+    /// shared-prefix bounds before batched verify graph capture or replay.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_multi_prestage_impl(
+        &self,
+        states: &mut [&mut dyn crate::layer::LayerState],
+        k: usize,
+        seqs: &[(usize, &[u32])],
+        block_size: usize,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        let mut convs = Vec::with_capacity(states.len());
+        let mut journals = Vec::with_capacity(states.len());
+        let journaled = k <= super::layer::MAX_VERIFY_ROWS;
+        for state in states.iter_mut() {
+            let st = state
+                .as_any_mut()
+                .downcast_mut::<super::layer::Inkling2SeqState>()
+                .context("inkling2 layer state")?;
+            st.journal_rows = if journaled { k } else { 0 };
+            st.journal_in_shared = false;
+            convs.push(st.conv);
+            if journaled {
+                journals.push(st.journal);
+            }
+        }
+        self.bind_states(gpu, &convs, false, stream)?;
+        if journaled && journals.len() >= 2 && self.k.journal_save_batch.0 != 0 {
+            self.bind_journals(gpu, &journals, false, stream)?;
+        }
+        if self.visit.first && !self.shared.cascade_bounds.is_null() {
+            let (g_lo, g_hi) = ops::cascade_prefix_range(seqs, k, block_size, 0, self.p.rel_extent)
+                .unwrap_or((0, 0));
+            let (s_lo, s_hi) = ops::cascade_prefix_range(
+                seqs,
+                k,
+                block_size,
+                self.p.sliding_window,
+                self.p.rel_extent,
+            )
+            .unwrap_or((0, 0));
+            let bounds: [u32; 4] = [g_lo as u32, g_hi as u32, s_lo as u32, s_hi as u32];
+            let mut bytes = [0u8; 16];
+            for (i, w) in bounds.iter().enumerate() {
+                bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            gpu.copy_h2d_async(&bytes, self.shared.cascade_bounds, stream)?;
+        }
+        Ok(())
+    }
 }

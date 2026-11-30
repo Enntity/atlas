@@ -178,7 +178,7 @@ impl Inkling2Layer {
             let in_plane = if has_res { n * h } else { 0 };
             gm.rmsnorms(gpu, n, src_f32, src_bf16, in_plane, &ws, normed(0), h, p.eps, stream)?;
         }
-        self.project(gpu, n, exact_small, stream)?;
+        self.project(gpu, n, exact_small, prefill, stream)?;
 
         // k/v convs, then the per-head epilogues
         // each state: k, v, post-attention, post-MLP convs (fp32 elements)
@@ -348,7 +348,7 @@ impl Inkling2Layer {
         if !gated {
             gm.gate_mul(gpu, s.attn, s.gate, s.gated, n * d.q_dim, stream)?;
         }
-        gm.proj(gpu, (n, exact_small), s.gated, w.wo, s.proj, h, d.q_dim, stream)?;
+        self.project_wo(gpu, n, exact_small, prefill, stream)?;
         self.journal_inputs(gpu, batch, jtable, [s.proj], 2, stream)?;
         // the post-attention conv adds itself to the residual stream (fp32 resid)
         self.conv(
@@ -422,16 +422,7 @@ impl Inkling2Layer {
         }
 
         // router, experts, post-MLP conv, layer output
-        gm.proj_f32(
-            gpu,
-            (n, exact_small),
-            s.mlp_normed,
-            w.router,
-            s.logits,
-            d.experts,
-            h,
-            stream,
-        )?;
+        self.project_router(gpu, n, exact_small, prefill, stream)?;
         gm.route(
             gpu,
             n,

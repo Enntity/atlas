@@ -64,6 +64,9 @@ pub(crate) struct Inkling2Kernels {
     pub moe_gemm_w4a4: KernelHandle,
     pub moe_gemm_w8a8: KernelHandle,
     pub moe_tiles: KernelHandle,
+    pub dense_gemm_w4a16: KernelHandle,
+    pub small_bf16_gemm_f32: KernelHandle,
+    pub small_bf16_gemm_3: KernelHandle,
     pub quant_fp4: KernelHandle,
     /// the experts' gate_up GEMMs with the SwiGLU quantized in their epilogues
     pub moe_fused_gate_up_fp4: KernelHandle,
@@ -158,6 +161,21 @@ impl Inkling2Kernels {
             moe_gemm_w4a4: gpu.kernel("inkling2_moe_gemm", "inkling2_moe_gemm_w4a4")?,
             moe_gemm_w8a8: gpu.kernel("inkling2_moe_gemm", "inkling2_moe_gemm_w8a8")?,
             moe_tiles: gpu.kernel("inkling2_moe_gemm", "inkling2_moe_tiles")?,
+            dense_gemm_w4a16: crate::layers::try_kernel(
+                gpu,
+                "inkling2_moe_gemm",
+                "inkling2_dense_gemm_w4a16",
+            ),
+            small_bf16_gemm_f32: crate::layers::try_kernel(
+                gpu,
+                "inkling2_proj_gemv",
+                "inkling2_small_bf16_gemm_f32",
+            ),
+            small_bf16_gemm_3: crate::layers::try_kernel(
+                gpu,
+                "inkling2_proj_gemv",
+                "inkling2_small_bf16_gemm_3",
+            ),
             quant_fp4: gpu.kernel("inkling2_moe_prefill", "inkling2_quant_fp4")?,
             moe_fused_gate_up_fp4: gpu.kernel("inkling2_moe_prefill", "inkling2_moe_fused_gate_up_fp4")?,
             quant_mxfp8: gpu.kernel("inkling2_moe_prefill", "inkling2_quant_mxfp8")?,
@@ -436,63 +454,4 @@ const RES_ROW_CTA_MIN_ROWS: usize = 64;
 /// per state (blocks + partial), the sum of squares and each query's dot.
 pub(crate) fn block_res_sums_per_row(hidden: usize) -> usize {
     hidden.div_ceil(RES_CHUNK) * MAX_BLOCK_STATES * (1 + MAX_RES_QUERIES)
-}
-
-/// Per-head epilogue.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum HeadNorm {
-    /// L2 clip after an optional learned scale; log scaling when positions are given.
-    Clip { threshold: f32 },
-    /// gamma-free RMSNorm
-    Rms { eps: f32 },
-}
-
-pub(crate) struct HeadNormArgs {
-    pub x: DevicePtr,
-    pub y: DevicePtr,
-    pub scale: DevicePtr,
-    pub positions: DevicePtr,
-    pub rows: usize,
-    pub heads: usize,
-    pub head_dim: usize,
-    pub in_stride: usize,
-    pub out_stride: usize,
-    pub norm: HeadNorm,
-    pub log_n_floor: f32,
-    pub log_alpha: f32,
-}
-
-pub(crate) fn head_norm(
-    gpu: &dyn GpuBackend,
-    k: KernelHandle,
-    a: &HeadNormArgs,
-    stream: u64,
-) -> Result<()> {
-    ensure!(
-        a.head_dim <= MAX_HEAD_DIM,
-        "inkling2 head_dim {} over 128",
-        a.head_dim
-    );
-    let (mode, value) = match a.norm {
-        HeadNorm::Clip { threshold } => (0u32, threshold),
-        HeadNorm::Rms { eps } => (1u32, eps),
-    };
-    let warps = a.rows * a.heads;
-    KernelLaunch::new(gpu, k)
-        .grid([u32_of((warps * 32).div_ceil(256), "warps")?, 1, 1])
-        .block([256, 1, 1])
-        .arg_ptr(a.x)
-        .arg_ptr(a.y)
-        .arg_ptr(a.scale)
-        .arg_ptr(a.positions)
-        .arg_u32(u32_of(a.rows, "rows")?)
-        .arg_u32(u32_of(a.heads, "heads")?)
-        .arg_u32(u32_of(a.head_dim, "head dim")?)
-        .arg_u32(u32_of(a.in_stride, "in stride")?)
-        .arg_u32(u32_of(a.out_stride, "out stride")?)
-        .arg_u32(mode)
-        .arg_f32(value)
-        .arg_f32(a.log_n_floor)
-        .arg_f32(a.log_alpha)
-        .launch(stream)
 }

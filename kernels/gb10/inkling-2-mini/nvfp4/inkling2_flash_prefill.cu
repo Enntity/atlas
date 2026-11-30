@@ -393,9 +393,13 @@ extern "C" __global__ void __launch_bounds__(FP_THREADS, 2) inkling2_flash_prefi
     const unsigned int num_kv_heads,
     const unsigned int block_size,
     const unsigned int q_stride,
-    const float inv_sqrt_d
+    const float inv_sqrt_d,
+    const unsigned int* __restrict__ k_bounds
 ) {
     atlas_pdl_enter();
+    const unsigned int k_lo = k_bounds ? k_bounds[0] : k_start;
+    const unsigned int k_hi = k_bounds ? k_bounds[1] : k_end;
+    if (k_lo >= k_hi) return;
     __shared__ __align__(128) __nv_bfloat16 Ks[FP_BC * FP_HD];
     __shared__ __align__(128) __nv_bfloat16 Vs[FP_BC * FP_HD];
 
@@ -431,7 +435,7 @@ extern "C" __global__ void __launch_bounds__(FP_THREADS, 2) inkling2_flash_prefi
     const unsigned int bs_shift = __ffs(block_size) - 1, bs_mask = block_size - 1;
     const unsigned int ks = (unsigned int)__cvta_generic_to_shared(Ks);
     const unsigned int vs = (unsigned int)__cvta_generic_to_shared(Vs);
-    const int t_lo = (int)(k_start / FP_BC), t_hi = (int)(k_end / FP_BC);
+    const int t_lo = (int)(k_lo / FP_BC), t_hi = (int)(k_hi / FP_BC);
 
     auto issue = [&](unsigned int dst, const __nv_bfloat16* src, int t) {
         const unsigned int chunk = tid % 16;
@@ -598,7 +602,8 @@ __device__ __forceinline__ void inkling2_flash_decode_body(
     const float inv_sqrt_d,
     const float* __restrict__ pre_partials,
     const unsigned int skip_tlo,
-    const unsigned int skip_thi
+    const unsigned int skip_thi,
+    const unsigned int* __restrict__ k_bounds
 ) {
     __shared__ __align__(128) __nv_bfloat16 Ks[FD_WARPS][FD_BC * FP_HD];
     __shared__ __align__(128) __nv_bfloat16 Vs[FD_WARPS][FD_BC * FP_HD];
@@ -799,11 +804,15 @@ __device__ __forceinline__ void inkling2_flash_decode_body(
         return nu;
     };
 
+    const unsigned int eff_skip_tlo = k_bounds ? (k_bounds[0] / FD_BC) : skip_tlo;
+    const unsigned int eff_skip_thi = k_bounds ? (k_bounds[1] / FD_BC) : skip_thi;
+    const bool use_pre = (pre_partials != nullptr) && (k_bounds == nullptr || eff_skip_thi > eff_skip_tlo);
+
     float acc[MT][FP_HD / 8][4];
     float m0[MT], m1[MT], l0[MT], l1[MT];
 #pragma unroll
     for (int mt = 0; mt < MT; mt++) {
-        if (pre_partials != nullptr && valid_seq) {
+        if (use_pre && valid_seq) {
             const unsigned long long s0 = (row0_idx[mt] * num_q_heads + h0[mt]) * (FP_HD + 2);
             const unsigned long long s1 = (row1_idx[mt] * num_q_heads + h1[mt]) * (FP_HD + 2);
 #pragma unroll
@@ -834,15 +843,15 @@ __device__ __forceinline__ void inkling2_flash_decode_body(
 
     auto step_down = [&](int t) -> int {
         int nt = t - 1;
-        if (skip_thi > skip_tlo && nt >= (int)skip_tlo && nt < (int)skip_thi) {
-            nt = (int)skip_tlo - 1;
+        if (eff_skip_thi > eff_skip_tlo && nt >= (int)eff_skip_tlo && nt < (int)eff_skip_thi) {
+            nt = (int)eff_skip_tlo - 1;
         }
         return nt;
     };
 
     int cur_t = (int)cta_thi - 1;
-    if (skip_thi > skip_tlo && cur_t >= (int)skip_tlo && cur_t < (int)skip_thi) {
-        cur_t = (int)skip_tlo - 1;
+    if (eff_skip_thi > eff_skip_tlo && cur_t >= (int)eff_skip_tlo && cur_t < (int)eff_skip_thi) {
+        cur_t = (int)eff_skip_tlo - 1;
     }
     int ublk[FD_WARPS];
     unsigned int uend[FD_WARPS];
@@ -1099,13 +1108,13 @@ extern "C" __global__ void __launch_bounds__(FD_THREADS, 2) inkling2_flash_decod
     const unsigned int q_stride, const unsigned int sliding_window,
     const unsigned int rel_extent, const float inv_sqrt_d,
     const float* __restrict__ pre_partials, const unsigned int skip_tlo,
-    const unsigned int skip_thi
+    const unsigned int skip_thi, const unsigned int* __restrict__ k_bounds
 ) {
     atlas_pdl_enter();
     inkling2_flash_decode_body<1>(
         Q, K_cache, V_cache, O, gate, block_tables, positions, rel, rel_proj_lanes, sinks,
         max_blocks_per_seq, num_seqs, rows_per_seq, num_q_heads, num_kv_heads, block_size,
-        q_stride, sliding_window, rel_extent, inv_sqrt_d, pre_partials, skip_tlo, skip_thi);
+        q_stride, sliding_window, rel_extent, inv_sqrt_d, pre_partials, skip_tlo, skip_thi, k_bounds);
 }
 
 extern "C" __global__ void __launch_bounds__(FD_THREADS, 2) inkling2_flash_decode_m32(
@@ -1120,12 +1129,12 @@ extern "C" __global__ void __launch_bounds__(FD_THREADS, 2) inkling2_flash_decod
     const unsigned int q_stride, const unsigned int sliding_window,
     const unsigned int rel_extent, const float inv_sqrt_d,
     const float* __restrict__ pre_partials, const unsigned int skip_tlo,
-    const unsigned int skip_thi
+    const unsigned int skip_thi, const unsigned int* __restrict__ k_bounds
 ) {
     atlas_pdl_enter();
     inkling2_flash_decode_body<2>(
         Q, K_cache, V_cache, O, gate, block_tables, positions, rel, rel_proj_lanes, sinks,
         max_blocks_per_seq, num_seqs, rows_per_seq, num_q_heads, num_kv_heads, block_size,
-        q_stride, sliding_window, rel_extent, inv_sqrt_d, pre_partials, skip_tlo, skip_thi);
+        q_stride, sliding_window, rel_extent, inv_sqrt_d, pre_partials, skip_tlo, skip_thi, k_bounds);
 }
 #endif  // AMD

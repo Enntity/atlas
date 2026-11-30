@@ -38,17 +38,38 @@ impl TransformerModel {
         base.offset(i * self.config.vocab_size * 2)
     }
 
-    /// Project the last rows `last[i]` of `hidden` into logits rows `0..`,
-    /// when the head is the plain BF16 one the batched kernels serve.
+    /// Project the last rows `last[i]` of `hidden` into logits rows
+    /// `row_offset..row_offset + last.len()`.
     /// `Ok(false)`: the caller's per-sequence finish projects them.
     pub(super) fn prefill_multi_lm_head(
         &self,
         base: DevicePtr,
         cap: usize,
+        row_offset: usize,
         last: &[usize],
         stream: u64,
     ) -> Result<bool> {
         let n = last.len();
+        let (h, v) = (self.config.hidden_size, self.config.vocab_size);
+        let dst = self.prefill_multi_logits_row(base, row_offset);
+        if self.config.model_type == "inkling2_loop"
+            && n >= 2
+            && self.lm_head_fp8.is_none()
+            && self.overlays.is_none()
+        {
+            let gathered = base.offset(cap * v * 2);
+            let hidden = self.buffers.hidden_states();
+            for (i, &row) in last.iter().enumerate() {
+                self.final_norm_rows(
+                    hidden.offset(row * h * 2),
+                    gathered.offset(i * h * 2),
+                    1,
+                    stream,
+                )?;
+            }
+            self.lm_head_batched(gathered, n as u32, dst, stream)?;
+            return Ok(true);
+        }
         if n < 2
             || self.lm_head_fp8.is_some()
             || self.lm_head_nvfp4.is_some()
@@ -58,7 +79,6 @@ impl TransformerModel {
         {
             return Ok(false);
         }
-        let (h, v) = (self.config.hidden_size, self.config.vocab_size);
         let gathered = base.offset(cap * v * 2);
         let hidden = self.buffers.hidden_states();
         for (i, &row) in last.iter().enumerate() {
@@ -74,7 +94,7 @@ impl TransformerModel {
             self.dense_gemv_batchm_kernel,
             gathered,
             &self.lm_head_weight,
-            base,
+            dst,
             (n as u32, v as u32, h as u32, v as u32),
             stream,
         )?;

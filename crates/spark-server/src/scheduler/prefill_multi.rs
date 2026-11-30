@@ -21,7 +21,7 @@
 
 use std::time::Instant;
 
-use spark_model::layers::ops::qwen4exp_rowinv::{MULTI_MAX_PROMPT, MULTI_MAX_SEQS};
+use spark_model::layers::ops::qwen4exp_rowinv::MULTI_MAX_PROMPT;
 use spark_model::model::kv_admission::kv_admission_refusal;
 use spark_model::traits::{Model, PrefillSlice};
 use spark_runtime::gpu::DevicePtr;
@@ -38,8 +38,9 @@ pub(super) fn eligible(
     prompt_logprobs: bool,
     adapter_slot: i32,
 ) -> bool {
+    let (max_prompt, _, _) = model.prefill_multi_limits();
     model.supports_prefill_multi()
-        && (1..=MULTI_MAX_PROMPT).contains(&prompt_len)
+        && (1..=max_prompt).contains(&prompt_len)
         && one_chunk
         && !prompt_logprobs
         && adapter_slot < 0
@@ -93,18 +94,23 @@ pub(super) fn run(
     if waiting.is_empty() {
         return false;
     }
+    let (_, max_seqs, chunks_internally) = model.prefill_multi_limits();
     let cap = max_rows().min(max_batch_tokens);
     while !waiting.is_empty() {
-        let mut rows = 0usize;
-        let take = waiting
-            .iter()
-            .take(MULTI_MAX_SEQS)
-            .take_while(|&&i| {
-                rows += prefilling[i].prompt_tokens.len();
-                rows <= cap
-            })
-            .count()
-            .max(1);
+        let take = if chunks_internally {
+            waiting.len().min(max_seqs)
+        } else {
+            let mut rows = 0usize;
+            waiting
+                .iter()
+                .take(max_seqs)
+                .take_while(|&&i| {
+                    rows += prefilling[i].prompt_tokens.len();
+                    rows <= cap
+                })
+                .count()
+                .max(1)
+        };
         let pass: Vec<usize> = waiting.drain(..take).collect();
         run_pass(
             model,
@@ -132,6 +138,9 @@ fn run_pass(
     prefill_event: u64,
 ) {
     let t0 = Instant::now();
+    // Order async sequence-state zeroing/pool reuse on default_stream before prefill_stream.
+    let _ = model.record_event(prefill_event, model.default_stream());
+    let _ = model.stream_wait_event(prefill_stream, prefill_event);
     let logits = loop {
         match prefill_pass(model, prefilling, pass, prefill_stream) {
             Err(e) if kv_admission_refusal(&e).is_some_and(|r| r.retryable) => {

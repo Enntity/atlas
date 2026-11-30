@@ -332,6 +332,15 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// `(max_prompt_tokens, max_seqs, chunks_internally)` for [`Model::prefill_multi`].
+    fn prefill_multi_limits(&self) -> (usize, usize, bool) {
+        (
+            crate::layers::ops::qwen4exp_rowinv::MULTI_MAX_PROMPT,
+            crate::layers::ops::qwen4exp_rowinv::MULTI_MAX_SEQS,
+            false,
+        )
+    }
+
     /// Prefill every slice's WHOLE prompt (`chunk_start == 0`, last chunk) in
     /// one forward over all their rows, each prompt's logits those of its
     /// single prefill (`ATLAS_QWEN4EXP_PREFILL_MULTI`). On a multi-rank model
@@ -1403,6 +1412,19 @@ pub trait Model: Send + Sync {
         _base_pos: usize,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// Zero-copy slot-addressed variant of [`Self::commit_ctx`]: reads directly
+    /// from `dflash_hidden_save`'s `owner_slot` region in one contiguous D2D
+    /// copy without packing through the C=1 front.
+    fn commit_ctx_from_slot(
+        &self,
+        seq: &mut SequenceState,
+        _owner_slot: usize,
+        num_committed: usize,
+        base_pos: usize,
+    ) -> Result<()> {
+        self.commit_ctx(seq, num_committed, base_pos)
     }
 
     /// Preserve the current C=1 front before batched slot-addressed packing.

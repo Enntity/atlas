@@ -19,10 +19,10 @@ use super::weights::{KvConv, Linear};
 /// `n` outputs of `w` over the input rows at `x`, into `y`.
 #[derive(Clone, Copy)]
 pub(super) struct Proj {
-    x: DevicePtr,
-    w: Linear,
-    y: DevicePtr,
-    n: usize,
+    pub(super) x: DevicePtr,
+    pub(super) w: Linear,
+    pub(super) y: DevicePtr,
+    pub(super) n: usize,
 }
 
 /// Segments a visit has at most: q, k, v, relative bias, gate, sinks and the
@@ -211,6 +211,7 @@ impl Inkling2Layer {
         gpu: &dyn GpuBackend,
         rows: usize,
         exact: bool,
+        prefill: bool,
         stream: u64,
     ) -> Result<()> {
         let projs = self.projections(rows);
@@ -235,6 +236,9 @@ impl Inkling2Layer {
                 .arg_u32(rows as u32)
                 .arg_u32(k as u32)
                 .launch(stream);
+        }
+        if self.project_fast(gpu, &projs, rows, exact, prefill, stream)? {
+            return Ok(());
         }
         for p in projs {
             self.gk

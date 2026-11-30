@@ -35,6 +35,7 @@ fn fail_closed_if_lightning(
 /// Return the capture width that must be preserved when owner slot 0 is part
 /// of an owner-addressed batch. No slot 0 means no front restore is valid: an
 /// unconditional restore would copy stale preservation bytes over the front.
+#[cfg(test)]
 fn dflash_front_restore_width(owner_slots: &[usize], ks: &[usize]) -> Option<usize> {
     owner_slots
         .iter()
@@ -209,17 +210,6 @@ pub(super) fn step_verify_dflash_batched(
             return;
         }
     };
-    let restore_front_k = dflash_front_restore_width(&owner_slots, ks);
-    if let Some(k0) = restore_front_k
-        && let Err(e) = model.preserve_dflash_save_front(k0, 0)
-    {
-        tracing::error!("preserve_dflash_save_front: {e:#}");
-        for a in batch.iter_mut() {
-            a.engine_error = Some(format!("{e:#}"));
-            a.finished = true;
-        }
-        return;
-    }
     let aux_committed =
         match accept::try_commit_batch_aux(model, batch, ks, &drafts_per_seq, &verifieds) {
             Ok(done) => done,
@@ -233,33 +223,6 @@ pub(super) fn step_verify_dflash_batched(
             }
         };
     for i in 0..n {
-        let slot = owner_slots[i];
-        if slot == 0 {
-            let Some(k0) = restore_front_k else {
-                tracing::error!("DFlash owner slot 0 appeared without a preserved front");
-                for a in batch.iter_mut() {
-                    a.engine_error =
-                        Some("DFlash owner slot 0 appeared without a preserved front".to_string());
-                    a.finished = true;
-                }
-                return;
-            };
-            if let Err(e) = model.restore_dflash_save_front(k0, 0) {
-                tracing::error!("restore_dflash_save_front before owner-slot-0 commit: {e:#}");
-                for a in batch.iter_mut() {
-                    a.engine_error = Some(format!("{e:#}"));
-                    a.finished = true;
-                }
-                return;
-            }
-        } else if let Err(e) = model.pack_dflash_save_seq(slot, ks[i], 0) {
-            tracing::error!("pack_dflash_save_seq(owner_slot={slot}): {e:#}");
-            for a in batch.iter_mut() {
-                a.engine_error = Some(format!("{e:#}"));
-                a.finished = true;
-            }
-            return;
-        }
         accept::apply_dflash_accept_with_commit(
             model,
             batch[i],
@@ -269,17 +232,8 @@ pub(super) fn step_verify_dflash_batched(
             propose_nd,
             dflash_verify_raw_argmax,
             aux_committed,
+            Some(owner_slots[i]),
         );
-    }
-    if let Some(k0) = restore_front_k
-        && let Err(e) = model.restore_dflash_save_front(k0, 0)
-    {
-        tracing::error!("restore_dflash_save_front: {e:#}");
-        for a in batch.iter_mut() {
-            a.engine_error = Some(format!("{e:#}"));
-            a.finished = true;
-        }
-        return;
     }
     // A batch whose narrow steps stopped paying proposes nothing: its next
     // steps are plain batched decode (`adaptive_spec::plain_hold_step`).

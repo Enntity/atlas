@@ -175,6 +175,7 @@ impl ModelWeightLoader for Inkling2WeightLoader {
                     shared: Shared::unattached(&d),
                     bound_states: Default::default(),
                     bound_journals: Default::default(),
+                    state_pool: Default::default(),
                     fused_proj: false,
                     fused_mixed: false,
                     loopcd_rows: Default::default(),
@@ -200,6 +201,20 @@ impl ModelWeightLoader for Inkling2WeightLoader {
             spark_runtime::buffers::padded_batch_rung(max_seqs.max(1)),
         );
         let shared = Shared::alloc(gpu, &d)?;
+        let conv_stride = d.conv_state_bytes().div_ceil(256) * 256;
+        let journal_stride = (d.conv_state_bytes() + d.verify_inputs_bytes()).div_ceil(256) * 256;
+        let per_slot = conv_stride + journal_stride;
+        let slab_bytes = d.visits * d.max_seqs * per_slot;
+        let slab = gpu
+            .alloc(slab_bytes)
+            .context("allocate inkling2 seq-state pool")?;
+        gpu.memset(slab, 0, slab_bytes)?;
+        tracing::info!(
+            "Inkling2 seq-state pool: {:.1} MB for {} visits x {} sequences",
+            slab_bytes as f64 / 1e6,
+            d.visits,
+            d.max_seqs,
+        );
         for (i, layer) in layers.iter_mut().enumerate() {
             let visit = layer
                 .as_any_mut()
@@ -207,6 +222,15 @@ impl ModelWeightLoader for Inkling2WeightLoader {
                 .with_context(|| format!("inkling2 visit {i} is not an Inkling2Layer"))?;
             visit.shared = shared;
             visit.dims = d;
+            if let Ok(mut pool) = visit.state_pool.lock() {
+                pool.clear();
+                pool.reserve(d.max_seqs);
+                // Push in reverse so pops yield ascending slot addresses.
+                for s in (0..d.max_seqs).rev() {
+                    let base = slab.offset((i * d.max_seqs + s) * per_slot);
+                    pool.push((base, base.offset(conv_stride)));
+                }
+            }
             visit.upload_proj_tables(gpu)?;
         }
         Ok(())

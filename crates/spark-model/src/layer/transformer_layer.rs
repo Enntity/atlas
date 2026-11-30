@@ -227,6 +227,22 @@ pub trait TransformerLayer: Send + Sync {
         Ok(())
     }
 
+    /// Multi-sequence batched verify prestage before graph capture or replay
+    /// (binds per-visit conv/journal tables, marks `journal_rows`, and stages
+    /// Cascade shared-prefix bounds for Inkling 2).
+    #[allow(clippy::too_many_arguments)]
+    fn verify_multi_prestage(
+        &self,
+        _states: &mut [&mut dyn LayerState],
+        _k: usize,
+        _seqs: &[(usize, &[u32])],
+        _block_size: usize,
+        _gpu: &dyn GpuBackend,
+        _stream: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Re-arm consumed prestage state so a failed CUDA-graph capture attempt
     /// can re-run the SAME step eagerly. Must be idempotent, and must not
     /// recompute (PLE's history already advanced in `decode_prestage`).

@@ -727,6 +727,9 @@ pub struct BlockDiffusionDraftHead {
     /// Total capacity of `batch_grammar_masks_host_pinned` in bytes.
     pub batch_grammar_masks_pinned_bytes: usize,
     pub batch_tokens: DevicePtr,
+    /// Host-mapped pinned mirror of `batch_tokens` (UMA zero-copy readback);
+    /// null when falling back to device allocation + `copy_d2h`.
+    pub batch_tokens_host: std::sync::atomic::AtomicPtr<u8>,
     pub batch_markov_prev: DevicePtr,
     pub batch_markov_embed: DevicePtr,
     pub batch_markov_bias: DevicePtr,

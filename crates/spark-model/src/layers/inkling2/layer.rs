@@ -58,6 +58,8 @@ pub(crate) struct Inkling2SeqState {
     pub journal_in_shared: bool,
     /// A graph-padding row's state: the shared pad buffer, owned by no one.
     pub pad: bool,
+    /// True when `(conv, journal)` came from `Inkling2Layer::state_pool`.
+    pub pooled: bool,
 }
 
 impl LayerState for Inkling2SeqState {
@@ -81,6 +83,8 @@ pub(crate) struct Inkling2Layer {
     pub bound_states: Mutex<Vec<u64>>,
     /// The verify-journal bases this visit's journal table holds on the device.
     pub bound_journals: Mutex<Vec<u64>>,
+    /// Recycled pre-allocated `(conv, journal)` slabs for sequences (zero runtime alloc/free).
+    pub state_pool: Mutex<Vec<(DevicePtr, DevicePtr)>>,
     /// Whether the visit's input projections run as one launch (`proj.rs`)
     pub fused_proj: bool,
     /// Whether one decode row's input projections, NVFP4 ones among them, run
@@ -109,7 +113,7 @@ impl Inkling2Layer {
         ]
     }
 
-    fn journal_bytes(&self) -> usize {
+    pub(crate) fn journal_bytes(&self) -> usize {
         self.conv_state_bytes() + self.dims.verify_inputs_bytes()
     }
 
@@ -130,7 +134,7 @@ fn seq_state(state: &mut dyn LayerState) -> Result<&mut Inkling2SeqState> {
         .context("inkling2 layer state")
 }
 
-fn conv_base(state: &mut dyn LayerState) -> Result<DevicePtr> {
+pub(super) fn conv_base(state: &mut dyn LayerState) -> Result<DevicePtr> {
     Ok(seq_state(state)?.conv)
 }
 
@@ -181,6 +185,10 @@ impl TransformerLayer for Inkling2Layer {
     ) -> Result<()> {
         let batch = Batch::one(seq_len_start, num_tokens, block_table);
         self.forward(hidden, &batch, &[conv_base(state)?], kv_cache, ctx, stream)
+    }
+
+    fn prefill_multi(&self, pass: &mut crate::layer::MultiPass<'_, '_>) -> Result<()> {
+        self.prefill_multi_forward(pass)
     }
 
     fn decode_batched(
@@ -358,15 +366,16 @@ impl TransformerLayer for Inkling2Layer {
         Ok(())
     }
 
-    fn batched_decode_graph_unsupported(&self) -> bool {
-        false
+    fn verify_multi_prestage(
+        &self, states: &mut [&mut dyn LayerState], k: usize, seqs: &[(usize, &[u32])],
+        block_size: usize, gpu: &dyn GpuBackend, stream: u64,
+    ) -> Result<()> {
+        self.verify_multi_prestage_impl(states, k, seqs, block_size, gpu, stream)
     }
 
-    /// Multi-sequence decode refreshes the tables first (`multi_seq_prestage`),
-    /// so it graphs although verify does not.
-    fn multi_seq_decode_graph_unsupported(&self) -> bool {
-        false
-    }
+    fn batched_decode_graph_unsupported(&self) -> bool { false }
+
+    fn multi_seq_decode_graph_unsupported(&self) -> bool { false }
 
     /// Bind the step's conv states, then the pad state up to `padded_n`.
     fn multi_seq_prestage(
@@ -386,17 +395,19 @@ impl TransformerLayer for Inkling2Layer {
 
     fn alloc_state(&self, gpu: &dyn GpuBackend) -> Result<Box<dyn LayerState>> {
         let bytes = self.conv_state_bytes();
-        let conv = gpu.alloc(bytes).context("allocate inkling2 conv state")?;
-        gpu.copy_h2d(&vec![0u8; bytes], conv)?;
-        let journal = gpu
-            .alloc(self.journal_bytes())
-            .context("allocate inkling2 verify journal")?;
+        let pooled = self.state_pool.lock().ok().and_then(|mut p| p.pop());
+        let (conv, journal, is_pooled) = match pooled {
+            Some((c, j)) => (c, j, true),
+            None => (
+                gpu.alloc(bytes).context("allocate inkling2 conv state")?,
+                gpu.alloc(self.journal_bytes())
+                    .context("allocate inkling2 verify journal")?,
+                false,
+            ),
+        };
+        gpu.memset_async(conv, 0, bytes, gpu.default_stream())?;
         Ok(Box::new(Inkling2SeqState {
-            conv,
-            journal,
-            journal_rows: 0,
-            journal_in_shared: false,
-            pad: false,
+            conv, journal, journal_rows: 0, journal_in_shared: false, pad: false, pooled: is_pooled,
         }))
     }
 
@@ -456,11 +467,8 @@ impl TransformerLayer for Inkling2Layer {
             "inkling2: padding state before attach"
         );
         Ok(Box::new(Inkling2SeqState {
-            conv: self.shared.pad_conv,
-            journal: DevicePtr::NULL,
-            journal_rows: 0,
-            journal_in_shared: false,
-            pad: true,
+            conv: self.shared.pad_conv, journal: DevicePtr::NULL,
+            journal_rows: 0, journal_in_shared: false, pad: true, pooled: false,
         }))
     }
 
@@ -469,17 +477,17 @@ impl TransformerLayer for Inkling2Layer {
             && !st.pad
             && !st.conv.is_null()
         {
-            gpu.free(st.conv)?;
-            st.conv = DevicePtr::NULL;
-            if !st.journal.is_null() {
-                gpu.free(st.journal)?;
-                st.journal = DevicePtr::NULL;
+            let (conv, journal) = (st.conv, st.journal);
+            (st.conv, st.journal) = (DevicePtr::NULL, DevicePtr::NULL);
+            if st.pooled && let Ok(mut pool) = self.state_pool.lock() {
+                pool.push((conv, journal));
+                return Ok(());
             }
+            gpu.free(conv)?;
+            if !journal.is_null() { gpu.free(journal)?; }
         }
         Ok(())
     }
 
-    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
-        Some(self)
-    }
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> { Some(self) }
 }

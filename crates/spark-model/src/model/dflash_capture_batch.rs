@@ -27,6 +27,61 @@ impl TransformerModel {
     /// dead) sequence's hiddens, poisoning the drafter ctx accumulator (the
     /// release-binary churn ILA; see the wave-12 session evidence). `None`
     /// keeps the historical batch-position layout for the single-seq path.
+    /// Pre-stage the row-scatter destination map into `self.dflash_capture_rows`
+    /// once before a batched verify forward (graph-safe: zero H2D inside capture
+    /// or replay). Returns `Ok(true)` when staged for all `R` rows.
+    pub(super) fn stage_dflash_capture_rows(
+        &self,
+        ks: &[usize],
+        off: &[usize],
+        slots: Option<&[usize]>,
+        stream: u64,
+    ) -> Result<bool> {
+        if self.dflash_hidden_save.is_none()
+            || self.dflash_capture_rows.is_null()
+            || self.dflash_capture_layers.is_empty()
+            || ks.len() < 2
+            || self.config.hc_mult > 1
+            || self.config.model_type != "inkling2_loop"
+            || crate::layers::glm_sp::capture_source().is_some()
+            || std::env::var("ATLAS_DFLASH_CAPTURE_TRACE").as_deref() == Ok("1")
+        {
+            return Ok(false);
+        }
+        if let Some(ref c) = self.comm
+            && c.rank() != 0
+        {
+            return Ok(false);
+        }
+        let kmax = self.dflash_hidden_save_rows;
+        let nseq = self.dflash_hidden_save_nseq;
+        let mut expected = 0usize;
+        for (i, &k) in ks.iter().enumerate() {
+            let region = slots.map(|s| s[i]).unwrap_or(i);
+            anyhow::ensure!(
+                region < nseq,
+                "DFlash batched capture owner slot {region} exceeds capacity {nseq}"
+            );
+            if off[i] != expected || k > kmax {
+                return Ok(false);
+            }
+            expected += k;
+        }
+        if expected == 0 || expected > super::trait_impl::verify_e2::INKLING2_VERIFY_ROW_CAP {
+            return Ok(false);
+        }
+        let mut dst_rows = Vec::with_capacity(expected * 4);
+        for (i, &k) in ks.iter().enumerate() {
+            let region = slots.map(|s| s[i]).unwrap_or(i);
+            for t in 0..k {
+                dst_rows.extend(((region * kmax + t) as u32).to_le_bytes());
+            }
+        }
+        self.gpu
+            .copy_h2d_async(&dst_rows, self.dflash_capture_rows, stream)?;
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_dflash_capture_batched_at(
         &self,
@@ -34,6 +89,19 @@ impl TransformerModel {
         ks: &[usize],
         off: &[usize],
         slots: Option<&[usize]>,
+        stream: u64,
+    ) -> Result<()> {
+        self.try_dflash_capture_batched_staged(layer_idx, ks, off, slots, false, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_dflash_capture_batched_staged(
+        &self,
+        layer_idx: usize,
+        ks: &[usize],
+        off: &[usize],
+        slots: Option<&[usize]>,
+        rows_staged: bool,
         stream: u64,
     ) -> Result<()> {
         let dst = match self.dflash_hidden_save {
@@ -97,15 +165,20 @@ impl TransformerModel {
                 expected += k;
             }
             if kernel.0 != 0 && contiguous && expected > 0 {
-                let mut dst_rows = Vec::with_capacity(expected * 4);
-                for (i, &k) in ks.iter().enumerate() {
-                    let region = slots.map(|s| s[i]).unwrap_or(i);
-                    for t in 0..k {
-                        dst_rows.extend(((region * kmax + t) as u32).to_le_bytes());
+                let rows_dev = if rows_staged && !self.dflash_capture_rows.is_null() {
+                    self.dflash_capture_rows
+                } else {
+                    let mut dst_rows = Vec::with_capacity(expected * 4);
+                    for (i, &k) in ks.iter().enumerate() {
+                        let region = slots.map(|s| s[i]).unwrap_or(i);
+                        for t in 0..k {
+                            dst_rows.extend(((region * kmax + t) as u32).to_le_bytes());
+                        }
                     }
-                }
-                let rows_dev = self.buffers.norm_output();
-                self.gpu.copy_h2d_async(&dst_rows, rows_dev, stream)?;
+                    let dev = self.buffers.norm_output();
+                    self.gpu.copy_h2d_async(&dst_rows, dev, stream)?;
+                    dev
+                };
                 return spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), kernel)
                     .grid([expected as u32, 1, 1])
                     .block([256, 1, 1])

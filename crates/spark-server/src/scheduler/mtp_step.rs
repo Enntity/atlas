@@ -169,6 +169,21 @@ pub fn step_mtp(
     }
     let mut late_dflash: Vec<usize> = Vec::new();
     let n_active = active.len();
+    if dflash_verify_raw_argmax
+        && !sched.levers.dflash_seam_serial
+        && !dspark_batch_verify_disabled()
+        && n_active >= 2
+        && bootstrap_idxs.len() >= 2
+    {
+        bootstrap::bootstrap_dflash_batch(
+            model,
+            active,
+            sched,
+            &mut bootstrap_idxs,
+            &mut late_dflash,
+            ladder_nd.max(1),
+        );
+    }
     for &idx in &bootstrap_idxs {
         super::mtp_step_trace::note_seq(&active[idx], b'b', 0);
         super::mtp_step_trace::note_forward(1);

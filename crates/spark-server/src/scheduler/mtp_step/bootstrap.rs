@@ -332,3 +332,95 @@ pub(super) fn bootstrap_one(
     }
     false
 }
+
+/// Batched DFlash initial propose for newly prefilled sequences (replaces N
+/// serial C=1 `propose()` calls and throwaway piecewise graph captures with one
+/// `run_mtp_propose_batched` call before Phase B verify).
+pub(super) fn bootstrap_dflash_batch(
+    model: &dyn Model,
+    active: &mut [ActiveSeq],
+    sched: &crate::scheduler::sched_ctx::SchedCtx,
+    bootstrap_idxs: &mut Vec<usize>,
+    late_dflash: &mut Vec<usize>,
+    propose_nd: usize,
+) {
+    let batch_min = model.mtp_propose_batch_min().max(1);
+    let batch_cap = model.mtp_propose_batch_max().max(1);
+    if batch_cap < batch_min || bootstrap_idxs.len() < batch_min {
+        return;
+    }
+    let mut eligible = Vec::with_capacity(bootstrap_idxs.len());
+    let mut rest = Vec::new();
+    for &idx in bootstrap_idxs.iter() {
+        let a = &mut active[idx];
+        if crate::scheduler::adaptive_spec::spec_allowed(a, sched)
+            && (a.grammar_state.is_none() || a.strict_grammar())
+        {
+            eligible.push(idx);
+        } else {
+            rest.push(idx);
+        }
+    }
+    if eligible.len() < batch_min {
+        return;
+    }
+    eligible.sort_unstable();
+    let t0 = std::time::Instant::now();
+    let mut drafted = 0usize;
+    for chunk in eligible.chunks(batch_cap) {
+        if chunk.len() < batch_min {
+            rest.extend_from_slice(chunk);
+            continue;
+        }
+        let tokens: Vec<u32> = chunk.iter().map(|&i| active[i].last_token).collect();
+        let positions: Vec<usize> = chunk.iter().map(|&i| active[i].seq.seq_len).collect();
+        let stash_idx: Vec<usize> = (0..chunk.len()).collect();
+        let grammar_masks: Vec<Option<Vec<i32>>> = chunk
+            .iter()
+            .map(|&i| mtp_grammar_mask_for(&mut active[i]))
+            .collect();
+        let result = {
+            let mut seq_refs: Vec<&mut spark_model::traits::SequenceState> =
+                Vec::with_capacity(chunk.len());
+            let mut it = active.iter_mut();
+            let mut consumed = 0usize;
+            for &i in chunk {
+                let a = it.nth(i - consumed).expect("bootstrap idx within active");
+                consumed = i + 1;
+                seq_refs.push(&mut a.seq);
+            }
+            model.run_mtp_propose_batched(
+                &tokens,
+                &positions,
+                &stash_idx,
+                propose_nd,
+                &mut seq_refs,
+                0,
+                None,
+                Some(&grammar_masks),
+            )
+        };
+        match result {
+            Ok(Some(all)) if all.len() == chunk.len() => {
+                for (j, &idx) in chunk.iter().enumerate() {
+                    if !all[j].is_empty() {
+                        active[idx].set_proposed_drafts(all[j].clone());
+                        late_dflash.push(idx);
+                        drafted += 1;
+                    } else {
+                        rest.push(idx);
+                    }
+                }
+            }
+            Ok(_) | Err(_) => rest.extend_from_slice(chunk),
+        }
+    }
+    if drafted > 0 {
+        tracing::info!(
+            "DFLASH BATCHED bootstrap drafted={drafted}/{} nd={propose_nd} {:.1}ms",
+            eligible.len(),
+            t0.elapsed().as_secs_f64() * 1e3,
+        );
+    }
+    *bootstrap_idxs = rest;
+}

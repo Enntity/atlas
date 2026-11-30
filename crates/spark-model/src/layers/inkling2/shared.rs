@@ -135,6 +135,8 @@ pub(crate) struct Shared {
     pub journal_tables: DevicePtr,
     /// `[max_seqs]` u32 accepted counts for batched verify rollback
     pub rollback_accepted: DevicePtr,
+    /// `[4]` u32 Cascade shared-prefix bounds `[g_lo, g_hi, s_lo, s_hi]` (graph-safe)
+    pub cascade_bounds: DevicePtr,
     /// Each visit's fused-projection tables, one a row count up to
     /// `BATCHM_MAX_ROWS` (`proj.rs`)
     pub proj_tables: DevicePtr,
@@ -234,6 +236,7 @@ impl Shared {
             state_tables: a.take(d.visits * d.max_seqs * 8),
             journal_tables: a.take(d.visits * d.max_seqs * 8),
             rollback_accepted: a.take(d.max_seqs * 4),
+            cascade_bounds: a.take(16),
             proj_tables: a.take(d.visits * super::glue::BATCHM_MAX_ROWS * super::proj::TABLE_BYTES),
             pad_conv: a.take(d.conv_state_bytes()),
             c1_verify_inputs: a.take(d.visits * d.verify_inputs_bytes()),

@@ -11,6 +11,7 @@
 // (expert, row tile) pairs.
 
 #include "../../common/atlas_pdl.cuh"
+#include "../../common/bf16mma_dequant.cuh"
 #include "../../common/nvfp4_w4a4_tile.cuh"
 #include <cuda_bf16.h>
 
@@ -128,4 +129,137 @@ extern "C" __global__ void __launch_bounds__(256, 2) inkling2_moe_gemm_w8a8(
     const unsigned int K
 ) {
     ink_moe_lowp<true>(A, As, nullptr, codes, scales, nullptr, C, offsets, tiles, rows, N, K);
+}
+
+// Lossless W4A16 dense projection: BF16 activations A[M, K] x untransposed NVFP4
+// weights (codes[N, K/2], scales[N, K/16], scalar scale2) -> BF16 C[M, N].
+// 2-stage cp.async pipeline over BM=64, BN=64, BK=64 (128 threads = 2x2 warps,
+// 20.5 KB SMEM -> 4 CTAs/SM), exact register dequant via bm_dequant4 + m16n8k16
+// BF16 MMA. Zero activation quantization, zero acceptance loss, 1/4 DRAM reads
+// of BF16 cuBLASLt. Requires N % 64 == 0, K % 64 == 0, 16B-aligned A/codes,
+// 4B-aligned scales. grid (N / 64, ceil(M / 64), 1), block 128.
+struct W4A16DenseSmem {
+    __nv_bfloat16 sa[2][64][64];
+    unsigned char sb[2][64][32];
+    unsigned char ss[2][64][4];
+};
+
+extern "C" __global__ void __launch_bounds__(128, 4) inkling2_dense_gemm_w4a16(
+    const __nv_bfloat16* __restrict__ A,
+    const unsigned char* __restrict__ codes,
+    const unsigned char* __restrict__ scales,
+    const float scale2,
+    __nv_bfloat16* __restrict__ C,
+    const unsigned int M,
+    const unsigned int N,
+    const unsigned int K
+) {
+    __shared__ __align__(16) W4A16DenseSmem sm;
+    atlas_pdl_enter();
+    const unsigned int m0 = blockIdx.y * 64u;
+    if (m0 >= M) return;
+    const unsigned int rows_left = min(64u, M - m0);
+    const unsigned int n0 = blockIdx.x * 64u;
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned int wm = warp >> 1, wn = warp & 1u;
+    const unsigned int g = lane >> 2, c = lane & 3u;
+    const unsigned int steps = K / 64u, kh = K / 2u, ks = K / 16u;
+
+    auto issue = [&](unsigned int s, unsigned int buf) {
+        if (s < steps) {
+            const unsigned int ko = s * 64u;
+#pragma unroll
+            for (unsigned int i = tid; i < 64u * 8u; i += 128u) {
+                const unsigned int r = i >> 3, j = i & 7u;
+                const bool valid = r < rows_left;
+                const void* src = A + (size_t)(m0 + (valid ? r : 0u)) * K + ko + 8u * j;
+                w4_cp16(&sm.sa[buf][r][8u * (j ^ (r & 7u))], src, valid);
+            }
+            {
+                const unsigned int col = tid >> 1, j = tid & 1u;
+                const void* src = codes + (size_t)(n0 + col) * kh + s * 32u + 16u * j;
+                w4_cp16(&sm.sb[buf][col][16u * j], src, true);
+            }
+            if (tid < 64u) {
+                const void* src = scales + (size_t)(n0 + tid) * ks + s * 4u;
+                w4_cps<4>(&sm.ss[buf][tid][0], src, true);
+            }
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+            acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.0f;
+
+    issue(0u, 0u);
+    for (unsigned int s = 0; s < steps; ++s) {
+        const unsigned int buf = s & 1u;
+        issue(s + 1u, buf ^ 1u);
+        asm volatile("cp.async.wait_group 1;");
+        __syncthreads();
+
+        unsigned int sc[4][4];
+#pragma unroll
+        for (unsigned int nt = 0; nt < 4; ++nt) {
+            const unsigned int nc = wn * 32u + nt * 8u + g;
+            const unsigned int s4 = *(const unsigned int*)&sm.ss[buf][nc][0];
+            bm_scales(s4, sc[nt]);
+        }
+#pragma unroll
+        for (unsigned int kk = 0; kk < 4; ++kk) {
+            unsigned int a[2][4];
+#pragma unroll
+            for (unsigned int mt = 0; mt < 2; ++mt) {
+                const unsigned int rl = wm * 32u + mt * 16u + (lane & 7u) + 8u * ((lane >> 3) & 1u);
+                const unsigned int ch = 2u * kk + (lane >> 4);
+                w4_ldsm_x4(&sm.sa[buf][rl][8u * (ch ^ (rl & 7u))], a[mt][0], a[mt][1], a[mt][2], a[mt][3]);
+            }
+#pragma unroll
+            for (unsigned int p = 0; p < 2; ++p) {
+                const unsigned int nt0 = 2u * p, nt1 = nt0 + 1u;
+                const unsigned int nc0 = wn * 32u + nt0 * 8u + g;
+                const unsigned int nc1 = wn * 32u + nt1 * 8u + g;
+                const unsigned int bo = 8u * kk + c;
+                const unsigned int w =
+                    (unsigned int)sm.sb[buf][nc0][bo]
+                    | ((unsigned int)sm.sb[buf][nc0][bo + 4u] << 8)
+                    | ((unsigned int)sm.sb[buf][nc1][bo] << 16)
+                    | ((unsigned int)sm.sb[buf][nc1][bo + 4u] << 24);
+                const unsigned int svec[4] = {sc[nt0][kk], sc[nt0][kk], sc[nt1][kk], sc[nt1][kk]};
+                unsigned int d[4];
+                bm_dequant4(w, svec, d);
+#pragma unroll
+                for (unsigned int mt = 0; mt < 2; ++mt) {
+                    bm_mma(acc[mt][nt0], a[mt][0], a[mt][1], a[mt][2], a[mt][3], d[0], d[1]);
+                    bm_mma(acc[mt][nt1], a[mt][0], a[mt][1], a[mt][2], a[mt][3], d[2], d[3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    asm volatile("cp.async.wait_group 0;");
+
+    const float fscale = __fmul_rn(scale2, 256.0f);
+#pragma unroll
+    for (unsigned int mt = 0; mt < 2; ++mt) {
+        const unsigned int r0 = wm * 32u + mt * 16u + g;
+        const unsigned int r1 = r0 + 8u;
+        const bool v0 = r0 < rows_left, v1 = r1 < rows_left;
+        __nv_bfloat16* out0 = C + (size_t)(m0 + r0) * N;
+        __nv_bfloat16* out1 = C + (size_t)(m0 + r1) * N;
+#pragma unroll
+        for (unsigned int nt = 0; nt < 4; ++nt) {
+            const unsigned int col = n0 + wn * 32u + nt * 8u + 2u * c;
+            if (v0)
+                *(__nv_bfloat162*)&out0[col] = __floats2bfloat162_rn(
+                    __fmul_rn(acc[mt][nt][0], fscale), __fmul_rn(acc[mt][nt][1], fscale));
+            if (v1)
+                *(__nv_bfloat162*)&out1[col] = __floats2bfloat162_rn(
+                    __fmul_rn(acc[mt][nt][2], fscale), __fmul_rn(acc[mt][nt][3], fscale));
+        }
+    }
 }

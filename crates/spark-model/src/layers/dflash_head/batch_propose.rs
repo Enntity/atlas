@@ -357,7 +357,13 @@ impl BlockDiffusionDraftHead {
         {
             ctx.gpu.synchronize(stream)?;
             records.resize(n * record_bytes, 0u8);
-            ctx.gpu.copy_d2h(self.batch_tokens, &mut records)?;
+            let mapped = self.batch_tokens_host.load(std::sync::atomic::Ordering::Acquire);
+            if !mapped.is_null() {
+                // SAFETY: UMA host-pinned alias of `batch_tokens` (sized `batch_capacity * record_bytes`), synced above.
+                records.copy_from_slice(unsafe { std::slice::from_raw_parts(mapped, n * record_bytes) });
+            } else {
+                ctx.gpu.copy_d2h(self.batch_tokens, &mut records)?;
+            }
             let row_tokens: Vec<u32> = records
                 .chunks_exact(record_bytes)
                 .flat_map(|record| record.chunks_exact(4).take(self.gamma))
@@ -460,38 +466,19 @@ impl BlockDiffusionDraftHead {
             let mut serial = Vec::with_capacity(n);
             for i in 0..n {
                 serial.push(self.propose_drafts(
-                    last_tokens[i],
-                    target_hiddens[i],
-                    positions[i],
-                    num_drafts,
-                    states[i],
-                    Some(expected_owners[i]),
-                    ctx,
-                    stream,
-                    None,
-                    None,
+                    last_tokens[i], target_hiddens[i], positions[i], num_drafts,
+                    states[i], Some(expected_owners[i]), ctx, stream, None, None,
                     Some(target_hiddens[i]),
                 )?);
             }
             return Ok(Some(serial));
         }
         if generic_auth {
-            // The startup gate requires a single lane; if the invariant is
-            // ever broken, the prepared states must not run through the lane
-            // path — this Err becomes the per-sequence fallback.
             anyhow::bail!("DFlash batched propose: generic authoritative requires one lane");
         }
-        // Multi-lane: each seq proposes on its pinned lane — see
-        // `propose_on_lanes` for the enqueue/collect ordering contract.
         self.propose_on_lanes(
-            last_tokens,
-            target_hiddens,
-            positions,
-            num_drafts,
-            states,
-            expected_owners,
-            ctx,
-            grammar_bitmasks,
+            last_tokens, target_hiddens, positions, num_drafts, states,
+            expected_owners, ctx, grammar_bitmasks,
         )
         .map(Some)
     }

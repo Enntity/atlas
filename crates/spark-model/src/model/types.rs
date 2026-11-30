@@ -350,6 +350,10 @@ pub struct TransformerModel {
     pub(super) dflash_hidden_save_rows: usize,
     /// How many sequences the capture buffer is strided for (1 = C=1 layout).
     pub(super) dflash_hidden_save_nseq: usize,
+    /// Pre-staged u32 destination row map for Inkling 2 batched DFlash capture
+    /// (`INKLING2_VERIFY_ROW_CAP * 4` B), refreshed pre-graph so capture/replay
+    /// performs zero H2D inside the layer loop.
+    pub(super) dflash_capture_rows: DevicePtr,
     /// `ATLAS_DFLASH_WARM_CTX=restore`: drafter windows saved with prefill
     /// checkpoints (rank 0; `build_model` reserves the slab before KV
     /// sizing). Enntity/atlas d3953211.

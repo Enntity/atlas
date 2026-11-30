@@ -47,18 +47,51 @@ impl TransformerModel {
         };
         let began = Instant::now();
         let n = seqs.len();
-        // Per sequence: the prefix lookup, then where its segment starts
-        // (`multi_segment_start`). A prompt carrying vision pad ids (token ids
-        // sent without an image), and without `_MULTI_CACHED` one restoring a
-        // snapshot or sharing cached KV blocks, prefills alone after the pass
-        // (`multi[k] == false`): the decision reads only data every rank
-        // shares (the agreed match and restore depth, the tokens).
-        let mut multi = vec![true; n];
+        let is_inkling = self.config.model_type == "inkling2_loop";
+        let cached = if is_inkling {
+            super::multi_ep::inkling2_multi_cached()
+        } else {
+            super::multi_ep::multi_cached()
+        };
+        let rows_buf = self.prefill_multi_rows(n, stream)?;
+        let mut logits = vec![DevicePtr::NULL; n];
+        let mut done = vec![false; n];
+        let mut next_logits = 0usize;
+
+        // Match Inkling 2's C1..C4 exact-parity boundary (`exact_small = seqs <= 4`):
+        // batches of <= 4 prompts prefill singly so C1..C4 greedy outputs stay
+        // bit-exact with single-sequence plain decode; C5+ pack via prefill_multi.
+        if is_inkling && n <= 4 {
+            for (k, (tokens, seq)) in seqs.iter_mut().enumerate() {
+                let out = self.prefill_chunk_entry(tokens, seq, 0, tokens.len(), true, stream)?;
+                logits[k] = self.prefill_multi_logits_row(rows_buf.0, k);
+                self.gpu
+                    .copy_d2d_async(out, logits[k], self.config.vocab_size * 2, stream)?;
+            }
+            return Ok(logits);
+        }
+
+        if is_inkling && cached {
+            self.inkling2_seed_shared_prefix(
+                seqs,
+                rows_buf.0,
+                &mut logits,
+                &mut done,
+                &mut next_logits,
+                stream,
+            )?;
+        }
+
+        // Per remaining sequence: prefix lookup, then segment start.
+        let mut multi = vec![false; n];
         let mut start = vec![0usize; n];
         {
             let mut kv = self.kv_cache.lock();
             let bs = kv.block_size();
             for (k, (tokens, seq)) in seqs.iter_mut().enumerate() {
+                if done[k] {
+                    continue;
+                }
                 let (skip_to, skip) = self.prefill_b_prefix_lookup(
                     tokens,
                     seq,
@@ -77,33 +110,55 @@ impl TransformerModel {
                     exact_snap: seq.marconi_exact_snap.is_some(),
                     vision_pad: self.tokens_have_vision_pad(tokens),
                 };
-                let cached = super::multi_ep::multi_cached();
-                let at = super::multi_ep::multi_segment_start(cached, tokens.len(), &lookup);
+                let at = super::multi_ep::multi_segment_start(cached, tokens.len(), &lookup)
+                    .filter(|_| !is_inkling || seq.pc_branch_at.is_none());
                 multi[k] = at.is_some();
                 start[k] = at.unwrap_or(0);
             }
         }
-        // Logits rows: the pass's sequences first, then the restored ones.
-        let rows_buf = self.prefill_multi_rows(n, stream)?;
-        let mut logits = vec![DevicePtr::NULL; n];
         // Each segment: the prompt's rows from its start on.
         let rows: Vec<usize> = seqs
             .iter()
             .zip(&start)
             .map(|(s, &at)| s.0.len() - at)
             .collect();
-        if multi.iter().any(|&m| m) {
-            let shape = (&multi[..], &start[..], &rows[..]);
-            self.prefill_multi_forward(seqs, shape, rows_buf, began, &mut logits, stream)?;
+        let all_picked: Vec<usize> = (0..n).filter(|&k| multi[k]).collect();
+        let subpasses = super::multi_ep::split_multi_subpasses(
+            &all_picked,
+            &rows,
+            self.buffers.max_batch_tokens(),
+            self.buffers.scratch_bytes(),
+            self.config.num_experts_per_tok,
+            self.config.mrope_interleaved,
+        );
+        for sub in subpasses {
+            let mut sub_mask = vec![false; n];
+            for &k in &sub {
+                sub_mask[k] = true;
+            }
+            let shape = (&sub_mask[..], &start[..], &rows[..]);
+            self.prefill_multi_forward(
+                seqs,
+                shape,
+                rows_buf,
+                next_logits,
+                began,
+                &mut logits,
+                stream,
+            )?;
+            next_logits += sub.len();
         }
-        // The sequences that restored: their own single prefills.
-        let mut at = multi.iter().filter(|&&m| m).count();
-        for (k, (tokens, seq)) in seqs.iter_mut().enumerate().filter(|(k, _)| !multi[*k]) {
+        // The sequences that restored / needed branch checkpoints: single prefill.
+        for (k, (tokens, seq)) in seqs
+            .iter_mut()
+            .enumerate()
+            .filter(|(k, _)| !done[*k] && !multi[*k])
+        {
             let out = self.prefill_chunk_entry(tokens, seq, 0, tokens.len(), true, stream)?;
-            logits[k] = self.prefill_multi_logits_row(rows_buf.0, at);
+            logits[k] = self.prefill_multi_logits_row(rows_buf.0, next_logits);
             self.gpu
                 .copy_d2d_async(out, logits[k], self.config.vocab_size * 2, stream)?;
-            at += 1;
+            next_logits += 1;
         }
         Ok(logits)
     }
@@ -111,11 +166,13 @@ impl TransformerModel {
     /// Embed, admit and describe the `multi` sequences, run the layers over
     /// all their rows, then finish each one. Sequence `k` computes its
     /// prompt's positions `[start[k], start[k] + rows[k])`.
+    #[allow(clippy::too_many_arguments)]
     fn prefill_multi_forward(
         &self,
         seqs: &mut [(&[u32], &mut crate::traits::SequenceState)],
         (multi, start, rows): (&[bool], &[usize], &[usize]),
         (rows_base, rows_cap): (DevicePtr, usize),
+        logits_offset: usize,
         began: Instant,
         logits: &mut [DevicePtr],
         stream: u64,
@@ -289,13 +346,15 @@ impl TransformerModel {
             .map(|(i, &k)| ctx_for(metas[i], row0[k], rows[k]))
             .collect();
         {
-            let _rowinv = crate::layers::ops::qwen4exp_rowinv::enter(
-                self.gpu.as_ref(),
-                self.buffers.sizes().hc_lowrank_scratch,
-                self.config.hc_mult * h,
-                self.config.hc_lowrank,
-                true,
-            );
+            let _rowinv = (self.config.model_type == "qwen4_exp").then(|| {
+                crate::layers::ops::qwen4exp_rowinv::enter(
+                    self.gpu.as_ref(),
+                    self.buffers.sizes().hc_lowrank_scratch,
+                    self.config.hc_mult * h,
+                    self.config.hc_lowrank,
+                    true,
+                )
+            });
             let mut kv = self.kv_cache.lock();
             // ATLAS_GLM_DET_TRACE: pass rows as positions of the first sequence's
             // request (the `prefill_multi` line maps them back).
@@ -305,6 +364,7 @@ impl TransformerModel {
             let hc_row = self.config.hc_mult
                 * h
                 * crate::layers::ops::hc_elem_bytes(&self.config.model_type);
+            let dflash_on = self.dflash_drafter();
             for (i, layer) in self.layers.iter().enumerate() {
                 crate::det_trace::set_layer(i);
                 let mut segs: Vec<MultiSeg<'_, '_>> = Vec::with_capacity(picked.len());
@@ -349,13 +409,29 @@ impl TransformerModel {
                 layer
                     .prefill_multi(&mut pass)
                     .map_err(|e| anyhow::anyhow!("multi-sequence prefill layer {i}: {e}"))?;
-                det.tap("out", self.buffers.hc_streams(), (0, total), hc_row);
+                if dflash_on {
+                    for &k in &picked {
+                        self.try_dflash_prefill_capture_layer_at(
+                            seqs[k].1,
+                            i,
+                            start[k],
+                            rows[k],
+                            row0[k],
+                            stream,
+                        )?;
+                    }
+                }
+                if self.config.hc_mult > 1 {
+                    det.tap("out", self.buffers.hc_streams(), (0, total), hc_row);
+                } else {
+                    det.tap("out", hidden, (0, total), h * 2);
+                }
             }
         }
         let t_fwd = began.elapsed();
         // Every sequence's logits in one pass over the head, when it can.
         let last: Vec<usize> = picked.iter().map(|&k| row0[k] + rows[k] - 1).collect();
-        let batched = self.prefill_multi_lm_head(rows_base, rows_cap, &last, stream)?;
+        let batched = self.prefill_multi_lm_head(rows_base, rows_cap, logits_offset, &last, stream)?;
 
         // Finish each sequence as its single prefill does.
         for (i, &k) in picked.iter().enumerate() {
@@ -372,7 +448,7 @@ impl TransformerModel {
             self.kv_window
                 .trim(seq, &mut kv, self.gpu.as_ref(), stream)?;
             seq.last_decode_ckpt_block = len / bs;
-            let row = self.prefill_multi_logits_row(rows_base, i);
+            let row = self.prefill_multi_logits_row(rows_base, logits_offset + i);
             let out = self.prefill_b_finalize_last_at(
                 tokens,
                 seq,

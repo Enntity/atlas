@@ -591,7 +591,21 @@ impl BlockDiffusionDraftHead {
         let batch_ctx_in = gpu.alloc(batch_ctx_rows * batch_target_bytes / batch_capacity)?;
         let batch_ctx_fc = gpu.alloc(batch_ctx_rows * hidden_size * bf16)?;
         let batch_ctx_fused = gpu.alloc(batch_ctx_rows * num_layers * 2 * kv_dim * bf16)?;
-        let batch_tokens = gpu.alloc(batch_capacity * draft_record_bytes)?;
+        let batch_tokens_bytes = batch_capacity * draft_record_bytes;
+        let (batch_tokens, batch_tokens_host) = if std::env::var("ATLAS_NO_MAPPED_DFLASH_TOKENS")
+            .as_deref()
+            != Ok("1")
+            && let Ok(host) = gpu.alloc_host_pinned(batch_tokens_bytes)
+            && let Ok(dev) = gpu.host_ptr_to_device(host)
+        {
+            // SAFETY: freshly allocated `batch_tokens_bytes` host-pinned slab.
+            unsafe { std::ptr::write_bytes(host, 0, batch_tokens_bytes) };
+            (dev, std::sync::atomic::AtomicPtr::new(host))
+        } else {
+            let dev = gpu.alloc(batch_tokens_bytes)?;
+            gpu.memset(dev, 0, batch_tokens_bytes)?;
+            (dev, std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+        };
         // `[capacity]` anchors, then `[capacity]` banned draft depths.
         let batch_markov_prev = gpu.alloc(batch_capacity * MARKOV_PREV_BYTES)?;
         let batch_markov_embed_bytes = batch_capacity
@@ -660,7 +674,6 @@ impl BlockDiffusionDraftHead {
         gpu.memset(batch_mlp_up, 0, batch_mlp_bytes)?;
         gpu.memset(batch_mlp_down, 0, batch_norm_bytes)?;
         gpu.memset(batch_logits, 0, batch_logits_bytes)?;
-        gpu.memset(batch_tokens, 0, batch_capacity * draft_record_bytes)?;
         gpu.memset(batch_markov_prev, 0, batch_capacity * MARKOV_PREV_BYTES)?;
         if weights.markov_rank > 0 {
             gpu.memset(batch_markov_embed, 0, batch_markov_embed_bytes)?;
@@ -1019,6 +1032,7 @@ impl BlockDiffusionDraftHead {
                 on
             },
             batch_tokens,
+            batch_tokens_host,
             batch_markov_prev,
             batch_markov_embed,
             batch_markov_bias,

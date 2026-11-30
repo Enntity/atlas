@@ -446,6 +446,43 @@ pub(super) fn contiguous_k_runs(ks: &[usize]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Inkling 2 batched-verify CUDA graphs: ON by default, disabled by presence of
+/// `ATLAS_NO_INKLING2_VERIFY_GRAPHS`.
+pub(super) fn inkling2_verify_graphs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ATLAS_NO_INKLING2_VERIFY_GRAPHS").is_none())
+}
+
+/// Slot-independent Inkling 2 batched-verify graph key: every per-sequence
+/// pointer (conv states, verify journals, DFlash owner-slot rows, Cascade
+/// prefix bounds) is refreshed in fixed device buffers before capture/replay.
+pub(super) fn inkling2_verify_graph_key(
+    n: usize,
+    k: usize,
+    max_blocks: u32,
+    has_dflash: bool,
+) -> Vec<u32> {
+    vec![0x494E_4B32, n as u32, k as u32, max_blocks, u32::from(has_dflash)]
+}
+
+/// Capture power-of-two batch widths immediately; require a 2nd occurrence for
+/// odd/intermediate widths so C128→C1 drains never waste graph captures.
+pub(super) fn inkling2_should_capture_key(key: &[u32], n: usize) -> bool {
+    if n.is_power_of_two() {
+        return true;
+    }
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Vec<u32>, u32>>> =
+        std::sync::OnceLock::new();
+    let map = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    if guard.len() > 256 {
+        guard.clear();
+    }
+    let count = guard.entry(key.to_vec()).or_insert(0);
+    *count = count.saturating_add(1);
+    *count >= 2
+}
+
 #[cfg(test)]
 #[path = "verify_e2_tests.rs"]
 mod tests;

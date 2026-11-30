@@ -487,6 +487,12 @@ impl TransformerModel {
             Some(save)
         };
 
+        let dflash_capture_rows = if dflash_capture_layers.is_empty() {
+            DevicePtr::NULL
+        } else {
+            gpu.alloc(super::trait_impl::verify_e2::INKLING2_VERIFY_ROW_CAP * 4)?
+        };
+
         // EP command buffer for token broadcast (a u32 at 0), and one u32
         // per rank 64 bytes apart for `ep_min_u32`'s gather.
         let ep_cmd_buf = gpu.alloc(super::types::EP_CMD_BUF_BYTES)?;
@@ -808,6 +814,7 @@ impl TransformerModel {
             dflash_hidden_save,
             dflash_hidden_save_rows,
             dflash_hidden_save_nseq,
+            dflash_capture_rows,
             // `build_model` installs the reserved store (`set_dflash_warm_store`).
             dflash_warm_store: crate::layers::dflash_head::WarmCtxStore::disabled(),
             dflash_capture_layers,

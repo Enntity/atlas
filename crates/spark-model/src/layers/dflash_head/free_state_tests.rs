@@ -151,6 +151,7 @@ pub(super) fn zero_head() -> BlockDiffusionDraftHead {
         batch_ctx_rows: 0,
         drafter_cublas: false,
         batch_tokens: DevicePtr(0),
+        batch_tokens_host: Default::default(),
         batch_markov_prev: DevicePtr(0),
         batch_markov_embed: DevicePtr(0),
         batch_markov_bias: DevicePtr(0),

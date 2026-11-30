@@ -55,6 +55,7 @@ pub(in crate::scheduler) fn apply_dflash_accept(
         num_drafts,
         dflash_verify_raw_argmax,
         false,
+        None,
     );
 }
 
@@ -68,6 +69,7 @@ pub(super) fn apply_dflash_accept_with_commit(
     _num_drafts: usize,
     _dflash_verify_raw_argmax: bool,
     aux_committed: bool,
+    owner_slot: Option<usize>,
 ) {
     let mut num_accepted = 0usize;
     for i in 0..drafts.len() {
@@ -110,10 +112,16 @@ pub(super) fn apply_dflash_accept_with_commit(
         }
     }
 
-    if sched.levers.dflash_unified_ctx
-        && let Err(e) = model.commit_ctx(&mut a.seq, num_accepted + 1, pre_verify_len)
-    {
-        tracing::error!("commit_ctx (kgamma batched): {e:#}");
+    if sched.levers.dflash_unified_ctx {
+        let res = match owner_slot {
+            Some(slot) => {
+                model.commit_ctx_from_slot(&mut a.seq, slot, num_accepted + 1, pre_verify_len)
+            }
+            None => model.commit_ctx(&mut a.seq, num_accepted + 1, pre_verify_len),
+        };
+        if let Err(e) = res {
+            tracing::error!("commit_ctx (kgamma batched): {e:#}");
+        }
     }
 
     // Committed before emission (see `verify_dflash_tail`): an emit that

@@ -3,10 +3,10 @@
 //! The visit's loop message gates, split out of `ops.rs`.
 
 use anyhow::{Context, Result, ensure};
-use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
-use super::ops::{Inkling2Kernels, MAX_GATE_RANK, u32_of};
+use super::ops::{Inkling2Kernels, MAX_GATE_RANK, MAX_HEAD_DIM, u32_of};
 use super::weights::MessageGate;
 
 /// Up to three of a visit's loop message gates over fp32 rows: gate `i` reads
@@ -194,5 +194,64 @@ pub(crate) fn msg_gate(
         .arg_u64(a.h_stride as u64)
         .arg_u64(a.m_stride as u64)
         .arg_u64(a.out_stride as u64)
+        .launch(stream)
+}
+
+/// Per-head epilogue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum HeadNorm {
+    /// L2 clip after an optional learned scale; log scaling when positions are given.
+    Clip { threshold: f32 },
+    /// gamma-free RMSNorm
+    Rms { eps: f32 },
+}
+
+pub(crate) struct HeadNormArgs {
+    pub x: DevicePtr,
+    pub y: DevicePtr,
+    pub scale: DevicePtr,
+    pub positions: DevicePtr,
+    pub rows: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub in_stride: usize,
+    pub out_stride: usize,
+    pub norm: HeadNorm,
+    pub log_n_floor: f32,
+    pub log_alpha: f32,
+}
+
+pub(crate) fn head_norm(
+    gpu: &dyn GpuBackend,
+    k: KernelHandle,
+    a: &HeadNormArgs,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        a.head_dim <= MAX_HEAD_DIM,
+        "inkling2 head_dim {} over 128",
+        a.head_dim
+    );
+    let (mode, value) = match a.norm {
+        HeadNorm::Clip { threshold } => (0u32, threshold),
+        HeadNorm::Rms { eps } => (1u32, eps),
+    };
+    let warps = a.rows * a.heads;
+    KernelLaunch::new(gpu, k)
+        .grid([u32_of((warps * 32).div_ceil(256), "warps")?, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(a.x)
+        .arg_ptr(a.y)
+        .arg_ptr(a.scale)
+        .arg_ptr(a.positions)
+        .arg_u32(u32_of(a.rows, "rows")?)
+        .arg_u32(u32_of(a.heads, "heads")?)
+        .arg_u32(u32_of(a.head_dim, "head dim")?)
+        .arg_u32(u32_of(a.in_stride, "in stride")?)
+        .arg_u32(u32_of(a.out_stride, "out stride")?)
+        .arg_u32(mode)
+        .arg_f32(value)
+        .arg_f32(a.log_n_floor)
+        .arg_f32(a.log_alpha)
         .launch(stream)
 }

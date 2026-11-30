@@ -296,7 +296,7 @@ impl TransformerModel {
             && let Some(row) = crate::layers::dflash_head::own_capture_row(proc_count, 0)
         {
             self.dflash_capture_rows(
-                row,
+                row_base + row,
                 1,
                 own_row.offset(slot_idx * h * bf16),
                 n_capture * h * bf16,
@@ -349,15 +349,21 @@ impl TransformerModel {
                 slide.drop_n,
             );
         }
-        for t in plan.skip..proc_count {
-            let row = plan.first_row + (t - plan.skip);
-            if row >= acc_rows {
-                break; // accumulator capacity; retention is enforced by the slide
-            }
-            let src = src_base.offset(t * h * bf16);
-            let dst_offset = row * n_capture * h * bf16 + slot_idx * h * bf16;
-            self.gpu
-                .copy_d2d_async(src, acc_base.offset(dst_offset), h * bf16, stream)?;
+        let copy_count = proc_count
+            .saturating_sub(plan.skip)
+            .min(acc_rows.saturating_sub(plan.first_row));
+        if copy_count > 0 {
+            let src = src_base.offset((row_base + plan.skip) * h * bf16);
+            let dst = acc_base.offset(plan.first_row * n_capture * h * bf16 + slot_idx * h * bf16);
+            self.gpu.copy_d2d_2d_async(
+                src,
+                h * bf16,
+                dst,
+                n_capture * h * bf16,
+                h * bf16,
+                copy_count,
+                stream,
+            )?;
         }
         Ok(())
     }
