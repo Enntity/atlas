@@ -153,8 +153,9 @@ impl TransformerModel {
                 && padded_n > 16
                 && self.w4a16_gemv_batch16_kernel.0 != 0
             {
-                for row in (0..padded_n).step_by(16) {
-                    let rows = (padded_n - row).min(16);
+                let wave = exact_nvfp4_head_wave(padded_n, h as u32);
+                for row in (0..padded_n).step_by(wave) {
+                    let rows = (padded_n - row).min(wave);
                     ops::w4a16_gemv_batchm(
                         self.gpu.as_ref(),
                         self.w4a16_gemv_batch16_kernel,
@@ -359,6 +360,31 @@ impl TransformerModel {
     }
 }
 
+/// Chunk width for exact-verify / dense-batch-exact NVFP4 LM-head passes:
+/// `skinny_mma::MAX_ROWS` (128) when `ATLAS_SKINNY_MMA=1` serves the shape
+/// (one weight read across C4..C16 verify and C32..C64 plain decode instead of
+/// 16-row loops), else 16 for the scalar `w4a16_gemv_batch16` kernel.
+pub(in crate::model) fn exact_nvfp4_head_wave(num_tokens: usize, k: u32) -> usize {
+    exact_nvfp4_head_wave_with(
+        num_tokens,
+        k,
+        ops::skinny_mma::active().is_some()
+            && ops::skinny_mma::serves_rows(
+                ops::skinny_mma::Family::W4a16,
+                num_tokens.clamp(1, ops::skinny_mma::MAX_ROWS as usize) as u32,
+                k,
+            ),
+    )
+}
+
+fn exact_nvfp4_head_wave_with(num_tokens: usize, _k: u32, skinny_serves: bool) -> usize {
+    if skinny_serves && num_tokens > 0 {
+        ops::skinny_mma::MAX_ROWS as usize
+    } else {
+        16
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LmHeadNvfp4Route, select_lm_head_nvfp4_route};
@@ -412,5 +438,13 @@ mod tests {
     fn small_batch_without_exact_gemv_keeps_plain_gemm_fallback() {
         let route = select_lm_head_nvfp4_route(4, false, KernelHandle(0), true, true);
         assert!(matches!(route, LmHeadNvfp4Route::PlainGemm));
+    }
+
+    #[test]
+    fn exact_nvfp4_head_wave_expands_under_skinny_mma() {
+        assert_eq!(super::exact_nvfp4_head_wave_with(64, 5120, false), 16);
+        assert_eq!(super::exact_nvfp4_head_wave_with(64, 5120, true), 128);
+        assert_eq!(super::exact_nvfp4_head_wave_with(128, 5120, true), 128);
+        assert_eq!(super::exact_nvfp4_head_wave_with(0, 5120, true), 16);
     }
 }

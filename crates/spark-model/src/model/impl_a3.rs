@@ -288,9 +288,10 @@ impl TransformerModel {
             // shared-expert dims; covered here at lm-head dims by
             // lmhead_batchm_identical_to_serial). Chunking is result-free.
             let bf16 = 2usize;
+            let wave = super::trait_impl::exact_nvfp4_head_wave(num_tokens as usize, h);
             let mut c0 = 0usize;
             while c0 < num_tokens as usize {
-                let m = (num_tokens as usize - c0).min(16);
+                let m = (num_tokens as usize - c0).min(wave);
                 ops::w4a16_gemv_batchm(
                     self.gpu.as_ref(),
                     self.w4a16_gemv_batch16_kernel,
