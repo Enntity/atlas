@@ -80,6 +80,7 @@ impl Qwen3AttentionLayer {
             })
             .transpose()?;
         let _lowp_qkv_reuse = ops::DenseBf16mma::begin_quant_reuse(normed, n, h, stream);
+        let _w8a8_qkv_reuse = ops::qwen4exp_w8a8::begin_quant_reuse();
         let qg_out = ctx.buffers.qkv_output();
         self.prefill_one_proj(
             Proj::Q,

@@ -183,3 +183,34 @@ fn a_producer_whose_rows_overrun_the_pass_is_an_error() {
     // Up to the end is fine.
     assert!(Producer::arm(&b, x, ROWS, 384, 128, h).unwrap().is_some());
 }
+
+#[test]
+fn reuse_guard_shares_quantized_image_across_qkv_and_clears_on_drop() {
+    let gpu = MockGpuBackend::new();
+    let b = arena(&gpu);
+    let (x, h, k) = (b.norm_output(), 2048usize, KernelHandle(0xBEEF));
+
+    {
+        let _guard = begin_quant_reuse();
+        let n0 = gpu.launch_count();
+        activation(&gpu, k, &b, x, ROWS, h, 0).unwrap();
+        assert_eq!(quant_rows(&gpu, n0, h), vec![ROWS]);
+
+        // K and V with the same (x, ROWS, h) launch zero quants.
+        let n1 = gpu.launch_count();
+        activation(&gpu, k, &b, x, ROWS, h, 0).unwrap();
+        activation(&gpu, k, &b, x, ROWS, h, 0).unwrap();
+        assert!(quant_rows(&gpu, n1, h).is_empty());
+
+        // Different input inside the guard re-quantizes cleanly.
+        let other = b.hidden_states();
+        let n2 = gpu.launch_count();
+        activation(&gpu, k, &b, other, ROWS, h, 0).unwrap();
+        assert_eq!(quant_rows(&gpu, n2, h), vec![ROWS]);
+    }
+
+    // After the guard drops, stale PENDING is cleared so a new call quantizes.
+    let n3 = gpu.launch_count();
+    activation(&gpu, k, &b, x, ROWS, h, 0).unwrap();
+    assert_eq!(quant_rows(&gpu, n3, h), vec![ROWS]);
+}

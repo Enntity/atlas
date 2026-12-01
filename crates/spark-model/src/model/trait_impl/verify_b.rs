@@ -427,9 +427,9 @@ impl TransformerModel {
             // GEMV a row, or one batch-M pass, `head_project`)
             self.lm_head_batched_tp(normed, k, stream)?;
 
-            // Argmax inside graph (fixed scratch addresses — graph-safe)
+            // Argmax inside graph (fixed scratch/UMA address — graph-safe)
             let vocab = self.config.vocab_size;
-            let argmax_out = self.buffers.scratch();
+            let argmax_out = self.verify_argmax_out(k);
             for t in 0..k {
                 let logits_t = self.buffers.logits().offset(t * vocab * bf16);
                 let out_t = argmax_out.offset(t * 4);
@@ -459,13 +459,14 @@ impl TransformerModel {
             self.exact_verify_compare(rows, seq_len_in)?;
         }
 
-        // ── Phase 3: Post-graph (D2H copy only) ──
+        // ── Phase 3: Post-graph (UMA readback on rank 0; workers skip) ──
 
-        let out_ptr = self.buffers.scratch();
-        let mut buf = [0u8; 8];
-        self.gpu.copy_d2h(out_ptr, &mut buf)?;
-        let tok0 = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        let tok1 = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let [tok0, tok1] = if self.comm.as_ref().is_some_and(|c| c.rank() != 0) {
+            [0, 0]
+        } else {
+            let ids = self.read_verify_argmax(k, stream)?;
+            [ids[0], ids[1]]
+        };
 
         // EXPERIMENTAL: push ALL tokens (including tokens[0]) and advance
         // seq_len by K. Prior logic (`seq_len += k-1`, push only tokens[1..])

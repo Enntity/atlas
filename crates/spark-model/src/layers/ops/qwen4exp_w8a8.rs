@@ -167,6 +167,28 @@ thread_local! {
     static TARGET: Cell<Option<Target>> = const { Cell::new(None) };
     static PRODUCED: Cell<bool> = const { Cell::new(false) };
     static PENDING: Cell<Option<Pending>> = const { Cell::new(None) };
+    static REUSE_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Scoped guard that keeps the full `[m, k]` MXFP8 activation image reusable
+/// across consecutive projections sharing the same input (e.g. attention Q/K/V).
+/// Dropping the guard restores the prior reuse flag and clears `PENDING` so
+/// stale scratch coordinates can never leak past the QKV block.
+pub struct QuantReuseGuard(bool);
+
+/// Begin a scoped MXFP8 activation reuse window.
+pub fn begin_quant_reuse() -> QuantReuseGuard {
+    let prev = REUSE_ACTIVE.with(|r| r.replace(true));
+    QuantReuseGuard(prev)
+}
+
+impl Drop for QuantReuseGuard {
+    fn drop(&mut self) {
+        REUSE_ACTIVE.with(|r| r.set(self.0));
+        if !self.0 {
+            PENDING.with(|p| p.set(None));
+        }
+    }
 }
 
 /// A collapse armed to emit its rows' MXFP8 image; see the module docs.
@@ -265,6 +287,17 @@ pub fn activation(
     let pending = PENDING.with(|p| p.take());
     for rows in quant_ranges(pending, x, m, k) {
         mx_quant_rows(gpu, kernel, x, act, rows, k, stream)?;
+    }
+    if REUSE_ACTIVE.with(|r| r.get()) {
+        PENDING.with(|p| {
+            p.set(Some(Pending {
+                x,
+                total: m,
+                hidden: k,
+                row0: 0,
+                rows: m,
+            }))
+        });
     }
     Ok(act)
 }

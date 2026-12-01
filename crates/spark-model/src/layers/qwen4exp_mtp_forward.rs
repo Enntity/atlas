@@ -36,17 +36,38 @@ impl Qwen4ExpMtpHead {
         self.stream_norms(ctx, streams, hc, self.normed_h, stream)?;
 
         // ── 2. Per-stream projection, shared weight ──
-        for s in 0..hc {
-            ops::dense_gemv(
+        // Read `fc_hidden` once across all `hc` streams via `dense_gemv_batchm`
+        // (same arithmetic as `dense_gemv` per row; saves 3×13.1 MB = 39.3 MB
+        // weight traffic per draft step on C=1).
+        if self.dense_gemv_batchm_k.0 != 0
+            && hc > 1
+            && hc <= ops::DENSE_GEMV_BATCHM_MAX_M as usize
+        {
+            ops::dense_gemv_batchm(
                 ctx.gpu,
-                self.dense_gemv_k,
-                self.normed_h.offset(s * h * 2),
+                self.dense_gemv_batchm_k,
+                self.normed_h,
                 &self.module.fc_hidden,
-                self.h_streams.offset(s * h * 2),
+                self.h_streams,
+                hc as u32,
+                h as u32,
                 h as u32,
                 h as u32,
                 stream,
             )?;
+        } else {
+            for s in 0..hc {
+                ops::dense_gemv(
+                    ctx.gpu,
+                    self.dense_gemv_k,
+                    self.normed_h.offset(s * h * 2),
+                    &self.module.fc_hidden,
+                    self.h_streams.offset(s * h * 2),
+                    h as u32,
+                    h as u32,
+                    stream,
+                )?;
+            }
         }
 
         // ── 3. Embedding branch, shared across streams ──
