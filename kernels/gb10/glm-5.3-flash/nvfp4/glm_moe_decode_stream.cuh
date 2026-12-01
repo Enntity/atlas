@@ -328,6 +328,7 @@ __device__ __forceinline__ void pqs_impl(
                 if (st + 1 < stages) load((st + 1) % NBUF, (st + 1) * PQ2_KS);
                 #pragma unroll
                 for (int mi = 0; mi < MI; mi++) {
+                    if (mi * PQD_M >= it.M_expert) break;
                     if constexpr (A16)
                         pqd_mma_stage_a16<GATE_UP>(acc[mi], *(const PqdA16*)&sA[buf][mi * PQD_M], sB[buf], sS[buf],
                             sPair, warp_id, lane_id);
@@ -338,9 +339,11 @@ __device__ __forceinline__ void pqs_impl(
                 __syncthreads();
             }
             #pragma unroll
-            for (int mi = 0; mi < MI; mi++)
+            for (int mi = 0; mi < MI; mi++) {
+                if (mi * PQD_M >= it.M_expert) break;
                 pqd_epilogue<GATE_UP, A16>(acc[mi], warp_id, lane_id, it.expert_id, scale2, it.cta_m + mi * PQD_M,
                     it.M_expert - mi * PQD_M, cta_n, N, C, up);
+            }
         }
         if (!has_next) return;
         // The loop above asked for the next item's first stages and built its

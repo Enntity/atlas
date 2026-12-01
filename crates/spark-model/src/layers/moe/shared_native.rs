@@ -288,9 +288,18 @@ impl MoeLayer {
         }
     }
 
+    /// Whether the native FP8-block shared TP split can write FP32 down
+    /// partials for a single mixed BF16+FP32 all-reduce.
+    pub(super) fn shared_native_split_f32_ready(&self, ctx: &ForwardContext) -> bool {
+        fp8b_ld_f32_tiers(ctx.gpu).iter().all(|k| k.0 != 0)
+            && super::forward_pair_shared::blend_f32_kernel(ctx.gpu).0 != 0
+    }
+
     /// This rank's part of the native shared expert (see the module doc):
-    /// `attn_output` then holds this rank's partial; the EP all-reduce sums
-    /// the ranks'.
+    /// when `f32_out` is `Some(dst)`, down writes unrounded FP32 partials to
+    /// `dst` for mixed BF16+FP32 all-reduce + single BF16 rounding in blend;
+    /// otherwise BF16 partials land in `attn_output`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_shared_native_split(
         &self,
         input: DevicePtr,
@@ -298,6 +307,7 @@ impl MoeLayer {
         h: u32,
         inter: u32,
         router_touch: Option<super::route_fuse::RouterTouch>,
+        f32_out: Option<DevicePtr>,
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
@@ -312,7 +322,7 @@ impl MoeLayer {
         let (gate_out, up_out, down_out) = (
             ctx.buffers.ssm_deinterleaved(),
             ctx.buffers.ssm_qkvz(),
-            ctx.buffers.attn_output(),
+            f32_out.unwrap_or_else(|| ctx.buffers.attn_output()),
         );
         let kernels = native_kernels(ctx.gpu);
         ops::mx_multi_rows(
@@ -347,6 +357,38 @@ impl MoeLayer {
             !native.down.tiled,
             "the split shared down reads a row-major twin"
         );
+        if f32_out.is_some() {
+            let tiers = fp8b_ld_f32_tiers(ctx.gpu);
+            for first in (0..rows).step_by(ops::MXFP8_MAX_ROWS) {
+                let m = (rows - first).min(ops::MXFP8_MAX_ROWS) as u32;
+                let kernel = tiers[if m <= 8 {
+                    0
+                } else if m <= 16 {
+                    1
+                } else {
+                    2
+                }];
+                ensure!(kernel.0 != 0, "fp8b_ld_f32: missing kernel for {m} rows");
+                let grid = (h as u32).div_ceil(16);
+                let (trows, tctas) = ops::native_touch(m, h as u32, part as u32, grid);
+                spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, kernel)
+                    .grid([grid, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(gate_out.offset(first * part * 2))
+                    .arg_ptr(split.down_data)
+                    .arg_ptr(split.down_scales)
+                    .arg_ptr(down_out.offset(first * h * 4))
+                    .arg_u32(m)
+                    .arg_u32(h as u32)
+                    .arg_u32(part as u32)
+                    .arg_u32(h as u32)
+                    .arg_u32(inter as u32)
+                    .arg_u32(trows)
+                    .arg_u32(tctas)
+                    .launch(stream)?;
+            }
+            return Ok(());
+        }
         ops::fp8b_gemv_ld_rows(
             ctx.gpu,
             &kernels.fp8b_ld,
@@ -361,6 +403,15 @@ impl MoeLayer {
             stream,
         )
     }
+}
+
+fn fp8b_ld_f32_tiers(gpu: &dyn GpuBackend) -> [KernelHandle; 3] {
+    static K: std::sync::OnceLock<[KernelHandle; 3]> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        ["8", "16", "32"].map(|r| {
+            crate::layers::try_kernel(gpu, ops::MX_GEMV_MODULE, &format!("fp8b_gemv_tc{r}_ld_f32"))
+        })
+    })
 }
 
 #[cfg(test)]

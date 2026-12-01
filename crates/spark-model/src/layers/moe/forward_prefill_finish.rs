@@ -27,6 +27,7 @@ impl MoeLayer {
         use_overlap: bool,
         sp: Option<crate::layers::glm_sp::SpRows>,
         split: bool,
+        split_f32: bool,
         overlap_shared_reduce: bool,
         shared_in: DevicePtr,
         shared_n: u32,
@@ -209,6 +210,7 @@ impl MoeLayer {
         if defer_shared && !rs_done {
             run_shared(stream)?;
         }
+        let pre_blend_split = split && !split_f32;
         let blended = !rs_done
             && self.unpermute_ep_prefill(
                 expert_down_out,
@@ -220,7 +222,7 @@ impl MoeLayer {
                 h,
                 n,
                 top_k,
-                split.then_some(input),
+                pre_blend_split.then_some(input),
                 ctx,
                 stream,
             )?;
@@ -279,7 +281,7 @@ impl MoeLayer {
         // `ATLAS_GLM_SHARED_TP_SPLIT=1` (or an MXFP8 shared expert's slice):
         // blend this rank's partial shared-expert columns before the reduce,
         // unless the unpermute (or the reduce-scatter pipe) already did.
-        if split && !blended && !rs_done {
+        if pre_blend_split && !blended && !rs_done {
             ops::moe_batched_blend(
                 ctx.gpu,
                 self.moe_batched_blend,
@@ -310,6 +312,13 @@ impl MoeLayer {
             };
             if rs_done {
                 // Reduce-scattered with the unpermute above.
+            } else if split_f32 {
+                let bf16_bytes = num_tokens * h as usize * 2;
+                let total_bytes = num_tokens * h as usize * 6;
+                anyhow::ensure!(
+                    comm.all_reduce_mixed_async(output.0, bf16_bytes, total_bytes, stream)?,
+                    "FP32 shared TP split: mixed one-shot all-reduce refused ({total_bytes} B)"
+                );
             } else if let Some(sp) = sp {
                 sp.reduce_scatter(output, h as usize, ctx, stream)?;
             } else if ctx.graph_capture {
@@ -327,8 +336,22 @@ impl MoeLayer {
             }
             let reduced = sp.map_or(output, |sp| sp.local(output, h as usize));
             det.tap("moe_red", reduced, det_rows, row);
-            // Add shared expert ONCE after all-reduce (prevents EP doubling)
-            if has_shared && !defer_shared_hc && !split {
+            if split_f32 {
+                let blend_f32 = super::forward_pair_shared::blend_f32_kernel(ctx.gpu);
+                let shared_f32 = output.offset(num_tokens * h as usize * 2);
+                ops::moe_batched_blend(
+                    ctx.gpu,
+                    blend_f32,
+                    reduced,
+                    shared_f32,
+                    input,
+                    self.weights.shared_expert_gate.weight,
+                    h,
+                    n,
+                    stream,
+                )?;
+                det.tap("moe", reduced, det_rows, row);
+            } else if has_shared && !defer_shared_hc && !split {
                 // A `full_shared` split ran the shared expert over every row;
                 // the blend takes this rank's rows of it.
                 let (shared_down_out, shared_in, shared_n) = match sp {

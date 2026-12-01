@@ -26,6 +26,35 @@ impl OneShot {
         self.launch(src, dst, bytes, add, Land::Sum, self.cfg.timeout_ns, stream)
     }
 
+    /// A chain's in-place mixed BF16+FP32 sum of `ptr[..total_bytes]`:
+    /// pairwise BF16 tree on `[0..bf16_bytes)`, pairwise FP32 tree on
+    /// `[bf16_bytes..total_bytes)`. Capturable; `false` when ineligible.
+    pub(in crate::nccl_backend) fn sum_mixed(
+        &self,
+        ptr: u64,
+        bf16_bytes: usize,
+        total_bytes: usize,
+        stream: u64,
+    ) -> Result<bool> {
+        if !ptr.is_multiple_of(16)
+            || bf16_bytes < 16
+            || bf16_bytes > total_bytes
+            || !bf16_bytes.is_multiple_of(16)
+            || !total_bytes.is_multiple_of(16)
+        {
+            return Ok(false);
+        }
+        self.launch(
+            ptr,
+            ptr,
+            total_bytes,
+            true,
+            Land::SumMixed(bf16_bytes as u32),
+            self.cfg.timeout_ns,
+            stream,
+        )
+    }
+
     /// A chain's all-gather of every rank's `base + rank * stride`
     /// `[..bytes]` into the same place on every rank, on `stream` and
     /// capturable; `false` as for [`Self::enqueue`], and on a pair.

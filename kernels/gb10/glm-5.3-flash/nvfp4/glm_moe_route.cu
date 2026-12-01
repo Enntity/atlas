@@ -99,15 +99,33 @@ extern "C" __global__ void __launch_bounds__(DG_TC_WARPS * WARP_SIZE) glm_moe_ro
 ) {
     atlas_pdl_enter_touch({gate_w, K * 2u, K * 2ull}, {bias, 4u, 4ull}, touch_rows, blockIdx.x,
                           router_ctas);
-    if (M <= 8u)
+    if (M <= 8u) {
         glm_moe_router_quant_impl<1>(A, gate_w, logits, a_packed, a_scale, M, E, K, router_ctas,
-                                        a_scale2);
-    else if (M <= 16u)
+                                     a_scale2);
+    } else if (M <= 16u) {
         glm_moe_router_quant_impl<2>(A, gate_w, logits, a_packed, a_scale, M, E, K, router_ctas,
-                                        a_scale2);
-    else
+                                     a_scale2);
+    } else if (M <= 32u) {
         glm_moe_router_quant_impl<4>(A, gate_w, logits, a_packed, a_scale, M, E, K, router_ctas,
-                                        a_scale2);
+                                     a_scale2);
+    } else if (blockIdx.x < router_ctas) {
+        // 33..=64 rows: two canonical <=32-row sweeps (exact match to
+        // canonical_verify::dense_f32's 32-row pieces).
+        const __nv_bfloat16* W = reinterpret_cast<const __nv_bfloat16*>(gate_w);
+        dense_gemv_bf16_tc_impl<4>(A, W, logits, 32u, E, K, E, K);
+        __syncthreads();
+        const unsigned int rem = M - 32u;
+        const __nv_bfloat16* A2 = A + 32ull * K;
+        float* L2 = logits + 32ull * E;
+        if (rem <= 8u)
+            dense_gemv_bf16_tc_impl<1>(A2, W, L2, rem, E, K, E, K);
+        else if (rem <= 16u)
+            dense_gemv_bf16_tc_impl<2>(A2, W, L2, rem, E, K, E, K);
+        else
+            dense_gemv_bf16_tc_impl<4>(A2, W, L2, rem, E, K, E, K);
+    } else {
+        glm_moe_route_quant_cta(A, a_packed, a_scale, M, K, blockIdx.x - router_ctas, a_scale2);
+    }
 }
 
 // Selection scores ordered as unsigned words (no NaN reaches it; -0 is +0,

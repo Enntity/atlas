@@ -35,10 +35,9 @@ fn widths_admit_up_to_eight_owners_within_the_row_budget() {
     for (owners, rows) in [(8, 9), (0, K3_ROWS), (MAX_OWNERS + 1, 2)] {
         assert!(!width_supported(owners, rows), "{owners}x{rows}");
     }
-    // The pair and the chain admit 32 rows (8x4); the buffers hold every
-    // owner's whole block.
-    assert_eq!(ROW_BUDGET, 32);
-    assert_eq!(max_rows_per_owner(8, ROW_BUDGET), 4);
+    // The pair and the chain admit up to 64 rows (8x8), matching the buffers.
+    assert_eq!(ROW_BUDGET, 64);
+    assert_eq!(max_rows_per_owner(8, ROW_BUDGET), 8);
     assert_eq!(max_rows_per_owner(8, MAX_ROWS), 8);
     assert_eq!(max_rows_per_owner(3, ROW_BUDGET), 8);
     assert_eq!(max_rows_per_owner(9, ROW_BUDGET), 0);

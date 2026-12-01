@@ -285,6 +285,26 @@ impl MoeLayer {
         let split = mx_split
             || native_split
             || (split_eligible && self.shared_native.is_none() && self.shared_split_ready(ctx, n));
+        let bf16_bytes = num_tokens * h as usize * 2;
+        let mixed_bytes = num_tokens * h as usize * 6;
+        let mixed_comm_ready = !mx_split
+            && !ctx.graph_capture
+            && ctx
+                .comm
+                .is_some_and(|c| c.capturable_all_reduce_max_bytes() >= mixed_bytes)
+            && ctx.buffers.sizes().moe_output >= mixed_bytes
+            && ctx.buffers.moe_output().0.is_multiple_of(16)
+            && bf16_bytes >= 16
+            && bf16_bytes.is_multiple_of(16)
+            && mixed_bytes.is_multiple_of(16);
+        let split_f32 = if native_split {
+            mixed_comm_ready && self.shared_native_split_f32_ready(ctx)
+        } else if split && !mx_split {
+            mixed_comm_ready && self.shared_split_f32_ready(ctx, n)
+        } else {
+            false
+        };
+        let f32_out = split_f32.then(|| ctx.buffers.moe_output().offset(bf16_bytes));
         // Under SP with the reduce-scatter pipe, the shared expert of this
         // rank's rows runs while that exchange is on the wire
         // (`forward_prefill_finish`, `defer_shared_to_rs`).
@@ -295,9 +315,9 @@ impl MoeLayer {
             self.run_shared_expert_prefill(input, n, h, shared_inter, stream, stream, false, ctx)?;
         } else if native_split {
             let touch = self.router_touch(n, h, inter, ctx);
-            self.run_shared_native_split(input, n, h, shared_inter, touch, ctx, stream)?;
+            self.run_shared_native_split(input, n, h, shared_inter, touch, f32_out, ctx, stream)?;
         } else if split {
-            self.run_shared_split(input, n, h, shared_inter, ctx, stream)?;
+            self.run_shared_split(input, n, h, shared_inter, f32_out, ctx, stream)?;
         } else if has_shared && !overlap_shared_reduce && !defer_shared {
             self.run_shared_expert_prefill(
                 shared_in,
@@ -400,6 +420,7 @@ impl MoeLayer {
             false,
             sp,
             split,
+            split_f32,
             overlap_shared_reduce,
             shared_in,
             shared_n,

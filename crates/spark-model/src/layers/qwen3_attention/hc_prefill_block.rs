@@ -31,7 +31,7 @@ fn hc_site_blockable(
             return seam_forms(true, tokens, hc_mult, ctx).0;
         }
         let model = &ctx.config.model_type;
-        tokens > 32
+        tokens > crate::layer::glm_long_owner::MAX_ROWS as u32
             && fast_prefill(tokens)
             && (ops::hc_bf16_for(model)
                 || fused_prefill(model, ctx.config.hidden_size as u32, hc_mult, tokens))

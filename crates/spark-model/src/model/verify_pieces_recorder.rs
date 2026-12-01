@@ -22,7 +22,50 @@ impl CommBackend for Recorder<'_> {
         }
         self.on_stream(stream, CommOp::AllReduceAsync { ptr, bytes, stream })
     }
+    fn all_reduce_mixed_async(
+        &self,
+        ptr: u64,
+        bf16_bytes: usize,
+        total_bytes: usize,
+        stream: u64,
+    ) -> Result<bool> {
+        if self.capture_collectives
+            && stream == self.stream
+            && self
+                .inner
+                .all_reduce_mixed_async(ptr, bf16_bytes, total_bytes, stream)?
+        {
+            return Ok(true);
+        }
+        if self.inner.capturable_all_reduce_max_bytes() < total_bytes
+            || !ptr.is_multiple_of(16)
+            || bf16_bytes < 16
+            || bf16_bytes > total_bytes
+            || !bf16_bytes.is_multiple_of(16)
+            || !total_bytes.is_multiple_of(16)
+        {
+            return Ok(false);
+        }
+        self.on_stream(
+            stream,
+            CommOp::AllReduceMixedAsync {
+                ptr,
+                bf16_bytes,
+                total_bytes,
+                stream,
+            },
+        )?;
+        Ok(true)
+    }
     fn peer_exchange_async(&self, send: u64, recv: u64, bytes: usize, stream: u64) -> Result<()> {
+        if self.capture_collectives
+            && stream == self.stream
+            && self
+                .inner
+                .peer_exchange_capturable(send, recv, bytes, stream)?
+        {
+            return Ok(());
+        }
         let op = CommOp::PeerExchangeAsync {
             send,
             recv,
@@ -55,7 +98,30 @@ impl CommBackend for Recorder<'_> {
     fn supports_exchange_async(&self, bytes: usize) -> bool {
         self.inner.supports_exchange_async(bytes)
     }
-    fn exchange_async(&self, _: u64, _: u64, _: usize, _: bool, _: u64) -> Result<bool> {
+    fn capturable_all_reduce_max_bytes(&self) -> usize {
+        if self.capture_collectives {
+            self.inner.capturable_all_reduce_max_bytes()
+        } else {
+            0
+        }
+    }
+    fn exchange_async(
+        &self,
+        send: u64,
+        dst: u64,
+        bytes: usize,
+        add: bool,
+        stream: u64,
+    ) -> Result<bool> {
+        if !add
+            && self.capture_collectives
+            && stream == self.stream
+            && self
+                .inner
+                .peer_exchange_capturable(send, dst, bytes, stream)?
+        {
+            return Ok(true);
+        }
         unsupported("exchange_async")
     }
     fn all_gather(&self, _: u64, _: u64, _: usize) -> Result<()> {

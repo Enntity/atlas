@@ -163,6 +163,23 @@ impl NcclBackend {
         Ok(false)
     }
 
+    /// One-shot mixed BF16+FP32 in-place all-reduce over the RDMA pair: BF16
+    /// `__hadd` on `[0..bf16_bytes)` and FP32 `+` on `[bf16_bytes..total_bytes)`.
+    pub(super) fn try_oneshot_mixed(
+        &self,
+        ptr: u64,
+        bf16_bytes: usize,
+        total_bytes: usize,
+        stream: u64,
+    ) -> Result<bool> {
+        #[cfg(atlas_rdma_verbs)]
+        if let Some(oneshot) = self.rdma.as_ref().and_then(|r| r.oneshot()) {
+            return oneshot.enqueue_mixed(ptr, bf16_bytes, total_bytes, stream);
+        }
+        let _ = (ptr, bf16_bytes, total_bytes, stream);
+        Ok(false)
+    }
+
     /// Largest one-shot payload (0 when the channel is unavailable).
     pub(super) fn oneshot_max_bytes(&self) -> usize {
         #[cfg(atlas_rdma_verbs)]

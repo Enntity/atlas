@@ -441,12 +441,13 @@ fn an_fp8_chunk_under_the_pipe_and_the_index_split_reads_the_assembled_view() {
     }
     // 288 rows from token 4096: 274 blocks, 137 of them the peer's. One CTA
     // per row is already the cheapest split, so the rows take the pipe.
+    // The split selection swaps compact 515-word rows (512 pools + 3 tail).
     let p = pass(KvCacheDtype::Fp8G128, 4096, 288, 0);
-    let (quarter, block) = (72 * 2051 * 4, 16 * 528);
+    let (quarter, block) = (72 * 515 * 4, 16 * 528);
     assert_eq!(
         p.exchanges,
         [quarter, quarter, 8, 137 * block],
-        "the split selection's two quarters, the table verdicts, the peer's blocks"
+        "the split selection's two compact quarters, the table verdicts, the peer's blocks"
     );
     let view = p.scratch(p.layout().view);
     let [attn] = p.of(PIPE_ATTN)[..] else {

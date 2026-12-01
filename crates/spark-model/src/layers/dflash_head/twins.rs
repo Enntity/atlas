@@ -442,9 +442,10 @@ impl BlockDiffusionDraftHead {
     }
 
     /// `out[m, n] = input[m, k] · Wᵀ` from an NVFP4 twin on the tensor-core
-    /// tiers, in 32-row pieces. `Ok(false)` (nothing launched) when a tier
-    /// covering a piece is not resolved (`ATLAS_W4A16_TC` unset, or a target
-    /// without the tiers).
+    /// tiers, in 64-row pieces when the wide canonical tier is resolved (else
+    /// 32-row pieces). `Ok(false)` (nothing launched) when a tier covering a
+    /// piece is not resolved (`ATLAS_W4A16_TC` unset, or a target without the
+    /// tiers).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn nvfp4_tc_rows(
         &self,
@@ -458,7 +459,8 @@ impl BlockDiffusionDraftHead {
         stream: u64,
     ) -> Result<bool> {
         let tier = crate::layers::w4a16_gemv_tiers::tc_kernel;
-        let pieces = || (0..m).step_by(32).map(move |r0| (r0, (m - r0).min(32)));
+        let step = if tier(64).0 != 0 { 64 } else { 32 };
+        let pieces = || (0..m).step_by(step as usize).map(move |r0| (r0, (m - r0).min(step)));
         if !nvfp4_tc_supported(m) {
             return Ok(false);
         }

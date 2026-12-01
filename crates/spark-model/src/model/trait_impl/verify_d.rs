@@ -264,24 +264,18 @@ impl TransformerModel {
             let mut t_attn = 0u128;
             let mut t_moe = 0u128;
             let mut t_lin = 0u128;
-            // ATLAS_GLM_VERIFY_GRAPH: KDA runs replay piecewise graphs; the
-            // sparse-MLA layers and the head stay eager (host seq_len/ban).
+            // ATLAS_GLM_VERIFY_GRAPH: KDA runs replay piecewise graphs (sharded
+            // KV suppresses MLA graphs only, never KDA runs).
+            let kda_suppress = (self.suppress_graphs.load(std::sync::atomic::Ordering::Relaxed)
+                && kv_cache.latent_shard().is_none())
+                || crate::model::graph_flags::debug_no_graph();
             let pieces = pieces::admitted(
                 crate::model::verify_pieces::requested(),
                 &self.config.model_type,
                 self.config.tp_world_size,
-                use_graphs
-                    || self.comm.is_none()
-                    || self.lora.is_some()
-                    || self
-                        .suppress_graphs
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                    || hss_engaged
-                    || force_eager
-                    || layer_veto
-                    || verify_profile
-                    || super::verify_layer_trace::enabled()
-                    || pieces::diagnostics_sync(),
+                use_graphs || self.comm.is_none() || self.lora.is_some() || kda_suppress
+                    || hss_engaged || force_eager || layer_veto || verify_profile
+                    || super::verify_layer_trace::enabled() || pieces::diagnostics_sync(),
             );
 
             // ATLAS_GLM_DET_TRACE: this block is the chunk at its first row

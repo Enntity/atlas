@@ -28,11 +28,10 @@ use spark_runtime::kernel_args::KernelLaunch;
 
 mod kernels;
 
-/// Widest batch the switch takes: the select's top-k runs a warp per row on
-/// eight warps, and with each lane's scores in registers it beats the
-/// per-row top-k CTAs to 32 rows (glm_moe_route_bench: 12.8 us a layer saved
-/// at 16 rows, 5.8 at 32). Wider batches run the five launches, same words.
-const MAX_ROWS: u32 = 32;
+/// Widest batch the switch takes: matches `glm_long_owner::MAX_ROWS` (64).
+/// `glm_moe_router_quant` sweeps 33..=64 rows as two canonical <=32-row passes
+/// and `glm_moe_route_select` handles up to 64 * top_k routes in one CTA.
+const MAX_ROWS: u32 = 64;
 
 /// `ATLAS_GLM_MOE_ROUTE_FUSE` as set: `0` (or unset) or `1`. Read once.
 pub(crate) fn route_fuse_requested() -> Result<bool> {

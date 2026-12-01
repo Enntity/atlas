@@ -338,16 +338,60 @@ impl IndexSplit {
                 false => gather(stream),
             };
         }
-        for s in self.swaps() {
-            glm_sp::exchange_rows(
-                rows.selected.offset(s.own * rows.row_bytes),
-                rows.selected.offset(s.peer * rows.row_bytes),
-                s.rows,
-                rows.row_bytes,
-                false,
-                ctx,
-                stream,
-            )?;
+        let comm = ctx.comm.expect("GLM index split without a communicator");
+        let q = self.part_rows();
+        let swaps = self.swaps();
+        let compact = compact.filter(|c| comm.supports_exchange_async(q * c.row_words() * 4));
+        let row_bytes = compact.map_or(rows.row_bytes, |c| c.row_words() * 4);
+        let base = match compact {
+            Some(c) => {
+                let packed = ctx.gpu.op_cache().scratch(
+                    ctx.gpu,
+                    "glm_index_split_compact",
+                    2 * self.ranks * q * row_bytes,
+                )?;
+                for s in swaps {
+                    c.pack(
+                        ctx.gpu,
+                        rows.selected.offset(s.own * rows.row_bytes),
+                        packed.offset(s.own * row_bytes),
+                        s.rows,
+                        stream,
+                    )?;
+                }
+                packed
+            }
+            None => rows.selected,
+        };
+        let run_swaps = |on: u64| -> Result<()> {
+            for s in swaps {
+                glm_sp::exchange_rows(
+                    base.offset(s.own * row_bytes),
+                    base.offset(s.peer * row_bytes),
+                    s.rows,
+                    row_bytes,
+                    false,
+                    ctx,
+                    on,
+                )?;
+            }
+            if let Some(c) = compact {
+                for s in swaps {
+                    c.unpack(
+                        ctx.gpu,
+                        base.offset(s.peer * row_bytes),
+                        rows.selected.offset(s.peer * rows.row_bytes),
+                        s.rows,
+                        on,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        if beside && !self.check {
+            crate::layers::glm_sp_overlap::beside(ctx, stream, run_swaps)?;
+        } else {
+            run_swaps(stream)?;
         }
         if self.check {
             self.check(rows, layer, ctx, stream)?;

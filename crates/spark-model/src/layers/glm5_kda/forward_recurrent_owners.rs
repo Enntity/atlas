@@ -47,8 +47,8 @@ impl Glm5KdaLayer {
     }
 }
 
-/// Owners one `kda_recurrent_bf16_verify_snap_owners` launch takes.
-const OWNERS_PER_LAUNCH: usize = 4;
+/// Owners one `kda_recurrent_bf16_verify_{snap,rec}_owners` launch takes.
+const OWNERS_PER_LAUNCH: usize = 8;
 
 impl Glm5KdaLayer {
     /// Every owner's conv (per owner), then one owner-batched recurrence

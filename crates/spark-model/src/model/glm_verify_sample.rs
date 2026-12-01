@@ -44,8 +44,9 @@ pub const CANDIDATES: usize = 64;
 pub const SPECIALS: usize = 4;
 /// u32 words per row record (`GLM_SAMPLE_REC_WORDS`).
 const REC_WORDS: usize = 8 + 2 * CANDIDATES;
-/// Widest sampled verify (the worker's generic-verify width bound).
-const MAX_ROWS: usize = 32;
+/// Widest sampled verify (matches the owner-batched verify buffer bound).
+const MAX_ROWS: usize = crate::layer::glm_long_owner::MAX_ROWS;
+const _: () = assert!(MAX_ROWS >= crate::layer::glm_long_owner::ROW_BUDGET);
 /// One rank's records.
 const RANK_BYTES: usize = MAX_ROWS * REC_WORDS * 4;
 /// A special id slot left empty, and a special logit another rank holds.

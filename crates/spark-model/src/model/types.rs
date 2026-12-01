@@ -414,6 +414,9 @@ pub struct TransformerModel {
     /// Piecewise-captured KDA runs of the GLM DFlash verify
     /// (`ATLAS_GLM_VERIFY_GRAPH=1`); see `model::verify_pieces`.
     pub(super) verify_pieces: super::verify_pieces::VerifyPieces,
+    /// Piecewise-captured KDA runs of multi-owner GLM DFlash verify
+    /// (`ATLAS_GLM_VERIFY_GRAPH=1`); see `model::glm_long_verify::pieces`.
+    pub(super) glm_long_pieces: super::verify_pieces::LongVerifyPieces,
     /// Piecewise-captured GDN runs of the qwen4_exp decode and verify
     /// (`ATLAS_QWEN4EXP_DECODE_GRAPH=1`); see `model::decode_pieces`.
     pub(super) decode_pieces: super::verify_pieces::Pieces<super::decode_pieces::DecodePieceKey>,

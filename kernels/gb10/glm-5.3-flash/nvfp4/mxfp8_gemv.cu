@@ -162,12 +162,19 @@ __device__ __forceinline__ void mx_mma(float (&acc)[4], const unsigned int (&a)[
 // block) and added to the running sum. No weight is ever rounded; the same
 // warp / tile / reduction order as the MX tiers keeps each row's bits
 // independent of how many rows share the launch.
-template <int NT, bool TILED = false, bool B128 = false, bool SWIGLU = false>
+__device__ __forceinline__ void mx_store_out(__nv_bfloat16* p, float v) {
+    *p = __float2bfloat16(v);
+}
+__device__ __forceinline__ void mx_store_out(float* p, float v) {
+    *p = v;
+}
+
+template <int NT, bool TILED = false, bool B128 = false, bool SWIGLU = false, typename OutT = __nv_bfloat16>
 __device__ __forceinline__ void mxfp8_gemv_tc_cta(
     const __nv_bfloat16* __restrict__ A,
     const unsigned char* __restrict__ W,
     const unsigned char* __restrict__ S,
-    __nv_bfloat16* __restrict__ C,
+    OutT* __restrict__ C,
     unsigned int M,
     unsigned int N,
     unsigned int K,
@@ -314,9 +321,12 @@ __device__ __forceinline__ void mxfp8_gemv_tc_cta(
         for (int q = 0; q < (SWIGLU ? 2 : 4); q++) {
             const unsigned int n = (q < 2) ? r0 : r1;
             const unsigned int m = 8u * i + 2u * c + (q & 1u);
-            if (n < N && m < M)
-                C[(unsigned long long)m * out_stride + n] =
-                    SWIGLU ? mx_swiglu(v[q], v[q + 2]) : __float2bfloat16(v[q]);
+            if (n < N && m < M) {
+                if constexpr (SWIGLU)
+                    C[(unsigned long long)m * out_stride + n] = mx_swiglu(v[q], v[q + 2]);
+                else
+                    mx_store_out(&C[(unsigned long long)m * out_stride + n], v[q]);
+            }
         }
     }
 }
@@ -552,6 +562,32 @@ extern "C" __global__ void __launch_bounds__(MX_WARPS * MX_WARP) fp8b_gemv_tc32_
     unsigned int ldw, unsigned int touch_rows, unsigned int touch_ctas) {
     atlas_pdl_enter_touch({W, K, ldw}, {S, 0u, 0u}, min(touch_rows, N), blockIdx.x, touch_ctas);
     mxfp8_gemv_tc_cta<4, false, true>(A, W, S, C, M, N, K, K, out_stride, blockIdx.x, ldw);
+}
+
+// FP32-partial K-slice twins for ATLAS_GLM_SHARED_TP_SPLIT=1 in Strict mode.
+extern "C" __global__ void __launch_bounds__(MX_WARPS * MX_WARP) fp8b_gemv_tc8_ld_f32(
+    const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W,
+    const unsigned char* __restrict__ S, float* __restrict__ C,
+    unsigned int M, unsigned int N, unsigned int K, unsigned int out_stride,
+    unsigned int ldw, unsigned int touch_rows, unsigned int touch_ctas) {
+    atlas_pdl_enter_touch({W, K, ldw}, {S, 0u, 0u}, min(touch_rows, N), blockIdx.x, touch_ctas);
+    mxfp8_gemv_tc_cta<1, false, true, false, float>(A, W, S, C, M, N, K, K, out_stride, blockIdx.x, ldw);
+}
+extern "C" __global__ void __launch_bounds__(MX_WARPS * MX_WARP) fp8b_gemv_tc16_ld_f32(
+    const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W,
+    const unsigned char* __restrict__ S, float* __restrict__ C,
+    unsigned int M, unsigned int N, unsigned int K, unsigned int out_stride,
+    unsigned int ldw, unsigned int touch_rows, unsigned int touch_ctas) {
+    atlas_pdl_enter_touch({W, K, ldw}, {S, 0u, 0u}, min(touch_rows, N), blockIdx.x, touch_ctas);
+    mxfp8_gemv_tc_cta<2, false, true, false, float>(A, W, S, C, M, N, K, K, out_stride, blockIdx.x, ldw);
+}
+extern "C" __global__ void __launch_bounds__(MX_WARPS * MX_WARP) fp8b_gemv_tc32_ld_f32(
+    const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W,
+    const unsigned char* __restrict__ S, float* __restrict__ C,
+    unsigned int M, unsigned int N, unsigned int K, unsigned int out_stride,
+    unsigned int ldw, unsigned int touch_rows, unsigned int touch_ctas) {
+    atlas_pdl_enter_touch({W, K, ldw}, {S, 0u, 0u}, min(touch_rows, N), blockIdx.x, touch_ctas);
+    mxfp8_gemv_tc_cta<4, false, true, false, float>(A, W, S, C, M, N, K, K, out_stride, blockIdx.x, ldw);
 }
 
 

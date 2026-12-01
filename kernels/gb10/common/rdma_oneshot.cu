@@ -110,14 +110,29 @@ __device__ __forceinline__ bool oneshot_arrived(
     return true;
 }
 
-// Land one origin's payload (`peer`, this op's receive slot) in `dst`: added
-// in place (dst = __hadd(dst, peer)) when `add`, else copied. With `vec`
-// (`dst` 16-byte aligned) the first `n8 * 8` elements go by uint4, the rest
-// one by one.
+// Elementwise FP32 add over 4 floats packed in a uint4.
+__device__ __forceinline__ uint4 oneshot_add_f32(uint4 a, uint4 b) {
+    float* av = reinterpret_cast<float*>(&a);
+    const float* bv = reinterpret_cast<const float*>(&b);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        av[k] += bv[k];
+    }
+    return a;
+}
+
+// Land one origin's payload (`peer`, this op's receive slot) in `dst`:
+//   add == 0:  copy
+//   add == 1:  BF16 in-place add (dst = __hadd(dst, peer))
+//   add >= 16: mixed BF16+FP32 in-place add (`add` is a 16-byte aligned byte
+//              offset: BF16 __hadd on [0..add), FP32 + on [add..bytes)).
+// With `vec` (`dst` 16-byte aligned) the first `n8 * 8` elements go by uint4,
+// the rest one by one.
 __device__ __forceinline__ void oneshot_land_one(
     __nv_bfloat16* dst, const unsigned char* peer, uint32_t add, uint32_t n, uint32_t n8,
     bool vec, uint32_t tid, uint32_t stride) {
     const uint32_t head = n8 * 8;
+    const uint32_t split8 = (add >= 16u) ? (add >> 4) : 0xFFFFFFFFu;
     if (vec) {
         const uint4* s4 = reinterpret_cast<const uint4*>(peer);
         uint4* d4 = reinterpret_cast<uint4*>(dst);
@@ -135,11 +150,15 @@ __device__ __forceinline__ void oneshot_land_one(
                 if (i < n8) {
                     if (add) {
                         const uint4 q = d4[i];
-                        __nv_bfloat16* pv = reinterpret_cast<__nv_bfloat16*>(&p[u]);
-                        const __nv_bfloat16* qv = reinterpret_cast<const __nv_bfloat16*>(&q);
+                        if (i >= split8) {
+                            p[u] = oneshot_add_f32(q, p[u]);
+                        } else {
+                            __nv_bfloat16* pv = reinterpret_cast<__nv_bfloat16*>(&p[u]);
+                            const __nv_bfloat16* qv = reinterpret_cast<const __nv_bfloat16*>(&q);
 #pragma unroll
-                        for (int k = 0; k < 8; ++k) {
-                            pv[k] = __hadd(qv[k], pv[k]);
+                            for (int k = 0; k < 8; ++k) {
+                                pv[k] = __hadd(qv[k], pv[k]);
+                            }
                         }
                     }
                     d4[i] = p[u];
@@ -188,14 +207,35 @@ __device__ __forceinline__ T oneshot_tree(T own, const T* p, uint32_t rank) {
     return v[0];
 }
 
+// Pairwise tree in FP32 (4 floats per uint4) for mixed BF16+FP32 chain reduce.
+template <int R>
+__device__ __forceinline__ uint4 oneshot_tree_f32(uint4 own, const uint4* p, uint32_t rank) {
+    uint4 v[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        v[r] = (uint32_t)r < rank ? p[r] : (uint32_t)r == rank ? own : p[r - 1];
+    }
+#pragma unroll
+    for (int w = 1; w < R; w *= 2) {
+#pragma unroll
+        for (int r = 0; r + w < R; r += 2 * w) {
+            v[r] = oneshot_add_f32(v[r], v[r + w]);
+        }
+    }
+    return v[0];
+}
+
 // Land the sum over a chain of `R` ranks in `dst`, element for element as the
 // two-rank landing below (`peer` is origin slot 0's receive slot of this op;
-// slot i's is i * 2 * slot_stride on).
+// slot i's is i * 2 * slot_stride on). When `add >= 16`, `add` is the 16-byte
+// aligned byte split: BF16 pairwise tree on [0..add), FP32 pairwise tree on
+// [add..bytes).
 template <int R>
 __device__ __forceinline__ void oneshot_land_sum(
     __nv_bfloat16* dst, const unsigned char* peer, uint64_t slot_stride, uint32_t rank,
-    uint32_t n, uint32_t n8, uint32_t tid, uint32_t stride) {
+    uint32_t add, uint32_t n, uint32_t n8, uint32_t tid, uint32_t stride) {
     const uint64_t origin = 2 * slot_stride;
+    const uint32_t split8 = (add >= 16u) ? (add >> 4) : 0xFFFFFFFFu;
     if (n8 != 0) {
         uint4* d4 = reinterpret_cast<uint4*>(dst);
         for (uint32_t base = tid; base < n8; base += ONESHOT_UNROLL * stride) {
@@ -214,7 +254,8 @@ __device__ __forceinline__ void oneshot_land_sum(
             for (int u = 0; u < ONESHOT_UNROLL; ++u) {
                 const uint32_t i = base + u * stride;
                 if (i < n8) {
-                    d4[i] = oneshot_tree<R>(d4[i], p[u], rank);
+                    d4[i] = (i >= split8) ? oneshot_tree_f32<R>(d4[i], p[u], rank)
+                                          : oneshot_tree<R>(d4[i], p[u], rank);
                 }
             }
         }
@@ -497,7 +538,7 @@ __device__ __forceinline__ void oneshot_run(
     if constexpr (R == 2) {
         oneshot_land_one(dst, peer, add, n, n8, vec, tid, stride);
     } else if (root == R) {
-        oneshot_land_sum<R>(dst, peer, slot_stride, rank, n, n8, tid, stride);
+        oneshot_land_sum<R>(dst, peer, slot_stride, rank, add, n, n8, tid, stride);
     } else if (root != rank) {
         oneshot_land_one(dst, peer + (root - (root > rank)) * 2 * slot_stride, 0, n, n8, vec,
                          tid, stride);

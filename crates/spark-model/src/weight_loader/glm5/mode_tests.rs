@@ -65,8 +65,19 @@ fn strict_requires_every_drafter_and_target_flag_exactly() {
 #[test]
 fn spark_requires_the_full_shared_output_and_the_nvfp4_drafter() {
     let spark = ServingMode::Spark;
-    requires_each_exactly(spark, false, &flags(SPARK));
-    let mut bf16_drafter = flags(SPARK);
+    for split in ["0", "1"] {
+        let mut all = flags(SPARK);
+        all.push(("ATLAS_GLM_SHARED_TP_SPLIT", split));
+        spark.validate_flags(false, lookup(&all)).unwrap();
+    }
+    let mut bad_split = flags(SPARK);
+    bad_split.push(("ATLAS_GLM_SHARED_TP_SPLIT", "2"));
+    assert!(spark.validate_flags(false, lookup(&bad_split)).is_err());
+    assert!(spark.validate_flags(false, lookup(&flags(SPARK))).is_err());
+    let mut all = flags(SPARK);
+    all.push(("ATLAS_GLM_SHARED_TP_SPLIT", "0"));
+    requires_each_exactly(spark, false, &all);
+    let mut bf16_drafter = all;
     bf16_drafter.push(("ATLAS_NO_DFLASH_DRAFTER_NVFP4", "1"));
     assert!(spark.validate_flags(false, lookup(&bf16_drafter)).is_err());
 }
@@ -104,6 +115,7 @@ fn both_modes_serve_the_fp4_local_native_formats() {
 fn spark_takes_the_shared_expert_format_from_the_profile() {
     for value in ["0", "1"] {
         let mut all = flags(SPARK);
+        all.push(("ATLAS_GLM_SHARED_TP_SPLIT", "0"));
         all.push(("ATLAS_GLM_FP4L_SHARED_FP8", value));
         ServingMode::Spark
             .validate_flags(false, lookup(&all))

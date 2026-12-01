@@ -21,6 +21,12 @@ pub(super) fn shared_split_ranks(ctx: &ForwardContext) -> Option<usize> {
     .then_some(ranks)
 }
 
+/// Resolve `moe_batched_blend_f32` once per process (zero handle if absent).
+pub(super) fn blend_f32_kernel(gpu: &dyn spark_runtime::gpu::GpuBackend) -> KernelHandle {
+    static K: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
+    *K.get_or_init(|| crate::layers::try_kernel(gpu, "moe", "moe_batched_blend_f32"))
+}
+
 /// `ATLAS_MOE_SHARED_REDUCE_OVERLAP=1`: run the shared expert on the prefill
 /// stream while the EP all-reduce is in flight. A chunk that overlaps does
 /// not take the TP split, so this must match across the ranks too.
@@ -29,6 +35,66 @@ pub(crate) fn shared_reduce_overlap_requested() -> bool {
 }
 
 impl MoeLayer {
+    /// Canonical shared expert for 1..=MAX_ROWS verify rows: fused PDL-touch
+    /// gate+up + touched down for 1..=32 rows, single-pass `w4a16_gemv_tc8_wide`
+    /// (or canonical 32-row launches) for 33..=64 rows — bit-identical per row.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_shared_canonical(
+        &self,
+        input: DevicePtr,
+        shared_gate_out: DevicePtr,
+        shared_up_out: DevicePtr,
+        shared_down_out: DevicePtr,
+        rows: u32,
+        h: u32,
+        shared_inter: u32,
+        ctx: &ForwardContext,
+        aux: u64,
+    ) -> Result<()> {
+        let shared = &self.weights.shared_expert;
+        let tc = crate::layers::w4a16_gemv_tiers::tc_kernel(rows);
+        let gate_up = [
+            (&shared.gate_proj, shared_gate_out),
+            (&shared.up_proj, shared_up_out),
+        ];
+        match ops::w4a16_pair_touch(ctx.gpu, tc, input, gate_up, rows, shared_inter, h, aux) {
+            Some(done) => done?,
+            None => {
+                for (weight, out) in gate_up {
+                    crate::layers::canonical_verify::w4a16(
+                        ctx.gpu,
+                        input,
+                        weight,
+                        out,
+                        rows,
+                        shared_inter,
+                        h,
+                        aux,
+                    )?;
+                }
+            }
+        }
+        ops::silu_mul(
+            ctx.gpu,
+            self.moe_act_mul,
+            shared_gate_out,
+            shared_up_out,
+            shared_gate_out,
+            rows * shared_inter,
+            aux,
+        )?;
+        crate::layers::canonical_verify::w4a16(
+            ctx.gpu,
+            shared_gate_out,
+            &shared.down_proj,
+            shared_down_out,
+            rows,
+            h,
+            shared_inter,
+            aux,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// Shared expert for an owner-batched verify of `rows` (9..=32) rows:
     /// the native NVFP4 projections through one tensor-core weight pass each
@@ -109,17 +175,27 @@ impl MoeLayer {
             && crate::layers::w4a16_gemv_tiers::tc_ld_kernel(rows).0 != 0
     }
 
+    /// Whether this NVFP4 shared TP split can emit FP32 down partials into
+    /// `moe_output + rows*h*2` for a single mixed BF16+FP32 all-reduce.
+    pub(super) fn shared_split_f32_ready(&self, ctx: &ForwardContext, rows: u32) -> bool {
+        crate::layers::w4a16_gemv_tiers::tc_ld_f32_kernel(rows).0 != 0
+            && blend_f32_kernel(ctx.gpu).0 != 0
+    }
+
     /// This rank's part of the shared expert: intermediate columns
     /// `[rank * part, +part)`, `part = inter / ranks` — gate/up rows (a
     /// pointer offset) and the matching K-slice of down (strided tier).
-    /// `attn_output` then holds this rank's partial of the shared output; the
-    /// EP all-reduce sums the ranks'.
+    /// When `f32_out` is `Some(dst)`, down writes unrounded FP32 partials to
+    /// `dst` (for mixed BF16+FP32 all-reduce + single BF16 rounding in blend);
+    /// otherwise BF16 partials land in `attn_output`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_shared_split(
         &self,
         input: DevicePtr,
         rows: u32,
         h: u32,
         inter: u32,
+        f32_out: Option<DevicePtr>,
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
@@ -139,7 +215,7 @@ impl MoeLayer {
         let (gate_out, up_out, down_out) = (
             ctx.buffers.ssm_deinterleaved(),
             ctx.buffers.ssm_qkvz(),
-            ctx.buffers.attn_output(),
+            f32_out.unwrap_or_else(|| ctx.buffers.attn_output()),
         );
         let tc = crate::layers::w4a16_gemv_tiers::tc_kernel(rows);
         let (gate, up) = (
@@ -168,6 +244,21 @@ impl MoeLayer {
         )?;
         // down's row strides: packed bytes and scale groups of a whole row.
         let (ld_bytes, ld_groups) = (inter / 2, inter / 16);
+        if f32_out.is_some() {
+            return ops::w4a16_gemv_tc_ld(
+                ctx.gpu,
+                crate::layers::w4a16_gemv_tiers::tc_ld_f32_kernel(rows),
+                gate_out,
+                &down_cols,
+                down_out,
+                rows,
+                h,
+                part,
+                ld_bytes,
+                ld_groups,
+                stream,
+            );
+        }
         let touch = crate::layers::w4a16_gemv_tiers::tc_rows(tc)
             .and_then(ops::w4a16_tc_twin)
             .and_then(ops::gemv_touch);
