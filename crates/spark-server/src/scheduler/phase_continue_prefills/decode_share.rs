@@ -73,7 +73,13 @@ pub(super) fn max_chunk_while_decoding(decoding: bool) -> Option<usize> {
         return None;
     }
     static CAP: OnceLock<Option<usize>> = OnceLock::new();
-    *CAP.get_or_init(|| parse_max_chunk(std::env::var("ATLAS_DECODE_SHARE_MAX_CHUNK").ok().as_deref()))
+    *CAP.get_or_init(|| {
+        parse_max_chunk(
+            std::env::var("ATLAS_DECODE_SHARE_MAX_CHUNK")
+                .ok()
+                .as_deref(),
+        )
+    })
 }
 
 /// Whether the knob is on. When it is, a new prompt's first chunk also

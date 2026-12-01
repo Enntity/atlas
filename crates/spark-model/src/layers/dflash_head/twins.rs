@@ -434,7 +434,11 @@ impl BlockDiffusionDraftHead {
     ) -> Result<bool> {
         let tier = crate::layers::w4a16_gemv_tiers::tc_kernel;
         let step = if tier(64).0 != 0 { 64 } else { 32 };
-        let pieces = || (0..m).step_by(step as usize).map(move |r0| (r0, (m - r0).min(step)));
+        let pieces = || {
+            (0..m)
+                .step_by(step as usize)
+                .map(move |r0| (r0, (m - r0).min(step)))
+        };
         let tc_ok = m > 0 && pieces().all(|(_, rows)| tier(rows).0 != 0);
         if !tc_ok {
             return self.nvfp4_skinny_rows(gpu, w, input, out, m, n, k, stream);

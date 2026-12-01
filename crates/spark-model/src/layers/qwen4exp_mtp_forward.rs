@@ -39,9 +39,7 @@ impl Qwen4ExpMtpHead {
         // Read `fc_hidden` once across all `hc` streams via `dense_gemv_batchm`
         // (same arithmetic as `dense_gemv` per row; saves 3×13.1 MB = 39.3 MB
         // weight traffic per draft step on C=1).
-        if self.dense_gemv_batchm_k.0 != 0
-            && hc > 1
-            && hc <= ops::DENSE_GEMV_BATCHM_MAX_M as usize
+        if self.dense_gemv_batchm_k.0 != 0 && hc > 1 && hc <= ops::DENSE_GEMV_BATCHM_MAX_M as usize
         {
             ops::dense_gemv_batchm(
                 ctx.gpu,

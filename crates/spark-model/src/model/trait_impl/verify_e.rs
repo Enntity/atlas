@@ -265,8 +265,7 @@ impl TransformerModel {
             && !k4_diag
             && !layer_veto
             && !time_layers
-            && !(dflash_save_slots.is_some()
-                && super::verify_e2::dflash_capture_trace_enabled());
+            && !(dflash_save_slots.is_some() && super::verify_e2::dflash_capture_trace_enabled());
         let graph_key = if graphs_on {
             self.verify_batched_graph_key(
                 &*seqs,

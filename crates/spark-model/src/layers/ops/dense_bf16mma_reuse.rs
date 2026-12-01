@@ -107,7 +107,10 @@ mod tests {
         let tok = DevicePtr(0x2010);
         {
             let _guard = DenseBf16mma::begin_quant_reuse(input, 1024, 5120, 7);
-            assert_eq!(lookup_reused_quant(false, input, &lowp, [1024, 5120], 7), None);
+            assert_eq!(
+                lookup_reused_quant(false, input, &lowp, [1024, 5120], 7),
+                None
+            );
             record_reused_quant(false, input, &lowp, [1024, 5120], 7, tok);
             assert_eq!(
                 lookup_reused_quant(false, input, &lowp, [1024, 5120], 7),
@@ -118,8 +121,14 @@ mod tests {
                 lookup_reused_quant(false, DevicePtr(0x4000), &lowp, [1024, 5120], 7),
                 None
             );
-            assert_eq!(lookup_reused_quant(true, input, &lowp, [1024, 5120], 7), None);
+            assert_eq!(
+                lookup_reused_quant(true, input, &lowp, [1024, 5120], 7),
+                None
+            );
         }
-        assert_eq!(lookup_reused_quant(false, input, &lowp, [1024, 5120], 7), None);
+        assert_eq!(
+            lookup_reused_quant(false, input, &lowp, [1024, 5120], 7),
+            None
+        );
     }
 }

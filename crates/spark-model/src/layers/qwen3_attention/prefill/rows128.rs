@@ -107,6 +107,7 @@ pub(super) fn available(gpu: &dyn GpuBackend, tiles: Tiles) -> bool {
 
 /// A layer's BF16 KV pools as the TMA kernel reads them: K and V base,
 /// `blocks` pages of 16 rows, `block_stride` bytes a page.
+#[derive(Clone, Copy)]
 pub(super) struct Pools {
     pub k: DevicePtr,
     pub v: DevicePtr,

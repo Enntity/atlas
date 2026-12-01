@@ -525,8 +525,7 @@ impl BufferSizes {
             // the unconditional sizing.
             let hybrid = config.num_experts > 0;
             let env = |name| std::env::var_os(name).is_some();
-            let dense_bf16mma =
-                std::env::var("ATLAS_DENSE_PREFILL_BF16MMA").as_deref() == Ok("1");
+            let dense_bf16mma = std::env::var("ATLAS_DENSE_PREFILL_BF16MMA").as_deref() == Ok("1");
             let q4k = (!hybrid && !dense_bf16mma) || env("ATLAS_FFN_MMQ");
             let requant = !hybrid || q4k || env("ATLAS_INT8_PREFILL") || env("ATLAS_FP4_PREFILL");
             // GLM-5 FP4-Local serves its 3 dense layers (L0-L2) as MXFP8/BF16,
@@ -847,10 +846,9 @@ impl BufferSizes {
         if config.kv_lora_rank == 0 {
             return [m, m, m];
         }
-        let mla_row = (config.num_attention_heads
-            * (config.kv_lora_rank + config.qk_rope_head_dim)
-            * 2)
-        .max(1);
+        let mla_row =
+            (config.num_attention_heads * (config.kv_lora_rank + config.qk_rope_head_dim) * 2)
+                .max(1);
         [
             m.min(self.attn_output / mla_row).max(1),
             m.min(self.ssm_deinterleaved / mla_row).max(1),
