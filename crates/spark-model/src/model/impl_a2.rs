@@ -493,7 +493,7 @@ impl TransformerModel {
         }
         // Batched multi-sequence verify (`trait_impl/ep_verify_batch.rs`).
         if cmd == super::trait_impl::ep_verify_batch::EP_CMD_VERIFY_BATCH {
-            return self.ep_worker_verify_batch(slots);
+            return self.ep_worker_verify_batch(seq_id, slots);
         }
         if let Some(keep) = self.ep_worker_glm_cmd(seq_id, cmd, slots)? {
             return Ok(keep);
