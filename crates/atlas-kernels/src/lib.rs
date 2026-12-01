@@ -400,6 +400,12 @@ pub struct ModelBehavior {
     /// transformers): no Atlas tool prompt, hints or injected kwargs, and
     /// `tojson` spaced like `json.dumps`. Default `false`.
     pub verbatim_prompt: bool,
+    /// `verbatim_prompt` for a checkpoint that is a ModelOpt NVFP4 pack and
+    /// NOT FP4-Local (`ModeloptQuantPlan::from_config` returns a plan and
+    /// `!plan.is_fp4_local()`). `None` (the default) = `verbatim_prompt`
+    /// applies to every checkpoint. Resolved once at serve start, so every
+    /// `verbatim_prompt` reader sees the resolved value.
+    pub nvfp4_verbatim_prompt: Option<bool>,
     /// An end token sampled inside `<think>` ends the turn, as on the
     /// reference engines. Default `false` (discarded, or the block closed
     /// under `honor_eos_inside_thinking`).
@@ -414,6 +420,11 @@ pub struct ModelBehavior {
     /// a tool-describing system prompt cannot make the model answer with
     /// literal markup nobody can execute. Default `true`; `--reference-mode` skips it.
     pub ban_tool_call_without_tools: bool,
+    /// Speculation runs inside thinking, as under `ATLAS_MTP_SPEC_THINK`, for
+    /// a model whose reasoning was always speculated (Inkling 2: its blocks
+    /// gave the scheduler no thinking span until budget forcing). Default
+    /// `false`.
+    pub spec_think: bool,
 }
 
 /// The server's thinking ceiling for a `max_thinking_budget`: 0 means none,

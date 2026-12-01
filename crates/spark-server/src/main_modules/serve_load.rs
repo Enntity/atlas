@@ -31,7 +31,6 @@ use super::serve::{
 use crate::api::InferenceRequest;
 use crate::main_modules::AppState;
 use crate::main_modules::serve_phases;
-use crate::tokenizer::ChatTokenizer;
 use crate::{
     cli, conversation_store, rate_limiter, response_store, scheduler, scheduling_policy,
     session_manager,
@@ -399,6 +398,22 @@ pub(crate) fn load_model(
             None => ptx_set,
         }
     };
+    // `nvfp4_verbatim_prompt` resolves to one `verbatim_prompt` value here so
+    // every downstream reader — the tokenizer, `ChatLevers`, the
+    // reference-mode copy, AppState, `log_behavior_audit` — sees it.
+    let ptx_set = {
+        let mut s = ptx_set;
+        let resolved = resolve_verbatim_prompt(&s.behavior, &config);
+        if resolved != s.behavior.verbatim_prompt {
+            tracing::info!(
+                "nvfp4_verbatim_prompt: checkpoint is a ModelOpt NVFP4 pack (not FP4-Local); verbatim_prompt {} -> {resolved}",
+                s.behavior.verbatim_prompt
+            );
+        }
+        s.behavior.verbatim_prompt = resolved;
+        s
+    };
+    serve_phases::warn_if_native_precision_unset(&config);
     let sampling_presets = ptx_set.sampling;
     // Record the RESOLVED target identity for the dashboard's kernel table.
     // It used to re-run resolution from (model_type, hidden_size), but that
@@ -470,6 +485,15 @@ pub(crate) fn load_model(
     // [behavior].default_num_drafts → engine default. After this call
     // `args.num_drafts` is Some and `args.resolved_num_drafts()` is valid.
     serve_phases::apply_model_default_num_drafts(&mut args, &ptx_set);
+    // MODEL.toml [dflash].drop_bf16: only where every drafter pass fits the
+    // NVFP4 batched-GEMV tiers (max_batch_size x γ <= 16 rows); wider passes
+    // read the BF16 projections.
+    if args.dflash
+        && ptx_set.dflash.as_ref().is_some_and(|d| d.drop_bf16)
+        && args.max_batch_size * args.resolved_dflash_gamma() <= 16
+    {
+        spark_model::weight_loader::dflash_preshrink::set_target_default();
+    }
 
     // ── Pre-load reserve preflight ──
     let (gpu, free_mem, prepared_topology, reserve) =
@@ -533,6 +557,26 @@ pub(crate) fn load_model(
     // Unconditional: the serde(skip) default is 0.0, and the CLI default (2.0)
     // is the real one. Validated ≥ 1.0 in `validate_serve_args`.
     config.fp8_kv_headroom = args.fp8_kv_headroom;
+
+    // Tokenizer parses are CPU work that read none of what follows: run them
+    // under the weight read. The vocab size is taken before the KV config, the
+    // tokenizer phase at phase 8 if its inputs still hold. Only rank 0 reaches
+    // phase 8; EP workers enter their command loop before it.
+    let tokenizer_vocab = {
+        let dir = model_dir.clone();
+        std::thread::spawn(move || serve_phases::tokenizer_vocab_size(&dir))
+    };
+    let tokenizer_prep = (args.rank == 0)
+        .then(|| {
+            serve_phases::TokenizerPrep::spawn(
+                &model_dir,
+                &args,
+                &config,
+                ptx_set.behavior.jinja_template,
+                ptx_set.behavior.verbatim_prompt,
+            )
+        })
+        .flatten();
 
     // 3. Load model weights
     spark_runtime::progress::phase(5, "weight load");
@@ -675,7 +719,10 @@ pub(crate) fn load_model(
     // listener, the TUI thread, the OOM watchdog), and a concurrent getenv
     // during setenv is UB.
     config.profile = args.profile;
-    serve_phases::cap_vocab_size_to_tokenizer(&model_dir, &mut config);
+    let tokenizer_vocab = tokenizer_vocab
+        .join()
+        .unwrap_or_else(|_| serve_phases::tokenizer_vocab_size(&model_dir));
+    serve_phases::cap_vocab_size_to_tokenizer(tokenizer_vocab, &mut config);
     let serve_phases::KvCacheConfig {
         effective_kv_dtype_str: _,
         kv_dtype,
@@ -710,6 +757,7 @@ pub(crate) fn load_model(
         }
     }
     let dflash_drafter_state = serve_phases::load_dflash_drafter(&args, &ptx_set, gpu.as_ref())?;
+    let dflash_alt_state = serve_phases::load_dflash_drafter_alt(&args, gpu.as_ref())?;
     // LoRA adapters: resolve + load BEFORE `gpu` is moved into build_model.
     // `lora_states` must outlive build_model (lora_args borrows &l.store) and
     // stays alive until after AppState construction (adapter name clones).
@@ -755,6 +803,7 @@ pub(crate) fn load_model(
                 } else {
                     None
                 },
+                alt: dflash_alt_state.as_ref().map(|(s, c)| (s, c.clone())),
             });
     // NLLB / M2M-100: resolve the translation language pair to token ids from
     // the checkpoint tokenizer (the ChatTokenizer isn't built until after the
@@ -869,11 +918,6 @@ pub(crate) fn load_model(
 
     // 6. Load tokenizer
     spark_runtime::progress::phase(8, "tokenizer");
-    // Thinking support is derived from model capabilities, not hardcoded model names.
-    // Models with SSM layers or Qwen3.5-style architecture support <think> tokens.
-    // The --enable-thinking flag controls OPEN-ENDED vs CLOSED thinking.
-    let caps = config.capabilities();
-    let supports_thinking = caps.supports_thinking;
     // `--reference-mode`: one neutralized copy of `[behavior]`, read below by
     // the watchdogs, the chat levers and AppState alike.
     let behavior = {
@@ -894,24 +938,27 @@ pub(crate) fn load_model(
         }
         b
     };
-    let tokenizer = ChatTokenizer::from_model_dir(
-        &model_dir,
-        eos_tokens[0],
-        supports_thinking,
-        &config.model_type,
-        ptx_set.behavior.jinja_template,
-        Some(std::path::Path::new(".")), // repo root for override templates
-        args.disable_template_overrides || args.reference_mode,
-        ptx_set.behavior.verbatim_prompt,
-    )?;
-
     // (AM1 attractor-mask registration removed 2026-06-03 — see
     // decode_logits_seq.rs / compile_tools.rs; `lean` was an Atlas-only
     // decode artifact, now fixed at the grammar `first_char` rule.)
 
-    // Tokenizer-derived runtime: vocab cap, reasoning parser, think tokens,
-    // im_start hard-stop, tool-call open/close tokens, and the XGrammar
-    // engine.
+    // Chat tokenizer and its runtime: vocab cap, reasoning parser, think
+    // tokens, im_start hard-stop, tool-call open/close tokens, and the
+    // XGrammar engine. Prepared under the weight read when its inputs held.
+    let tokenizer_inputs = serve_phases::TokenizerInputs::new(
+        &args,
+        &config,
+        &eos_tokens,
+        ptx_set.behavior.jinja_template,
+        ptx_set.behavior.verbatim_prompt,
+    );
+    let tokenizer_phase = match tokenizer_prep.and_then(|p| p.take(&tokenizer_inputs)) {
+        Some(phase) => phase,
+        None => serve_phases::run_tokenizer_phase(&model_dir, &tokenizer_inputs, &mut config)?,
+    };
+    config.vocab_size = tokenizer_phase.vocab_size;
+    eos_tokens = tokenizer_phase.eos_tokens;
+    let tokenizer = tokenizer_phase.tokenizer;
     let serve_phases::TokenizerRuntime {
         vocab_masks,
         limits: tokenizer_limits,
@@ -921,19 +968,36 @@ pub(crate) fn load_model(
         tool_call_start_token,
         tool_call_end_token,
         grammar_engine,
-    } = serve_phases::resolve_tokenizer_runtime(
-        &args,
-        &mut config,
-        &tokenizer,
-        &mut eos_tokens,
-        supports_thinking,
-    );
+    } = tokenizer_phase.runtime;
 
     ensure_glm_tool_boundary(
         &config,
         tokenizer_limits.glm_tool_boundary,
         tool_call_start_token,
     )?;
+    let inkling_markers =
+        crate::inkling_turn::InklingMarkers::resolve(&config.model_type, &tokenizer);
+    if config.model_type == "inkling2_loop" && inkling_markers.is_none() {
+        anyhow::bail!("inkling2_loop tokenizer lacks the Inkling 2 message markers");
+    }
+    // Inkling 2's `<|end_message|>` closes every block of the turn, so the
+    // scheduler tracks its reasoning by block: `<|message_model|>` then
+    // `<|content_thinking|>` opens it, and `<|end_message|>` closes it only
+    // while it is open (`SchedLimits::message_open`). Any other think end
+    // that closes more than reasoning is the chat paths' alone: the
+    // scheduler's think masks and budgets would forbid the closes the answer
+    // needs.
+    let (scheduler_think_end, scheduler_think_start) = match inkling_markers {
+        Some(m) => (Some(m.end), Some(m.thinking)),
+        None => (
+            think_end_token.filter(|_| {
+                reasoning_parser_box
+                    .as_ref()
+                    .is_none_or(|p| p.end_tag_closes_only_reasoning())
+            }),
+            think_start_token,
+        ),
+    };
 
     // 7. Create scheduler channel + spawn scheduler
     spark_runtime::progress::phase(9, "scheduler");
@@ -941,6 +1005,9 @@ pub(crate) fn load_model(
     // LoRA adapter-rotation control channel (POST /v1/lora/active). Small: it
     // carries only control messages, applied one-at-a-time at quiescence.
     let (rotation_tx, rotation_rx) = mpsc::channel::<scheduler::LoraRotation>(8);
+    // Prefill-only score jobs (POST /v1/score).
+    let (score_tx, score_rx) =
+        mpsc::channel::<scheduler::score::ScoreJob>(scheduler::score::MAX_PENDING_JOBS);
 
     let model_name = serve_phases::resolve_model_name(&args, &config_json, &model_dir);
 
@@ -950,6 +1017,8 @@ pub(crate) fn load_model(
     // model whose tower did not load (window 0) serves text only, and the
     // API refuses media as it does for a text model.
     let (vision_window_rows, vision_request_bound) = scheduler_model.vision_row_limits();
+    // Likewise `/v1/score`: (0, 0) = this model does not score (501).
+    let score_capacity = scheduler_model.score_capacity();
     let vision_config = config.vision.clone().filter(|_| vision_window_rows > 0);
     if config.vision.is_some() && vision_config.is_none() {
         tracing::warn!(
@@ -1002,6 +1071,15 @@ pub(crate) fn load_model(
          ceiling of {} rows (DECODE_META_MAX_ROWS)",
         spark_runtime::buffers::DECODE_META_MAX_ROWS
     );
+    // Each held score knowledge pack keeps one of the SSM pool's
+    // max_batch_size slots, so the scheduler admits that many fewer sequences.
+    anyhow::ensure!(
+        args.score_packs < max_batch_size.max(1),
+        "--score-packs {} needs a larger --max-batch-size (each pack holds one of its {max_batch_size} \
+         SSM slots)",
+        args.score_packs
+    );
+    let scheduler_batch_size = max_batch_size - args.score_packs;
     // `use_speculative` gates the scheduler's `step_mtp` path which already
     // dispatches both MTP and DFlash proposers via the shared `DraftProposer`
     // trait + the `drafts.len() ≥ 4` ladder route to `step_verify_dflash`
@@ -1129,7 +1207,7 @@ pub(crate) fn load_model(
     // toggles this run's flag; the MODEL.toml `[behavior]` value is its
     // starting position.
     let sched_levers = std::sync::Arc::new({
-        let mut l = crate::scheduler::levers::SchedLevers::from_env();
+        let mut l = crate::scheduler::levers::SchedLevers::from_env().with_behavior(&behavior);
         if args.reference_mode {
             l.disable_watchdogs = true;
         }
@@ -1164,6 +1242,7 @@ pub(crate) fn load_model(
     let run_snapshot = sched_snapshot.clone();
     let sched_limits = crate::scheduler::limits::SchedLimits {
         max_seq_len: args.max_seq_len,
+        message_open: inkling_markers.map(|m| m.message),
         ..tokenizer_limits
     };
     // Capture the runtime handle IN async context so the scheduler OS thread
@@ -1197,8 +1276,9 @@ pub(crate) fn load_model(
                 scheduler_model,
                 request_rx,
                 rotation_rx,
+                score_rx,
                 scheduler_eos,
-                max_batch_size,
+                scheduler_batch_size,
                 use_speculative,
                 dflash_verify_raw_argmax,
                 num_drafts,
@@ -1211,8 +1291,8 @@ pub(crate) fn load_model(
                 swap_space_gb,
                 high_speed_swap_cfg,
                 block_size,
-                think_end_token,
-                think_start_token,
+                scheduler_think_end,
+                scheduler_think_start,
                 tool_call_start_token,
                 tool_call_end_token,
                 grammar_engine,
@@ -1370,6 +1450,7 @@ pub(crate) fn load_model(
     let tool_guard = args.tool_guard.policy().map_err(anyhow::Error::msg)?;
     tracing::info!(
         enabled = tool_guard.enabled,
+        stream = tool_guard.stream,
         max_bytes = tool_guard.max_bytes,
         "tool-call guard configured"
     );
@@ -1395,7 +1476,13 @@ pub(crate) fn load_model(
         } else {
             Some(rotation_tx)
         },
-        chat: crate::api::chat::levers::ChatLevers::resolve(&ptx_set.behavior),
+        score_tx: (score_capacity != (0, 0)).then(|| scheduler::score::ScoreQueue {
+            tx: score_tx,
+            budget: scheduler::score::ScoreBudget::new(score_capacity, max_batch_size, block_size),
+            packs: args.score_packs,
+        }),
+        chat: crate::api::chat::levers::ChatLevers::resolve(&ptx_set.behavior)
+            .with_stream_loop_guards(args.stream_loop_guards),
         vision_max_pixels,
         vision_limits: vision_config.as_ref().map(|_| {
             spark_model::vision_limits::VisionRowLimits::resolve(
@@ -1425,6 +1512,7 @@ pub(crate) fn load_model(
         reasoning_parser: reasoning_parser_box,
         think_end_token_id: think_end_token,
         glm_tool_boundary: tokenizer_limits.glm_tool_boundary,
+        inkling_markers,
         think_start_token_id: think_start_token,
         tool_max_tokens: args.tool_max_tokens,
         sampling_presets,
@@ -1478,6 +1566,22 @@ pub(crate) fn load_model(
         port: args.port,
         scheduler: scheduler_handle,
     }))
+}
+
+/// `nvfp4_verbatim_prompt` applies only when the checkpoint resolves to a
+/// ModelOpt plan that is not FP4-Local; every other checkpoint (EXL3,
+/// FP4-Local, no plan) keeps the baked `verbatim_prompt`.
+fn resolve_verbatim_prompt(
+    b: &atlas_kernels::ModelBehavior,
+    config: &atlas_core::config::ModelConfig,
+) -> bool {
+    match (
+        b.nvfp4_verbatim_prompt,
+        spark_model::weight_map::modelopt_plan::ModeloptQuantPlan::from_config(config),
+    ) {
+        (Some(v), Some(plan)) if !plan.is_fp4_local() => v,
+        _ => b.verbatim_prompt,
+    }
 }
 
 #[cfg(test)]

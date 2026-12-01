@@ -34,6 +34,12 @@ TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 BIN="${ATLAS_BIN:-$TARGET_DIR/release/spark}"
 
 # ── gfx1151 runtime shims (each explained in docs §4) ────────────────────────
+# Small-M FFN GEMMs (M <= 64: DFlash / MTP verify blocks) take the m128 dispatch, which on
+# gfx1151 routes to the bit-identical-to-m128_f16a m32 / m64 twins (#354, #359, #367), instead of
+# the GB10-tuned BF16 w4a16_gemm_t / _k64 small-M arm. DevLab runner, 27B DFlash2 C4: 26.1 ->
+# 30.7 tok/s (runs 43649011843 / 43649009330). Changes numerics (F16 vs BF16 dequant), so it is
+# gated by ST-995. ATLAS_FFN_SMALLM=1 restores the small-M arm.
+export ATLAS_FFN_SMALLM="${ATLAS_FFN_SMALLM:-0}"
 export ATLAS_W4A16_VARIANT=v1     # BF16-MMA NVFP4 GEMM (SCALE device FP8 encode is broken on gfx1151)
 # ATLAS_W4A16_DP4A is ON BY DEFAULT in current source (the int8-DP4A decode
 # GEMV arm is accuracy-validated: 995-row bfcl-subset 83.02/80.41, 511/511
@@ -226,13 +232,19 @@ if [ "${MAX_BATCH:-1}" -gt 1 ]; then
   # f160 (Flash-Next, AR, x2): C4 34.0 -> 35.9, C8 38.2 -> 40.0 tok/s; solo text identical 8/8.
   export ATLAS_QWEN4EXP_BATCH_SMALL="${ATLAS_QWEN4EXP_BATCH_SMALL:-1}"
 fi
+# 27B above batch 1: the batched GDN recurrence (one launch for all sequences instead of one
+# per sequence per layer). Framework f338 (main, C8, 6 rounds): 59.2 -> 60.3 tok/s agg, every
+# round; runner C8 greedy shas identical (44084609986 vs 44084614601). Neutral on main-324
+# (s212d, C8 ~33); it pays now that the rest of the step is faster.
+SSM_BATCH_ARGS=()
+case "$MODEL" in *27B*|*27b*) [ "${MAX_BATCH:-1}" -gt 1 ] && SSM_BATCH_ARGS=(--ssm-batched-recurrent) ;; esac
 exec "$BIN" serve "$MODEL" "${NAME_ARG[@]}" \
   --host "${HOST:-0.0.0.0}" --port "${PORT:-8081}" \
   --max-seq-len "$MAX_SEQ_LEN" \
   --max-prefill-tokens "$MAX_PREFILL_TOKENS" \
   --gpu-memory-utilization "$GPU_UTIL" \
   --kv-cache-dtype bf16 --lm-head-dtype "${LM_HEAD:-nvfp4}" --max-batch-size "${MAX_BATCH:-1}" \
-  "${SPEC_ARGS[@]}" "${DFLASH_ARGS[@]}" "${THINK_ARGS[@]}" \
+  "${SPEC_ARGS[@]}" "${DFLASH_ARGS[@]}" "${THINK_ARGS[@]}" "${SSM_BATCH_ARGS[@]}" \
   --ssm-cache-slots "$SSM_SLOTS" --ssm-checkpoint-interval "$SSM_CKPT_INTERVAL" \
   $ALLOW_FALLBACKS \
   "$@"

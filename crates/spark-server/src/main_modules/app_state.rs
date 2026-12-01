@@ -56,6 +56,9 @@ pub struct AppState {
     /// when no adapter is loaded. Carries `(adapter_name, ack)` to the
     /// scheduler, which applies the rotation at a quiescent point.
     pub rotation_tx: Option<mpsc::Sender<crate::scheduler::LoraRotation>>,
+    /// Prefill-only score jobs (`POST /v1/score`). `None` when the loaded
+    /// model does not score (and in test fixtures).
+    pub score_tx: Option<crate::scheduler::score::ScoreQueue>,
     /// Vision config for VL models — None for text-only models.
     pub vision_config: Option<atlas_core::config::VisionConfig>,
     /// Optional vLLM-style image area cap applied before vision patching.
@@ -116,6 +119,9 @@ pub struct AppState {
     pub tool_call_start_token_id: Option<u32>,
     /// Actual GLM native opener, model-scoped at startup; gated by request tools.
     pub glm_tool_boundary: Option<u32>,
+    /// Inkling 2 message markers: generated ids pass through
+    /// `crate::inkling_turn` before the chat paths (None for other models).
+    pub inkling_markers: Option<crate::inkling_turn::InklingMarkers>,
     /// Auto-compact threshold (fraction of max_seq_len). None = disabled.
     pub auto_compact_threshold: Option<f32>,
     /// Default request timeout in seconds. 0 = no timeout.

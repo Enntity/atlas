@@ -17,6 +17,7 @@ pub mod glm_sp;
 pub mod glm_sp_moe_seam;
 pub mod glm_sp_overlap;
 pub mod glm_sp_uneven;
+pub(crate) mod inkling2;
 pub mod moe;
 mod moe_grouped_decode;
 pub mod mtp_head;
@@ -223,7 +224,20 @@ impl FfnComponent {
     /// false). Lets callers gate branch entry BEFORE computing the pre-FFN
     /// norm, so there is no half-done fallthrough to `forward_prefill`.
     pub fn can_forward_km(&self, m: u32) -> bool {
-        matches!(self, Self::Dense(d) if d.can_forward_km(m))
+        match self {
+            Self::Dense(d) => d.can_forward_km(m),
+            // Packed EXL3 MoE: rows run one at a time on the packed kernels.
+            Self::Moe(mo) => (2..=16).contains(&m) && mo.is_exl3_packed(),
+            Self::None => false,
+        }
+    }
+
+    /// Whether `m` rows take the dense FFN's row-exact arm
+    /// (`dense_ffn_exact.rs`: the dense exact verify, at any width it covers,
+    /// e.g. a batched multi-sequence step under the batch lever). Such a
+    /// call goes through [`Self::try_forward_km`].
+    pub fn rows_exact(&self, m: u32, ctx: &ForwardContext) -> bool {
+        matches!(self, Self::Dense(d) if d.rows_exact_serves(m, ctx))
     }
 
     /// K=m (m=4..8) verify FFN via batched GEMV (dense only). Returns
@@ -237,9 +251,12 @@ impl FfnComponent {
         stream: u64,
     ) -> Result<bool> {
         match self {
-            Self::Dense(d) if d.can_forward_km(m) => {
+            Self::Dense(d) if d.can_forward_km(m) || d.rows_exact_serves(m, ctx) => {
                 d.forward_km(input, m, ctx, stream)?;
                 Ok(true)
+            }
+            Self::Moe(mo) if (2..=16).contains(&m) && mo.is_exl3_packed() => {
+                mo.exl3_forward_km(input, m as usize, ctx, stream)
             }
             _ => Ok(false),
         }
@@ -314,5 +331,7 @@ impl FfnComponent {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod bf16mma_test_ref;
 #[cfg(test)]
 pub(crate) mod glm_gpu_test_backend;

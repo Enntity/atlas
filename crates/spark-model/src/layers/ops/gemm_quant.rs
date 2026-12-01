@@ -283,6 +283,17 @@ pub fn w8a16_gemv(
     k: u32,
     stream: u64,
 ) -> Result<()> {
+    if super::skinny_mma::try_w8a16(
+        gpu,
+        kernel,
+        input,
+        &[((weight, row_scale), output, n)],
+        (1, k),
+        n,
+        stream,
+    )? {
+        return Ok(());
+    }
     KernelLaunch::new(gpu, kernel)
         .grid([div_ceil(n, 4), 1, 1])
         .block([256, 1, 1])
@@ -841,6 +852,21 @@ pub fn w8a16_gemm_n_m128(
     // M >= 1024 (see hip_fp8_blas.rs); falls through when not taken.
     #[cfg(atlas_hip)]
     if super::hip_fp8_blas::try_w8a16_n(gpu, input, weight, block_scale, output, m, n, k, stream)? {
+        return Ok(());
+    }
+    // gfx1151 score / verify passes (M <= 64): the bit-identical small-M twins.
+    #[cfg(atlas_hip)]
+    if super::hip_w8a16_small_m::try_w8a16_n(
+        gpu,
+        input,
+        weight,
+        block_scale,
+        output,
+        m,
+        n,
+        k,
+        stream,
+    )? {
         return Ok(());
     }
     KernelLaunch::new(gpu, kernel)

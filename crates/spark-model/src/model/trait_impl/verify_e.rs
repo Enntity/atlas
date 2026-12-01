@@ -153,8 +153,9 @@ impl TransformerModel {
         }
         off.push(acc);
         let r_total = acc;
-        // DFlash: per-layer capture needs each sequence's STABLE owner slot —
-        // the capture regions are slot-indexed (`try_dflash_capture_batched_at`),
+        // DFlash: per-layer capture needs each sequence's hidden-save region
+        // (`SequenceState::dflash_hidden_save_slot`, its live SSM slot) — the
+        // capture regions are slot-indexed (`try_dflash_capture_batched_at`),
         // never batch-positioned, because the batch reorders on churn and a
         // position-keyed write would hand the re-propose a dead sequence's
         // hiddens. Resolved here, before the iter_mut walks below. `None` on
@@ -247,7 +248,10 @@ impl TransformerModel {
         // failed with "decode at pos 34 but 26 tokens ingested". `decode_a`
         // and `decode_a2` already apply this veto; the verify paths never did,
         // because on this model they used to refuse before reaching a graph.
-        let layer_veto = self.layers.iter().any(|l| l.decode_graph_unsupported());
+        let layer_veto = self
+            .layers
+            .iter()
+            .any(|l| l.batched_decode_graph_unsupported());
         // Per-layer DFlash timing must see real launches, not one replayed
         // graph, so it disables capture the same way k4 diag does.
         let time_layers = std::env::var("ATLAS_DFLASH_LAYER_TIMING").ok().as_deref() == Some("1");

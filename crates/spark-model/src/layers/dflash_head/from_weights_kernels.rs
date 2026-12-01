@@ -51,13 +51,34 @@ pub(super) fn dense_gemv_tc_kernels(gpu: &dyn GpuBackend, glm_series: bool) -> [
     })
 }
 
-/// Startup small-M GEMV policy given the tensor-core GEMV set.
-pub(super) fn small_m_gemv(dense_gemv_tc: &[KernelHandle; 2]) -> bool {
-    super::small_m_gemm::small_m_gemv_enabled(dense_gemv_tc.iter().all(|k| k.0 != 0))
+/// Startup small-M GEMV policy given the tensor-core GEMV set. Inkling 2's
+/// DSpark drafter runs every projection at 8 rows or fewer, where the batch
+/// GEMV wins without the tensor-core tiers too.
+pub(super) fn small_m_gemv(dense_gemv_tc: &[KernelHandle; 2], inkling: bool) -> bool {
+    super::small_m_gemm::small_m_gemv_enabled(inkling || dense_gemv_tc.iter().all(|k| k.0 != 0))
 }
 
 /// The 8/16/32-row MXFP8 tensor-core GEMVs (0 when absent).
 pub(super) fn mxfp8_gemv_kernels(gpu: &dyn GpuBackend, glm_series: bool) -> [KernelHandle; 3] {
     ["mxfp8_gemv_tc8", "mxfp8_gemv_tc16", "mxfp8_gemv_tc32"]
         .map(|name| crate::layers::try_kernel_gated(glm_series, gpu, "mxfp8_gemv", name))
+}
+
+/// `(kernel_size, group_size)` of the drafter's DFlash2 convs, which every
+/// conv of every layer must share (one scratch layout), or `None` without.
+pub(super) fn dflash2_conv_geometry(weights: &DflashWeights) -> Result<Option<(usize, usize)>> {
+    let mut convs = weights
+        .layers
+        .iter()
+        .flat_map(|l| [l.attention_conv.as_ref(), l.mlp_conv.as_ref()])
+        .flatten()
+        .map(|c| (c.kernel_size, c.group_size));
+    let Some(first) = convs.next() else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        convs.all(|g| g == first),
+        "DFlash2 drafter convs disagree on (kernel_size, group_size); expected {first:?} everywhere"
+    );
+    Ok(Some(first))
 }

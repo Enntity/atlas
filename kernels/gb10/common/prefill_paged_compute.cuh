@@ -14,6 +14,9 @@
 // Expects the including file to define:
 //   LOAD_KV_TILE(cache, block_table, smem, kv_start, kv_len, kv_head, tid, stride)
 //   KERNEL_NAME, K_CACHE_TYPE, V_CACHE_TYPE, KERNEL_EXTRA_PARAMS, KERNEL_PREAMBLE
+// Optional (Inkling 2, kernels/gb10/inkling-2-mini): INKLING2_PREFILL_BIAS adds
+// rel_bias[row][head][query - key] (params rel_bias, rel_extent) to the 32-row body's
+// scores; INKLING2_ROW_SINKS reads its sinks per query row.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -180,6 +183,14 @@ extern "C" __global__ void KERNEL_NAME(
     const unsigned int batch_size,
     const int* __restrict__ cu_seqlens,
     const int* __restrict__ kv_lens,
+#ifdef PREFILL_STATE_END
+    // Prefix-bidirectional score streams (Atlas `/v1/score`, "prefix_bidir"):
+    // `state_end[b]` >= 0 is stream b's state-block end in KV slot space; a
+    // query at slot p < state_end reads keys k < state_end, any other query
+    // reads every key k < kv_len (both directions). -1 (or a NULL array)
+    // keeps the stream causal. NULL is byte-identical to the build without it.
+    const int* __restrict__ state_end,
+#endif
 #ifdef PREFILL_BATCHED_INDIRECT_ARGS
     const unsigned int* __restrict__ batch_indirect_args,
 #endif
@@ -227,6 +238,11 @@ extern "C" __global__ void KERNEL_NAME(
 #endif
 #else
     const unsigned int q_len_eff = q_len;
+#endif
+#if defined(PREFILL_BATCHED) && defined(PREFILL_STATE_END)
+    const int s_end = (state_end != nullptr) ? state_end[b] : -1;
+#else
+    const int s_end = -1;
 #endif
     const unsigned int tid = threadIdx.x;
     const unsigned int warp_id = tid / 32;
@@ -296,8 +312,13 @@ extern "C" __global__ void KERNEL_NAME(
     float l_r0 = 0.0f, l_r1 = 0.0f;
 
     unsigned int num_kv_blocks = (kv_len + BC - 1) / BC;
-    { unsigned int mx = (q_offset + q_tile_end - 1) / BC;
-      num_kv_blocks = min(num_kv_blocks, mx + 1); }
+    if (s_end < 0) {
+        unsigned int mx = (q_offset + q_tile_end - 1) / BC;
+        num_kv_blocks = min(num_kv_blocks, mx + 1);
+    } else if (q_offset + q_tile_end <= (unsigned int)s_end) {
+        // Every row of this tile is a state row: keys past the state are masked.
+        num_kv_blocks = min(num_kv_blocks, ((unsigned int)s_end + BC - 1) / BC);
+    }
     // Sliding-window lower bound. The mask below drops any key with
     // (q_abs - k) >= sliding_window, so every KV block strictly below the
     // first in-window key is fully masked — start there instead of scoring
@@ -414,12 +435,35 @@ extern "C" __global__ void KERNEL_NAME(
                 unsigned int c0=nt*8+tid_in_group*2, c1=c0+1;
                 // Slot-space mask coordinate (kpos = slot index); see kv_block_lo note.
                 unsigned int qr0=q_offset+q_start+row0, qr1=q_offset+q_start+row1;
+#ifdef INKLING2_PREFILL_BIAS
+                // Inkling 2: additive relative bias rel_bias[row][q_head][dist] for
+                // 0 <= dist = query - key < rel_extent (masked keys are set below).
+                {
+                    const unsigned int k0=kv_start+c0, k1=kv_start+c1;
+                    if(row0<q_tile_len){
+                        const __nv_bfloat16* rb=rel_bias+((unsigned long long)(q_start+row0)*num_q_heads+q_head)*rel_extent;
+                        if(qr0>=k0&&qr0-k0<rel_extent) acc_s[nt][0]+=__bfloat162float(rb[qr0-k0]);
+                        if(qr0>=k1&&qr0-k1<rel_extent) acc_s[nt][1]+=__bfloat162float(rb[qr0-k1]);
+                    }
+                    if(row1<q_tile_len){
+                        const __nv_bfloat16* rb=rel_bias+((unsigned long long)(q_start+row1)*num_q_heads+q_head)*rel_extent;
+                        if(qr1>=k0&&qr1-k0<rel_extent) acc_s[nt][2]+=__bfloat162float(rb[qr1-k0]);
+                        if(qr1>=k1&&qr1-k1<rel_extent) acc_s[nt][3]+=__bfloat162float(rb[qr1-k1]);
+                    }
+                }
+#endif
                 // Causal mask: only enforce when causal_mask_enabled (default 1).
                 // DFlash γ-block runs with causal_mask_enabled=0 so the γ
                 // queries attend bidirectionally within their block; the prefix
                 // KV positions are still strictly < q_offset so they need no
                 // mask in the non-causal mode.
-                if(causal_mask_enabled){
+                if(s_end>=0){
+                    // Prefix-bidirectional: state rows see the state, question rows see all.
+                    const unsigned int lim0=(qr0<(unsigned int)s_end)?(unsigned int)s_end:kv_len;
+                    const unsigned int lim1=(qr1<(unsigned int)s_end)?(unsigned int)s_end:kv_len;
+                    if(kv_start+c0>=lim0) acc_s[nt][0]=-1e30f; if(kv_start+c1>=lim0) acc_s[nt][1]=-1e30f;
+                    if(kv_start+c0>=lim1) acc_s[nt][2]=-1e30f; if(kv_start+c1>=lim1) acc_s[nt][3]=-1e30f;
+                } else if(causal_mask_enabled){
                     if(kv_start+c0>qr0) acc_s[nt][0]=-1e30f; if(kv_start+c1>qr0) acc_s[nt][1]=-1e30f;
                     if(kv_start+c0>qr1) acc_s[nt][2]=-1e30f; if(kv_start+c1>qr1) acc_s[nt][3]=-1e30f;
                 }
@@ -583,25 +627,31 @@ extern "C" __global__ void KERNEL_NAME(
 
 #ifdef ATLAS_ATTN_SINKS
     if (sinks != nullptr) {
-        float sg = __bfloat162float(sinks[q_head]);
         unsigned int r0s = pv_warp_m + group_id, r1s = r0s + 8;
+#ifdef INKLING2_ROW_SINKS
+        // Inkling 2: one sink logit per (query row, head), sinks [q_len, num_q_heads]
+        const float sg0 = __bfloat162float(sinks[(unsigned long long)min(q_start + r0s, q_len_eff - 1) * num_q_heads + q_head]);
+        const float sg1 = __bfloat162float(sinks[(unsigned long long)min(q_start + r1s, q_len_eff - 1) * num_q_heads + q_head]);
+#else
+        const float sg0 = __bfloat162float(sinks[q_head]), sg1 = sg0;
+#endif
         float eo0, eo1;
         if (warp_id < 2) {
-            float mn0 = fmaxf(m_r0, sg);
+            float mn0 = fmaxf(m_r0, sg0);
             eo0 = __expf(m_r0 - mn0);
-            l_r0 = l_r0 * eo0 + __expf(sg - mn0);
-            float mn1 = fmaxf(m_r1, sg);
+            l_r0 = l_r0 * eo0 + __expf(sg0 - mn0);
+            float mn1 = fmaxf(m_r1, sg1);
             eo1 = __expf(m_r1 - mn1);
-            l_r1 = l_r1 * eo1 + __expf(sg - mn1);
+            l_r1 = l_r1 * eo1 + __expf(sg1 - mn1);
         } else {
             float cm0 = smem_ml[r0s][0], cl0 = smem_ml[r0s][1];
-            float mn0 = fmaxf(cm0, sg);
+            float mn0 = fmaxf(cm0, sg0);
             eo0 = __expf(cm0 - mn0);
-            smem_ml[r0s][1] = cl0 * eo0 + __expf(sg - mn0);
+            smem_ml[r0s][1] = cl0 * eo0 + __expf(sg0 - mn0);
             float cm1 = smem_ml[r1s][0], cl1 = smem_ml[r1s][1];
-            float mn1 = fmaxf(cm1, sg);
+            float mn1 = fmaxf(cm1, sg1);
             eo1 = __expf(cm1 - mn1);
-            smem_ml[r1s][1] = cl1 * eo1 + __expf(sg - mn1);
+            smem_ml[r1s][1] = cl1 * eo1 + __expf(sg1 - mn1);
         }
         #pragma unroll
         for (int nt = 0; nt < N_TILES_PER_WARP; nt++) {
@@ -698,6 +748,14 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
     const unsigned int batch_size,
     const int* __restrict__ cu_seqlens,
     const int* __restrict__ kv_lens,
+#ifdef PREFILL_STATE_END
+    // Prefix-bidirectional score streams (Atlas `/v1/score`, "prefix_bidir"):
+    // `state_end[b]` >= 0 is stream b's state-block end in KV slot space; a
+    // query at slot p < state_end reads keys k < state_end, any other query
+    // reads every key k < kv_len (both directions). -1 (or a NULL array)
+    // keeps the stream causal. NULL is byte-identical to the build without it.
+    const int* __restrict__ state_end,
+#endif
 #ifdef PREFILL_BATCHED_INDIRECT_ARGS
     const unsigned int* __restrict__ batch_indirect_args,
 #endif
@@ -744,6 +802,11 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
 #endif
 #else
     const unsigned int q_len_eff = q_len;
+#endif
+#if defined(PREFILL_BATCHED) && defined(PREFILL_STATE_END)
+    const int s_end = (state_end != nullptr) ? state_end[b] : -1;
+#else
+    const int s_end = -1;
 #endif
     const unsigned int tid = threadIdx.x;
     const unsigned int warp_id = tid / 32;
@@ -805,8 +868,13 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
     float l_r0 = 0.0f, l_r1 = 0.0f;
 
     unsigned int num_kv_blocks = (kv_len + BC - 1) / BC;
-    { unsigned int mx = (q_offset + q_tile_end - 1) / BC;
-      num_kv_blocks = min(num_kv_blocks, mx + 1); }
+    if (s_end < 0) {
+        unsigned int mx = (q_offset + q_tile_end - 1) / BC;
+        num_kv_blocks = min(num_kv_blocks, mx + 1);
+    } else if (q_offset + q_tile_end <= (unsigned int)s_end) {
+        // Every row of this tile is a state row: keys past the state are masked.
+        num_kv_blocks = min(num_kv_blocks, ((unsigned int)s_end + BC - 1) / BC);
+    }
     // Sliding-window lower bound. The mask below drops any key with
     // (q_abs - k) >= sliding_window, so every KV block strictly below the
     // first in-window key is fully masked — start there instead of scoring
@@ -927,7 +995,13 @@ extern "C" __global__ void PAGED_CONCAT(KERNEL_NAME, _64)(
                 // Slot-space mask coordinate (kpos = slot index); see kv_block_lo note.
                 unsigned int qr0=q_offset+q_start+row0, qr1=q_offset+q_start+row1;
                 // Causal mask gated for DFlash γ-block (causal_mask_enabled=0).
-                if(causal_mask_enabled){
+                if(s_end>=0){
+                    // Prefix-bidirectional: state rows see the state, question rows see all.
+                    const unsigned int lim0=(qr0<(unsigned int)s_end)?(unsigned int)s_end:kv_len;
+                    const unsigned int lim1=(qr1<(unsigned int)s_end)?(unsigned int)s_end:kv_len;
+                    if(kv_start+c0>=lim0) acc_s[nt][0]=-1e30f; if(kv_start+c1>=lim0) acc_s[nt][1]=-1e30f;
+                    if(kv_start+c0>=lim1) acc_s[nt][2]=-1e30f; if(kv_start+c1>=lim1) acc_s[nt][3]=-1e30f;
+                } else if(causal_mask_enabled){
                     if(kv_start+c0>qr0) acc_s[nt][0]=-1e30f; if(kv_start+c1>qr0) acc_s[nt][1]=-1e30f;
                     if(kv_start+c0>qr1) acc_s[nt][2]=-1e30f; if(kv_start+c1>qr1) acc_s[nt][3]=-1e30f;
                 }

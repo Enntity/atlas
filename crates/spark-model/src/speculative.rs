@@ -6,6 +6,7 @@
 //! MTP implements this first; EAGLE-3 can implement later without engine changes.
 
 pub mod deep_depth;
+pub mod draft_tree;
 pub mod glm_repair_policy;
 pub mod ladder;
 pub mod tree_shape;
@@ -299,6 +300,17 @@ pub trait DraftProposer: Send + Sync {
     /// environment, so post-startup mutation cannot change behavior.
     fn startup_diagnostics(&self) -> Option<&crate::layers::dflash_head::DsparkDiagnostics> {
         None
+    }
+
+    /// An exact tree verify's draft tree (`draft_tree`): best-first, at most
+    /// `rows` rows, over the lattice of the last single-sequence propose.
+    /// `None` when this proposer has no lattice.
+    fn draft_tree(
+        &self,
+        _gpu: &dyn GpuBackend,
+        _rows: usize,
+    ) -> Result<Option<draft_tree::DraftTree>> {
+        Ok(None)
     }
 
     /// Whether a single-sequence [`Self::propose`] handed `comm` (with a
@@ -612,6 +624,25 @@ pub trait DraftProposer: Send + Sync {
     /// re-introduced by its caller.
     fn propose_batch_max(&self, _buffers: &BufferArena, _config: &ModelConfig) -> usize {
         1
+    }
+
+    /// Bracket the next `members` per-sequence [`Self::propose`] calls of
+    /// `drafts` drafts each, for a proposer that can share work between
+    /// them without a batched forward (Inkling 2's DSpark: one vocabulary
+    /// head pass). `true`: a bracketed propose may return no drafts, and
+    /// [`Self::group_finish`] returns them. Default: no group.
+    fn group_begin(&self, _members: usize, _drafts: usize) -> bool {
+        false
+    }
+
+    /// Close [`Self::group_begin`]'s bracket: the drafts of the proposes that
+    /// returned none, in the order they ran.
+    fn group_finish(
+        &self,
+        _gpu: &dyn spark_runtime::gpu::GpuBackend,
+        _stream: u64,
+    ) -> Result<Vec<Vec<u32>>> {
+        Ok(Vec::new())
     }
 
     /// Minimum group width admitted to [`Self::propose_batch`]. Normal batched

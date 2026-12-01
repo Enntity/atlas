@@ -19,6 +19,7 @@ pub mod dflash_loader;
 pub mod dflash_preshrink;
 mod gemma4;
 pub(crate) mod glm5;
+mod inkling2;
 mod laguna;
 mod longcat;
 mod minimax;
@@ -30,6 +31,7 @@ mod qwen35_dense;
 mod qwen3_vl;
 #[cfg_attr(test, allow(unreachable_pub))]
 pub(crate) mod qwen4_exp;
+mod ricursive;
 mod step3p7;
 
 pub use deepseek_v4::DeepSeekV4WeightLoader;
@@ -40,6 +42,7 @@ pub use dflash_loader::{
 pub use gemma4::Gemma4WeightLoader;
 pub use glm5::Glm5WeightLoader;
 pub use glm5::mode as glm5_mode;
+pub use inkling2::Inkling2WeightLoader;
 pub use laguna::LagunaWeightLoader;
 pub use longcat::LongcatWeightLoader;
 pub use minimax::MinimaxM2WeightLoader;
@@ -51,6 +54,7 @@ pub use qwen4_exp::Qwen4ExpWeightLoader;
 pub use qwen4_exp::mode as qwen4exp_mode;
 pub use qwen35::Qwen35WeightLoader;
 pub use qwen35_dense::Qwen35DenseWeightLoader;
+pub use ricursive::RicursiveWeightLoader;
 pub use step3p7::Step3p7WeightLoader;
 
 use anyhow::Result;
@@ -268,6 +272,20 @@ pub trait ModelWeightLoader {
         _max_tokens: usize,
     ) -> Result<Option<crate::layers::ngram_embed::NgramEmbedding>> {
         Ok(None)
+    }
+    /// Size per-forward activation state the layers share once the arena's
+    /// `max_tokens` and the decode batch's `max_seqs` are known (Ricursive
+    /// value residuals, Inkling 2's per-row stack and per-sequence tables).
+    /// Default: none.
+    fn attach_layer_buffers(
+        &self,
+        _layers: &mut [Box<dyn TransformerLayer>],
+        _config: &ModelConfig,
+        _gpu: &dyn GpuBackend,
+        _max_tokens: usize,
+        _max_seqs: usize,
+    ) -> Result<()> {
+        Ok(())
     }
     /// Load the final RMSNorm weight used before the LM head.
     ///

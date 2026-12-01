@@ -3,7 +3,7 @@
 //! `build_model` — entry point that wires up the configured loader,
 //! buffers, KV cache, and (optional) DFlash drafter into a `TransformerModel`.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use atlas_core::config::ModelConfig;
 use spark_runtime::buffers::BufferArena;
 use spark_runtime::gpu::GpuBackend;
@@ -23,11 +23,13 @@ use crate::model::TransformerModel;
 use crate::traits::Model;
 use crate::weight_loader::load_dflash_weights;
 
+mod dflash_reserve;
 mod glm;
 mod kv_budget;
 mod kv_carveout;
 mod kv_nvme;
 mod kv_summary;
+mod kv_window;
 
 pub fn build_model(
     mut config: ModelConfig,
@@ -165,8 +167,8 @@ pub fn build_model(
     // readable by them.
     crate::quant_format::ensure_not_exl3(&config, "build_model")?;
 
-    // EXL3: dense linears become BF16 `.weight` tensors here; routed and shared
-    // experts stay packed and are requantized one by one in `quantized_any`.
+    // EXL3: dense linears become BF16 `.weight` tensors here. Routed and
+    // shared experts stay packed Exl3Weight (no NVFP4 requant).
     let mut store = store;
     if config
         .quantization_config
@@ -215,6 +217,44 @@ pub fn build_model(
         && let Some(ref sub) = args.drafter_config.dflash_config
     {
         config.dflash_capture_layers = sub.target_layer_ids.clone();
+        // Inkling 2 drafter taps name visit INPUTS (tap t = what enters visit
+        // t; t = visit count = the final-norm output), for the bundled DSpark
+        // and for DFlash2 drafters alike. Atlas captures after a layer, so tap
+        // t is visit t - 1's output; the drafter applies the final norm to the
+        // last tap itself (`dflash_head/inkling.rs`, `dflash_head/inkling_taps.rs`).
+        let inkling_dflash2 =
+            config.model_type == "inkling2_loop" && args.drafter_config.is_dflash2();
+        if args.drafter_config.is_inkling2_dspark() || inkling_dflash2 {
+            anyhow::ensure!(
+                config.model_type == "inkling2_loop"
+                    && sub
+                        .target_layer_ids
+                        .iter()
+                        .all(|&t| (1..=config.num_hidden_layers).contains(&t))
+                    && (!inkling_dflash2
+                        || sub.target_layer_ids.last() == Some(&config.num_hidden_layers)),
+                "Inkling 2 drafter taps {:?} need an Inkling 2 target of {} visits{}",
+                sub.target_layer_ids,
+                config.num_hidden_layers,
+                if inkling_dflash2 {
+                    ", the last the final-norm output"
+                } else {
+                    ""
+                }
+            );
+            config.dflash_capture_layers = sub.target_layer_ids.iter().map(|&t| t - 1).collect();
+        }
+        // `--draft-model-alt`: one capture covers both drafters' layers.
+        if let Some(alt) = args
+            .alt
+            .as_ref()
+            .and_then(|(_, c)| c.dflash_config.as_ref())
+        {
+            config.dflash_capture_layers = crate::layers::dflash_head::dual::union_layers(
+                &sub.target_layer_ids,
+                &alt.target_layer_ids,
+            );
+        }
         // The window a bidirectional head keeps (`ctx_window_len`): the served
         // one (Lightning admission's, else the caller's) capped at max_seq_len.
         let served = lightning_dspark_policy
@@ -262,6 +302,13 @@ pub fn build_model(
     // find the rest is to guess.
     let free_before_layers = gpu.free_memory().unwrap_or(0);
     let mut layers = loader.load_layers(&store, &config, gpu.as_ref(), &attn_layer_dtypes)?;
+    loader.attach_layer_buffers(
+        &mut layers,
+        &config,
+        gpu.as_ref(),
+        max_batch_tokens,
+        max_batch_size,
+    )?;
     let free_after_layers = gpu.free_memory().unwrap_or(0);
     tracing::info!(
         "Layer construction: {:.2} GB consumed ({:.2} GB free -> {:.2} GB free) \
@@ -686,11 +733,11 @@ pub fn build_model(
         && let Some(ref args) = dflash_args
         && let Some(ref sub) = args.drafter_config.dflash_config
     {
-        let ctx_window: usize = std::env::var("ATLAS_DFLASH_CTX_WINDOW")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(4096);
-        let ctx_capacity = ctx_window.min(max_seq_len);
+        let ctx_capacity = crate::layers::dflash_head::layer_attention::ctx_capacity(
+            args.window_size,
+            &args.drafter_config,
+            max_seq_len,
+        )?;
         if ctx_capacity > 0 && !sub.target_layer_ids.is_empty() {
             let acc_bytes = ctx_capacity
                 .saturating_mul(sub.target_layer_ids.len())
@@ -816,6 +863,135 @@ pub fn build_model(
         inference_reserve
     };
 
+    // The DFlash drafter head is built BEFORE the KV budget below: its paged KV
+    // pools, batch scratch, NVFP4 twins and (DSpine) serial tables then land in
+    // the measured footprint instead of past it. Installed after the model.
+    let mut dflash_head: Option<crate::layers::BlockDiffusionDraftHead> = None;
+    let mut dflash_weights_missing = false;
+    if let Some(ptr) = drafter_balloon
+        && let Err(e) = gpu.free(ptr)
+    {
+        tracing::warn!("drafter balloon free failed: {e}");
+    }
+    if let Some(args) = dflash_args.as_ref().filter(|a| !a.drafter_store.is_empty()) {
+        let target_embed_for_dflash = embed.weight;
+        let target_lm_head_for_dflash = lm_head.weight;
+        let target_lm_head_nvfp4_for_dflash = lm_head_nvfp4;
+        let target_hidden_for_dflash = config.hidden_size;
+        let target_vocab_for_dflash = config.vocab_size;
+        let weights = load_dflash_weights(
+            args.drafter_store,
+            &args.drafter_config,
+            gpu.as_ref(),
+            1, // tp_size for the drafter side: replicated, so always 1
+        )?;
+        match weights {
+            Some(mut weights) => {
+                if let Some(ink) = weights.inkling.as_mut() {
+                    ink.attach_target(&store, config.rms_norm_eps as f32)?;
+                } else if config.model_type == "inkling2_loop" && args.drafter_config.is_dflash2() {
+                    weights.inkling_tap_norm = Some((
+                        store.get("model.llm.norm.weight")?.ptr,
+                        config.rms_norm_eps as f32,
+                    ));
+                }
+                if lightning_dspark_admitted {
+                    anyhow::ensure!(
+                        weights.markov_w1.is_some() && weights.markov_w2.is_some(),
+                        "Lightning DSpark required Markov weights disappeared after load"
+                    );
+                    anyhow::ensure!(
+                        weights
+                            .layers
+                            .iter()
+                            .all(|layer| layer.attention_sink_bias.is_some()),
+                        "Lightning DSpark required attention sink weights disappeared after load"
+                    );
+                }
+                // Lightning admission owns the served SWA window. Generic
+                // DFlash keeps the caller's existing override/default path.
+                let served_window_size = lightning_dspark_policy
+                    .as_ref()
+                    .map(|policy| policy.profile().attention.swa_window)
+                    .or(args.window_size);
+                // Startup-static execution is frozen at head construction:
+                // the admitted Lightning product derives it from the
+                // validated policy toggles; generic DFlash keeps legacy
+                // lenient environment semantics, still parsed exactly once.
+                let mut startup = match lightning_dspark_policy.as_ref() {
+                    Some(policy) => {
+                        DsparkStartupExecution::from_lightning(policy.runtime_toggles())
+                    }
+                    None => DsparkStartupExecution::from_env_lenient(),
+                };
+                // Strict for every head: an unknown value fails the build.
+                startup.diagnostics.first_append = FirstAppend::for_head()?;
+                startup.diagnostics.warm_ctx = crate::layers::dflash_head::WarmCtx::for_head()?;
+                let union = config.dflash_capture_layers.clone();
+                let dual = args.alt.is_some();
+                anyhow::ensure!(
+                    !dual || !lightning_dspark_admitted,
+                    "--draft-model-alt does not pair with the Lightning DSpark product"
+                );
+                let build_head =
+                    |mut weights: crate::weight_loader::DflashWeights,
+                     store: &WeightStore,
+                     startup: DsparkStartupExecution|
+                     -> Result<crate::layers::BlockDiffusionDraftHead> {
+                        // Two drafters: each reads its own layers out of the union
+                        // capture, and runs at its own block size (capped by γ).
+                        let gamma = if dual {
+                            crate::layers::dflash_head::dual::widen_to_union(
+                                &mut weights,
+                                &union,
+                                target_hidden_for_dflash,
+                                store,
+                                gpu.as_ref(),
+                            )?;
+                            Some(args.gamma.map_or(weights.config.block_size(), |g| {
+                                g.min(weights.config.block_size())
+                            }))
+                        } else {
+                            args.gamma
+                        };
+                        crate::layers::BlockDiffusionDraftHead::from_weights(
+                            weights,
+                            target_embed_for_dflash,
+                            target_lm_head_for_dflash,
+                            target_lm_head_nvfp4_for_dflash,
+                            target_hidden_for_dflash,
+                            target_vocab_for_dflash,
+                            gamma,
+                            served_window_size,
+                            gpu.as_ref(),
+                            max_seq_len,
+                            max_batch_size,
+                            &config.model_type,
+                            startup,
+                        )
+                    };
+                let alt_head = match args.alt.as_ref() {
+                    Some((store, alt_config)) => {
+                        let alt_weights = load_dflash_weights(store, alt_config, gpu.as_ref(), 1)?
+                            .context("--draft-model-alt has no DFlash weights (fc.weight)")?;
+                        let mut alt_startup = DsparkStartupExecution::from_env_lenient();
+                        alt_startup.diagnostics.first_append = FirstAppend::for_head()?;
+                        alt_startup.diagnostics.warm_ctx =
+                            crate::layers::dflash_head::WarmCtx::for_head()?;
+                        Some(build_head(alt_weights, store, alt_startup)?)
+                    }
+                    None => None,
+                };
+                let mut head = build_head(weights, args.drafter_store, startup)?;
+                if let Some(alt) = alt_head {
+                    head.set_alt(alt)?;
+                }
+                dflash_head = Some(head);
+            }
+            None => dflash_weights_missing = true,
+        }
+    }
+
     let total_mem = gpu.total_memory()?;
     let actual_free = gpu.free_memory()?;
     let gib = kv_budget::gib;
@@ -830,14 +1006,51 @@ pub fn build_model(
         sparse_index,
         glm_cache_plan.and_then(|p| p.shard()).map(|s| s.world),
     );
+    // Inkling 2's sliding-window layers keep only their window (`kv_window`).
+    let mut window_plan = kv_window::plan(
+        &config,
+        &kv_config,
+        kv_window::Exclusions {
+            high_speed_swap: hss_cache_blocks_per_seq.is_some(),
+            disk_tier: kv_nvme::config_from_env()?.is_some(),
+            multi_rank: comm.as_deref().is_some_and(|c| c.world_size() > 1),
+            glm_plan: glm_cache_plan.is_some() || sparse_index.is_some(),
+        },
+        max_batch_size,
+        max_batch_tokens,
+    );
     // ATLAS_QWEN4EXP_SNAPSHOT_SLOTS / _AUX_MB: the snapshots' host aux
     // (`ssm_snapshot_budget`), 0 by default.
     let snapshot_aux = crate::model::ssm_snapshot_budget::install(
         &ssm_pools.snapshots,
         layers.iter().map(|l| l.aux_bytes_per_token()).sum(),
     );
+    // The drafter's per-sequence context accumulators, taken at request time.
+    let dflash_post_kv = dflash_args.as_ref().map_or(0, |_| {
+        dflash_reserve::bytes(
+            config.dflash_capture_layers.len(),
+            config.hidden_size,
+            max_seq_len,
+            max_batch_size,
+        )
+    });
+    if dflash_post_kv > 0 {
+        tracing::info!(
+            "DFlash context accumulators reserved from the KV \
+             budget: {:.2} GB for {max_batch_size} sequences",
+            dflash_post_kv as f64 / 1e9
+        );
+    }
+    // The NVFP4 LM head's transposed twin, built in `TransformerModel::new`.
+    let lm_twin = crate::model::impl_a1::lm_head_twin_bytes(
+        lm_head_nvfp4.is_some(),
+        config.vocab_size,
+        config.hidden_size,
+    );
     let reserve_net = reserve_net
         + snapshot_aux
+        + dflash_post_kv
+        + lm_twin
         + kv_nvme::host_reserve_bytes(nvme_geometry, ssm_pools.tier_lazy_host_bytes());
     let budget = kv_budget::measure(
         gpu.as_ref(),
@@ -931,9 +1144,14 @@ pub fn build_model(
                     budget.no_room_advice(actual_free),
                 );
             }
-            let n = match joint_glm_plan {
-                Some(plan) => plan.num_blocks_for_budget(kv_budget),
-                None => kv_budget::blocks_with_aux(&kv_config, kv_budget, aux_bytes_per_token)?,
+            let n = match (joint_glm_plan, &mut window_plan) {
+                (Some(plan), _) => plan.num_blocks_for_budget(kv_budget),
+                (None, Some(window)) => {
+                    kv_window::primary_blocks(window, &kv_config, kv_budget, aux_bytes_per_token)?
+                }
+                (None, None) => {
+                    kv_budget::blocks_with_aux(&kv_config, kv_budget, aux_bytes_per_token)?
+                }
             };
             let max_kv_tokens = n * kv_block_size;
             let lazy_bf16_term = if derived_reserve > 0 {
@@ -980,7 +1198,8 @@ pub fn build_model(
         auxiliary_block_bytes: native_block_bytes,
     }
     .with_per_token_aux(aux_bytes_per_token)?;
-    let (blocks, kv_placement) = if hss_cache_blocks_per_seq.is_none() {
+    // The carveout planner lays out full-length pools for every layer.
+    let (blocks, kv_placement) = if hss_cache_blocks_per_seq.is_none() && window_plan.is_none() {
         kv_carveout::extend(gpu.as_ref(), kv_shape, num_kv_blocks)
     } else {
         (num_kv_blocks, Default::default())
@@ -1059,13 +1278,19 @@ pub fn build_model(
     // reports as free (Windows gfx1151: a 102 MB KV pool alloc failed with
     // 12 GB "free"), release the balloon and retry: the pre-balloon behavior.
     let mut balloon = balloon;
-    let mut kv_cache = match glm::new_kv_cache(
-        kv_config.clone(),
-        num_kv_blocks,
-        gpu.as_ref(),
-        glm_cache_plan,
-        kv_placement.clone(),
-    ) {
+    let new_kv_cache = |config, placement| match &window_plan {
+        Some(window) => {
+            PagedKvCache::new_windowed(config, num_kv_blocks, window.clone(), gpu.as_ref())
+        }
+        None => glm::new_kv_cache(
+            config,
+            num_kv_blocks,
+            gpu.as_ref(),
+            glm_cache_plan,
+            placement,
+        ),
+    };
+    let mut kv_cache = match new_kv_cache(kv_config.clone(), kv_placement.clone()) {
         Ok(kv) => kv,
         Err(e) if balloon.is_some() => {
             tracing::warn!(
@@ -1075,13 +1300,7 @@ pub fn build_model(
             if let Some(ptr) = balloon.take() {
                 gpu.free(ptr)?;
             }
-            glm::new_kv_cache(
-                kv_config,
-                num_kv_blocks,
-                gpu.as_ref(),
-                glm_cache_plan,
-                kv_placement,
-            )?
+            new_kv_cache(kv_config, kv_placement)?
         }
         Err(e) => return Err(e),
     };
@@ -1110,13 +1329,8 @@ pub fn build_model(
     // Capture pointers for any post-construction sharing (DFlash drafter
     // shares embed_tokens + lm_head with the target). DenseWeight is Copy
     // so this clones the device pointer cheaply.
-    let target_embed_for_dflash = embed.weight;
-    let target_lm_head_for_dflash = lm_head.weight;
     // NVFP4 lm_head (Copy) shared with the DFlash drafter so its final logits
     // GEMM uses w4a16 instead of a BF16 dense_gemm on NVFP4-packed bytes.
-    let target_lm_head_nvfp4_for_dflash = lm_head_nvfp4;
-    let target_hidden_for_dflash = config.hidden_size;
-    let target_vocab_for_dflash = config.vocab_size;
 
     // The BF16 lm_head is only ever a fallback: every logits producer prefers
     // the NVFP4 head when it exists (impl_a3::lm_head, the lm_head_batched
@@ -1144,6 +1358,10 @@ pub fn build_model(
         if let Err(e) = gpu.free(lm_head.weight) {
             tracing::warn!("lm_head BF16 intermediate free failed: {e}");
         }
+        // The buffer is the store's `lm_head.weight` tensor: without this the
+        // store frees it again at teardown (`cuMemFree lm_head.weight status 1`
+        // on every Ripple-65B shutdown).
+        store.mark_freed_elsewhere(&[lm_head.weight])?;
         crate::weight_map::DenseWeight {
             weight: spark_runtime::gpu::DevicePtr::NULL,
         }
@@ -1293,123 +1511,54 @@ pub fn build_model(
     // first makes that precondition observable instead of bypassable.
     model.set_lora_weights(lora_weights)?;
 
-    // Free the drafter balloon: the drafter's pools, fused weights and NVFP4
-    // staging now allocate into its pristine region — not the shredded tail.
-    if let Some(ptr) = drafter_balloon
-        && let Err(e) = model.gpu_backend().free(ptr)
-    {
-        tracing::warn!("drafter balloon free failed: {e}");
-    }
-
     // A worker rank carries the drafter config only; the head proposes.
-    if let Some(args) = dflash_args.filter(|a| !a.drafter_store.is_empty()) {
-        let weights = load_dflash_weights(
-            args.drafter_store,
-            &args.drafter_config,
-            model.gpu_backend(),
-            1, // tp_size for the drafter side: replicated, so always 1
-        )?;
-        match weights {
-            Some(weights) => {
-                if lightning_dspark_admitted {
-                    anyhow::ensure!(
-                        weights.markov_w1.is_some() && weights.markov_w2.is_some(),
-                        "Lightning DSpark required Markov weights disappeared after load"
-                    );
-                    anyhow::ensure!(
-                        weights
-                            .layers
-                            .iter()
-                            .all(|layer| layer.attention_sink_bias.is_some()),
-                        "Lightning DSpark required attention sink weights disappeared after load"
-                    );
-                }
-                // Lightning admission owns the served SWA window. Generic
-                // DFlash keeps the caller's existing override/default path.
-                let served_window_size = lightning_dspark_policy
-                    .as_ref()
-                    .map(|policy| policy.profile().attention.swa_window)
-                    .or(args.window_size);
-                // Startup-static execution is frozen at head construction:
-                // the admitted Lightning product derives it from the
-                // validated policy toggles; generic DFlash keeps legacy
-                // lenient environment semantics, still parsed exactly once.
-                let mut startup = match lightning_dspark_policy.as_ref() {
-                    Some(policy) => {
-                        DsparkStartupExecution::from_lightning(policy.runtime_toggles())
-                    }
-                    None => DsparkStartupExecution::from_env_lenient(),
-                };
-                // Strict for every head: an unknown value fails the build.
-                startup.diagnostics.first_append = FirstAppend::for_head()?;
-                startup.diagnostics.warm_ctx = crate::layers::dflash_head::WarmCtx::for_head()?;
-                let mut head = crate::layers::BlockDiffusionDraftHead::from_weights(
-                    weights,
-                    target_embed_for_dflash,
-                    target_lm_head_for_dflash,
-                    target_lm_head_nvfp4_for_dflash,
-                    target_hidden_for_dflash,
-                    target_vocab_for_dflash,
-                    args.gamma,
-                    served_window_size,
-                    model.gpu_backend(),
-                    max_seq_len,
-                    max_batch_size,
-                    &model.config_ref().model_type,
-                    startup,
-                )?;
-                // ATLAS_GLM_DRAFT_TP: on the TP2 pair or the TP4 chain every
-                // rank holds the drafter and computes its share of a propose;
-                // a worker's copy serves its share and proposes nothing.
-                let (rank, ranks, split_ranks) = {
-                    let c = model.config_ref();
-                    (c.ep_rank, c.ep_world_size, crate::layers::moe::glm_tp_ep(c))
-                };
-                let split = crate::layers::dflash_head::rank_split::requested()?
-                    .filter(|_| split_ranks && !lightning_dspark_admitted);
-                if let Some(parts) = split {
-                    let batch = crate::layers::dflash_head::rank_split::batch_requested()?;
-                    let ctx = crate::layers::dflash_head::rank_split::ctx_requested()?;
-                    let topk = crate::layers::dflash_head::rank_split::topk_requested()?;
-                    head.enable_rank_split(parts, batch, ctx, topk, ranks, model.gpu_backend())?;
-                }
-                if rank != 0 {
-                    anyhow::ensure!(
-                        split.is_some(),
-                        "rank {rank} loaded a drafter it cannot use: ATLAS_GLM_DRAFT_TP \
-                         needs the generic DFlash drafter on the TP2 pair or the TP4 chain"
-                    );
-                    model.set_draft_assist(std::sync::Arc::new(head));
-                    tracing::info!(
-                        "DFlash drafter installed on rank {rank} to serve split proposes"
-                    );
-                } else {
-                    match lightning_dspark_policy {
-                        Some(policy) => model
-                            .set_lightning_dspark_proposer(std::sync::Arc::new(head), policy)?,
-                        None => model.set_dflash_proposer(std::sync::Arc::new(head)),
-                    }
-                    tracing::info!(
-                        "{} drafter installed as the active proposer",
-                        if lightning_dspark_admitted {
-                            "Lightning DSpark"
-                        } else {
-                            "DFlash"
-                        }
-                    );
-                }
-            }
-            None if lightning_dspark_admitted => {
-                anyhow::bail!(
-                    "Lightning DSpark admission passed but required drafter weights were not loaded"
-                );
-            }
-            None => {
-                tracing::warn!(
-                    "Generic DFlash drafter store had no fc.weight — proposer not installed"
-                );
-            }
+    if let Some(mut head) = dflash_head {
+        // ATLAS_GLM_DRAFT_TP: on the TP2 pair or the TP4 chain every
+        // rank holds the drafter and computes its share of a propose;
+        // a worker's copy serves its share and proposes nothing.
+        let (rank, ranks, split_ranks) = {
+            let c = model.config_ref();
+            (c.ep_rank, c.ep_world_size, crate::layers::moe::glm_tp_ep(c))
+        };
+        let split = crate::layers::dflash_head::rank_split::requested()?
+            .filter(|_| split_ranks && !lightning_dspark_admitted);
+        if let Some(parts) = split {
+            let batch = crate::layers::dflash_head::rank_split::batch_requested()?;
+            let ctx = crate::layers::dflash_head::rank_split::ctx_requested()?;
+            let topk = crate::layers::dflash_head::rank_split::topk_requested()?;
+            head.enable_rank_split(parts, batch, ctx, topk, ranks, model.gpu_backend())?;
         }
+        if rank != 0 {
+            anyhow::ensure!(
+                split.is_some(),
+                "rank {rank} loaded a drafter it cannot use: ATLAS_GLM_DRAFT_TP \
+                 needs the generic DFlash drafter on the TP2 pair or the TP4 chain"
+            );
+            model.set_draft_assist(std::sync::Arc::new(head));
+            tracing::info!("DFlash drafter installed on rank {rank} to serve split proposes");
+        } else {
+            match lightning_dspark_policy {
+                Some(policy) => {
+                    model.set_lightning_dspark_proposer(std::sync::Arc::new(head), policy)?
+                }
+                None => model.set_dflash_proposer(std::sync::Arc::new(head)),
+            }
+            tracing::info!(
+                "{} drafter installed as the active proposer",
+                if lightning_dspark_admitted {
+                    "Lightning DSpark"
+                } else {
+                    "DFlash"
+                }
+            );
+        }
+    } else if dflash_weights_missing {
+        if lightning_dspark_admitted {
+            anyhow::bail!(
+                "Lightning DSpark admission passed but required drafter weights were not loaded"
+            );
+        }
+        tracing::warn!("Generic DFlash drafter store had no fc.weight — proposer not installed");
     }
 
     if let Some(ngram) = ngram_embed {

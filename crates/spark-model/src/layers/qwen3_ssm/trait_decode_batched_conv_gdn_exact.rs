@@ -154,15 +154,44 @@ impl Qwen3SsmLayer {
         // conv-state snapshots written inline — requires the pool-contiguous
         // intermediate layout it writes to (always true for ssm_pool slots;
         // CHECKED, and constant for a given slot ⇒ graph-stable).
-        let conv_inter_base = ssm_state.conv_state_intermediates[0];
+        let conv_inter_base = ssm_state
+            .conv_state_intermediates
+            .first()
+            .copied()
+            .unwrap_or(DevicePtr::NULL);
         let fused_conv = use_f32_conv
             && self.gdn_verify_fused_conv_kn_f32_k.0 != 0
+            && ssm_state.conv_state_intermediates.len() >= num_tokens
             && ssm_state
                 .conv_state_intermediates
                 .iter()
                 .take(num_tokens)
                 .enumerate()
                 .all(|(t, p)| p.0 == conv_inter_base.0 + (t * conv_bytes) as u64);
+
+        // ATLAS_QWEN38_VERIFY_FUSE: the whole chain below (four-kernel FP32
+        // arm) as one launch, the same bytes (`qwen35_gdn_verify_tree`).
+        if use_f32_conv
+            && use_f32_gdn
+            && !fused_gdn_norm
+            && self.exact_rows_fused(ssm_state, ctx, args)?
+        {
+            return Ok(());
+        }
+        // A deferred step (ATLAS_QWEN38_VERIFY_DEFER, marked before the
+        // forward) has no other arm: its commit replays the staged rows.
+        anyhow::ensure!(
+            !ssm_state.gdn_commit_pending,
+            "deferred GDN verify: the fused exact rows could not run"
+        );
+        // A tree verify's rows continue their parents' states, which only
+        // the fused launch above does; the per-row chain below would run
+        // them as a chain.
+        anyhow::ensure!(
+            crate::speculative::draft_tree::current().is_none(),
+            "tree verify: the GDN layer cannot run the fused exact rows \
+             (ATLAS_QWEN38_VERIFY_FUSE, the FP32 four-kernel arm, contiguous slots)"
+        );
 
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
@@ -365,59 +394,98 @@ impl Qwen3SsmLayer {
 
         Ok(())
     }
+
+    /// The exact chain's conv, recurrence, gated norm and rollback slots of
+    /// all `num_tokens` rows as one `qwen35_gdn_verify_tree` launch
+    /// (`ATLAS_QWEN38_VERIFY_FUSE=1`): a chain, or the rows of the tree
+    /// verify in flight (`draft_tree::current`, its parent table). Needs the
+    /// rollback slots laid out contiguously (the ssm pool's are). Returns
+    /// whether it launched; on `false` nothing was launched.
+    fn exact_rows_fused(
+        &self,
+        ssm_state: &mut SsmLayerState,
+        ctx: &ForwardContext,
+        args: &ConvGdnArgs,
+    ) -> Result<bool> {
+        let ConvGdnArgs {
+            num_tokens,
+            deinterleaved,
+            gates_buf,
+            normed_out,
+            h_bytes,
+            conv_bytes,
+            qkvz_size,
+            d_conv,
+            nk,
+            nv,
+            kd,
+            vd,
+            stream,
+            ..
+        } = *args;
+        let slots = num_tokens - 1;
+        let contiguous = |v: &[DevicePtr], stride: usize| {
+            v.len() >= slots
+                && v.iter()
+                    .take(slots)
+                    .enumerate()
+                    .all(|(t, p)| p.0 == v[0].0 + (t * stride) as u64)
+        };
+        let tree = crate::speculative::draft_tree::current();
+        // A deferred chain writes and reads no slot (only a tree's branch
+        // parents keep their H), so it needs none of them.
+        let slotless = ssm_state.gdn_commit_pending && tree.is_none();
+        if !slotless
+            && (!contiguous(&ssm_state.h_state_intermediates, h_bytes)
+                || !contiguous(&ssm_state.conv_state_intermediates, conv_bytes))
+        {
+            return Ok(false);
+        }
+        let first = |v: &[DevicePtr]| v.first().copied().unwrap_or(DevicePtr::NULL);
+        let deferred = ssm_state.gdn_commit_pending;
+        let b = ops::qwen38_decode_fuse::GdnVerifyTree {
+            h_state: ssm_state.h_state,
+            conv_state: ssm_state.conv_state,
+            h_snap: first(&ssm_state.h_state_intermediates),
+            h_snap_bytes: h_bytes,
+            conv_snap: first(&ssm_state.conv_state_intermediates),
+            conv_snap_bytes: conv_bytes,
+            parent: tree.map_or(DevicePtr::NULL, |t| t.parents),
+            qkvz: deinterleaved,
+            qkvz_stride: qkvz_size as u32,
+            conv_w: self.ssm.conv1d.weight,
+            gates: gates_buf,
+            norm_w: self.ssm.norm.weight,
+            out: normed_out,
+            rows: num_tokens as u32,
+        };
+        let eps = ctx.config.rms_norm_eps as f32;
+        let (nk, nv, kd, vd, d_conv) = (nk as u32, nv as u32, kd as u32, vd as u32, d_conv as u32);
+        if deferred {
+            return ops::qwen38_decode_fuse::gdn_verify_tree_defer(
+                ctx.gpu,
+                &b,
+                ssm_state.gdn_commit_qkv,
+                ssm_state.gdn_commit_gb,
+                nk,
+                nv,
+                kd,
+                vd,
+                d_conv,
+                1e-6,
+                eps,
+                stream,
+            );
+        }
+        ops::qwen38_decode_fuse::gdn_verify_tree(
+            ctx.gpu, &b, nk, nv, kd, vd, d_conv, 1e-6, eps, stream,
+        )
+    }
 }
+
+#[path = "trait_decode_batched_conv_gdn_exact_defer.rs"]
+mod defer;
 
 #[cfg(test)]
-mod tests {
-    use super::exact_row;
-
-    // Real 27B GDN shapes: nk=16, nv=48, kd=vd=128, d_conv=4.
-    const QKVZ: usize = 16384; // conv_dim + value_dim
-    const CONV_DIM: usize = 10240; // 2*2048 + 6144
-    const VALUE_DIM: usize = 6144; // 48*128
-    const NV: usize = 48;
-
-    /// POSITIVE: token offsets stride by the ROW sizes of each buffer — qkvz
-    /// rows in `deinterleaved`/`ssm_conv_out_f32`, value_dim rows in the
-    /// normed output, 2*nv FP32 in gates — on the real 27B shapes.
-    #[test]
-    fn exact_row_strides_match_27b_shapes() {
-        let r2 = exact_row(2, 4, QKVZ, CONV_DIM, VALUE_DIM, NV);
-        assert_eq!(r2.qkv_in, 2 * QKVZ * 2, "deinterleaved rows are qkvz BF16");
-        assert_eq!(r2.conv_out_f32, 2 * QKVZ * 4, "f32 conv rows are qkvz FP32");
-        assert_eq!(
-            r2.gdn_out_f32,
-            2 * QKVZ * 4 + CONV_DIM * 4,
-            "f32 gdn scratch is the conv row's Z-region tail"
-        );
-        assert_eq!(r2.z, 2 * QKVZ * 2 + CONV_DIM * 2, "Z sits after [Q|K|V]");
-        assert_eq!(r2.gate, 2 * NV * 2 * 4, "gates rows are [gate|beta] FP32");
-        assert_eq!(r2.beta, r2.gate + NV * 4);
-        assert_eq!(
-            r2.normed_out,
-            2 * VALUE_DIM * 2,
-            "normed rows are value_dim BF16"
-        );
-        // The FP32 GDN scratch must fit inside the row's tail: exactly
-        // value_dim FP32 elements between conv_dim and qkvz_size.
-        assert_eq!(QKVZ - CONV_DIM, VALUE_DIM);
-    }
-
-    /// POSITIVE + NEGATIVE: rollback intermediates are written for tokens
-    /// 0..K-2 and NOT for K-1 (no reader exists for that index — writing it
-    /// is the dead d2d the K=4 arm removed; skipping earlier ones would break
-    /// rollback).
-    #[test]
-    fn exact_row_snapshot_skips_only_last_token() {
-        for k in 2..=8usize {
-            for t in 0..k {
-                let row = exact_row(t, k, QKVZ, CONV_DIM, VALUE_DIM, NV);
-                assert_eq!(
-                    row.snapshot,
-                    t + 1 < k,
-                    "snapshot policy wrong at t={t}, k={k}"
-                );
-            }
-        }
-    }
-}
+#[path = "trait_decode_batched_conv_gdn_exact_tests.rs"]
+mod tests;

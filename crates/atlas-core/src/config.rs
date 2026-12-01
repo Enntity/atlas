@@ -122,6 +122,11 @@ pub struct ModelConfig {
     /// because Nemotron-H (and some other models) set it to `null` in JSON.
     #[serde(default, deserialize_with = "nullable_u32")]
     pub sliding_window: u32,
+    /// Layers that use `sliding_window`, for parsers that label every layer
+    /// `FullAttention` because the forward paths only batch that type
+    /// (Ricursive). Empty everywhere else.
+    #[serde(skip)]
+    pub sliding_attention_layers: Vec<usize>,
 
     // ── Position embeddings ──
     #[serde(default)]
@@ -422,6 +427,12 @@ pub struct ModelConfig {
     /// correct on-disk loader without guessing from tensor names.
     #[serde(skip)]
     pub quantization_config: Option<QuantizationConfig>,
+
+    /// Inkling 2 loop/attention numbers with no shared field (`inkling2_loop`
+    /// only). `num_hidden_layers` counts unrolled visits; this holds the
+    /// physical layout behind them.
+    #[serde(skip)]
+    pub inkling2: Option<Inkling2Config>,
 
     // ── Architecture flags (set by parse_config, not from JSON) ──
     /// Whether Q projection includes an output gate (Q+Gate interleaved, 2x q_dim).
@@ -824,13 +835,15 @@ pub use gguf::{GgufConfigInputs, GgufMeta, config_from_gguf};
 pub use ngram::{NgramDims, ngram_ids, shift_right_ignore_eos, shift_right_ignore_eos_fill};
 pub use ngram_qwen4exp::Qwen4ExpNgram;
 pub use parsers::{
-    Exl3QuantConfig, PEFT_SUPPORTED_TARGET_MODULES, PeftAdapterConfig, parse_mistral_params,
-    parse_peft_adapter_config, parse_quantization_config,
+    Exl3QuantConfig, Inkling2Config, PEFT_SUPPORTED_TARGET_MODULES, PeftAdapterConfig,
+    RICURSIVE_FFN_CLAMP, parse_mistral_params, parse_peft_adapter_config,
+    parse_quantization_config,
 };
+pub use parsers::{INKLING2_IMAGE_TOKEN, INKLING2_IMAGE_TOKEN_ID};
 pub(crate) use parsers::{
     parse_deepseek_v4, parse_gemma4_params, parse_glm5_next, parse_glm5_vision_config,
-    parse_laguna, parse_longcat_ngram, parse_minimax_m2, parse_qwen4_exp, parse_step3p7,
-    parse_vision_config,
+    parse_inkling2_loop, parse_laguna, parse_longcat_ngram, parse_minimax_m2, parse_qwen4_exp,
+    parse_ricursive, parse_step3p7, parse_vision_config,
 };
 pub use vision::{OmniVisionConfig, PixelBounds, VisionConfig, VisionTokenBudgets};
 

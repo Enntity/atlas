@@ -59,6 +59,7 @@ mod dspark_generation_tests;
 pub(crate) mod dspark_pool;
 #[cfg(test)]
 mod dspark_pool_tests;
+pub mod exact_verify;
 mod final_norm;
 pub(crate) mod impl_a1;
 pub(crate) mod impl_a1_init;
@@ -81,6 +82,7 @@ mod impl_ngram;
 pub mod kv_admission;
 pub(crate) mod kv_lookahead;
 mod kv_nvme;
+pub(crate) mod kv_window;
 pub(crate) mod mtp_carry;
 mod native_mtp_prefix;
 pub(crate) mod pinned_pack;

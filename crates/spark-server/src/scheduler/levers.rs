@@ -62,6 +62,15 @@ pub struct SchedLevers {
     /// DFlash verify, the verified positions are greedy: the request's
     /// temperature, top_p/top_k/min_p and penalties do not apply there.
     pub glm_strict_spec: bool,
+    /// `ATLAS_STRICT_SPEC=1`: strict structured-output sequences keep
+    /// speculation on any verify whose logits reach the host pick pipeline —
+    /// every verify row is grammar-masked at its own position there, the same
+    /// per-position masks `strict_spec` builds for the GLM split head. Off:
+    /// they decode serially. Unlike the GLM arm this is not tied to the DFlash
+    /// lane, sampled verifies keep the request's sampling parameters, and on
+    /// the MTP lane such sequences share the batched verify
+    /// (`strict_spec::rides_batch`). N-gram and self-spec take no grammar.
+    pub strict_spec: bool,
     /// Mean accepted drafts below which adaptive speculation suspends.
     pub dflash_adaptive_min: f32,
     /// Serially-decoded tokens between adaptive re-probes.
@@ -181,6 +190,7 @@ impl SchedLevers {
             // spelling as a compatibility alias for existing deployments.
             dflash_spec_think: opt_in("ATLAS_MTP_SPEC_THINK") || opt_in("ATLAS_DFLASH_SPEC_THINK"),
             glm_strict_spec: opt_in("ATLAS_GLM_STRICT_SPEC"),
+            strict_spec: opt_in("ATLAS_STRICT_SPEC"),
             dflash_adaptive_min: num("ATLAS_DFLASH_ADAPTIVE_MIN", 2.0),
             dflash_adaptive_reprobe: num("ATLAS_DFLASH_ADAPTIVE_REPROBE", 256),
             dflash_resume_guard: num("ATLAS_DFLASH_RESUME_GUARD", 0),
@@ -212,6 +222,14 @@ impl SchedLevers {
         }
     }
 
+    /// The levers this model's MODEL.toml `[behavior]` turns on: `spec_think`
+    /// is the `ATLAS_MTP_SPEC_THINK` opt-in for a model whose reasoning always
+    /// speculated. Never turns a lever off.
+    pub fn with_behavior(mut self, b: &atlas_kernels::ModelBehavior) -> Self {
+        self.dflash_spec_think |= b.spec_think;
+        self
+    }
+
     /// Every opt-in off and every opt-out on — what a build with no `ATLAS_*`
     /// set resolves to. Tests use this instead of mutating the environment.
     pub fn defaults() -> Self {
@@ -232,6 +250,7 @@ impl SchedLevers {
             dflash_unified_ctx: false,
             dflash_spec_think: false,
             glm_strict_spec: false,
+            strict_spec: false,
             dflash_adaptive_min: 2.0,
             dflash_adaptive_reprobe: 256,
             dflash_resume_guard: 0,
@@ -319,6 +338,27 @@ mod tests {
         assert!(!d.mtp_dynamic_depth);
         assert!(!d.prefill_srpt && !d.prefill_queue_first_chunk);
         assert!(!d.qwen_copy_drafts);
+    }
+
+    #[test]
+    fn a_model_that_speculates_its_reasoning_opts_in_to_spec_think() {
+        let b = atlas_kernels::ModelBehavior {
+            spec_think: true,
+            ..Default::default()
+        };
+        assert!(SchedLevers::defaults().with_behavior(&b).dflash_spec_think);
+        // Every other model: the environment decides, as before.
+        let plain = atlas_kernels::ModelBehavior::default();
+        assert!(
+            !SchedLevers::defaults()
+                .with_behavior(&plain)
+                .dflash_spec_think
+        );
+        let env_on = SchedLevers {
+            dflash_spec_think: true,
+            ..SchedLevers::defaults()
+        };
+        assert!(env_on.with_behavior(&plain).dflash_spec_think);
     }
 
     #[test]

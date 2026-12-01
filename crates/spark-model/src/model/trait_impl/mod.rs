@@ -64,6 +64,8 @@ pub(in crate::model) mod verify_e2;
 mod verify_fused;
 mod verify_layer_trace;
 pub(in crate::model) mod verify_rows;
+mod verify_tree;
+mod verify_tree_check;
 
 impl Model for TransformerModel {
     fn verify_logits_argmax_only(&self) -> bool {
@@ -315,6 +317,25 @@ impl Model for TransformerModel {
         stream: u64,
     ) -> Result<Vec<DevicePtr>> {
         self.prefill_batch_chunk_rows(streams, stream, 0)
+    }
+    fn score_requests(
+        &self,
+        reqs: &[crate::traits::ScoreInput<'_>],
+        stream: u64,
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        self.score_requests_impl(reqs, stream)
+    }
+    fn score_capacity(&self) -> (usize, usize) {
+        self.score_capacity_impl()
+    }
+    fn score_pack(
+        &self,
+        tokens: &[u32],
+        prefix_bidir: bool,
+        limit: usize,
+        stream: u64,
+    ) -> Result<crate::traits::ScorePackInfo> {
+        self.score_pack_impl(tokens, prefix_bidir, limit, stream)
     }
     fn supports_prefill_multi(&self) -> bool {
         self.prefill_multi_supported()
@@ -591,16 +612,22 @@ impl Model for TransformerModel {
         if let Some(depth) = self.levers.qwen4exp_mtp_depth {
             return Some(depth);
         }
-        self.layers
+        let layers = self
+            .layers
             .iter()
             .filter_map(|l| l.verify_max_drafts())
-            .min()
+            .min();
+        // ATLAS_EXACT_VERIFY: at most the widest exact verify (`exact_verify.rs`).
+        super::exact_verify::max_drafts(&self.levers, self.dflash_drafter(), layers)
     }
     fn verify_bit_exact(&self) -> bool {
-        self.levers.qwen4exp_exact_verify
+        super::exact_verify::verify_bit_exact(&self.levers)
     }
     fn batch_verify_bit_exact(&self) -> bool {
+        // qwen4_exp's exact batching lane, or qwen3_5's batch lever
+        // (`exact_verify.rs`, "Several sequences").
         self.levers.qwen4exp_exact_verify && self.levers.qwen4exp_batch_fast
+            || self.levers.dense_batch_exact
     }
     fn has_proposer(&self) -> bool {
         self.has_proposer_dispatch()
@@ -620,7 +647,7 @@ impl Model for TransformerModel {
         self.decode_marconi_checkpoint_dispatch(seq)
     }
     fn free_sequence(&self, seq: &mut SequenceState) -> Result<()> {
-        self.free_sequence_dispatch(seq)
+        self.free_sequence_dispatch(seq, true)
     }
     fn decode_verify_graphed(
         &self,
@@ -803,6 +830,42 @@ impl Model for TransformerModel {
             None => 2,
         }
     }
+    fn mtp_group_begin(&self, members: usize, drafts: usize) -> bool {
+        self.proposer
+            .as_ref()
+            .is_some_and(|p| p.group_begin(members, drafts))
+    }
+    fn mtp_group_finish(&self) -> Result<Vec<Vec<u32>>> {
+        match &self.proposer {
+            Some(p) => p.group_finish(self.gpu.as_ref(), self.gpu.default_stream()),
+            None => Ok(Vec::new()),
+        }
+    }
+    fn dflash_tree_supported(&self) -> bool {
+        self.dflash_tree_supported_impl()
+    }
+    fn dflash_draft_tree(
+        &self,
+        rows: usize,
+    ) -> Result<Option<crate::speculative::draft_tree::DraftTree>> {
+        match &self.proposer {
+            Some(p) => p.draft_tree(self.gpu.as_ref(), rows),
+            None => Ok(None),
+        }
+    }
+    fn decode_verify_dflash_tree(
+        &self,
+        tree: &crate::speculative::draft_tree::DraftTree,
+        seq: &mut SequenceState,
+    ) -> Result<Vec<u32>> {
+        self.decode_verify_dflash_tree_impl(tree, seq)
+    }
+    fn dflash_tree_gather_rows(&self, rows: &[usize]) -> Result<()> {
+        self.dflash_tree_gather_rows_impl(rows)
+    }
+    fn commit_dflash_tree(&self, seq: &mut SequenceState, path: &[usize]) -> Result<()> {
+        self.commit_dflash_tree_impl(seq, path)
+    }
     fn decode_verify_graphed_kgamma(
         &self,
         tokens: &[u32],
@@ -813,8 +876,20 @@ impl Model for TransformerModel {
         // were staged for (`glm_verify_masks`).
         let allow = self.take_verify_row_masks(tokens.len())?;
         self.ssm_pool.require_verify_rollback_supported()?;
+        // ATLAS_EXACT_VERIFY_CHECK (qwen3_5): serial reference rows first,
+        // compared after the forward (`exact_verify_check.rs`); masked rows
+        // are not serial decode's, so a masked verify is not checked.
+        let serial = match allow {
+            None => self.kgamma_serial_rows(tokens, seq)?,
+            Some(_) => None,
+        };
+        let seq_len = seq.seq_len;
         self.mark_gdn_deferred_commit(seq, tokens.len())?;
-        self.decode_verify_graphed_kgamma_dispatch(tokens, seq, _stream, allow)
+        let rows = self.decode_verify_graphed_kgamma_dispatch(tokens, seq, _stream, allow)?;
+        if let Some(serial) = serial {
+            self.exact_verify_compare(serial, seq_len)?;
+        }
+        Ok(rows)
     }
     fn decode_and_verify_fused(
         &self,
@@ -1236,8 +1311,9 @@ impl Model for TransformerModel {
         self.restore_sequence_state_dispatch(seq, num_blocks, reader)
     }
     fn swap_resumable(&self) -> bool {
-        // The spill image holds no GLM semantic-index pools or tails.
-        self.kv_cache.lock().sparse_index_config().is_none()
+        // The spill image holds no GLM semantic-index pools or tails, nor
+        // window-bounded rows.
+        self.kv_cache.lock().sparse_index_config().is_none() && !self.kv_window.is_active()
     }
     fn num_free_blocks(&self) -> usize {
         self.num_free_blocks_dispatch()
@@ -1247,6 +1323,9 @@ impl Model for TransformerModel {
     }
     fn reclaim_prefix_blocks(&self, num_blocks: usize) -> usize {
         self.reclaim_prefix_blocks_dispatch(num_blocks)
+    }
+    fn cached_prefix_blocks(&self, tokens: &[u32], adapter_slot: i32) -> usize {
+        self.cached_prefix_blocks_dispatch(tokens, adapter_slot)
     }
     fn start_checkpoint_async(&self, seq: &mut SequenceState) -> Result<()> {
         self.gdn_fuse_flush_all()?;
@@ -1370,6 +1449,8 @@ impl TransformerModel {
         stream: u64,
         out: &mut Vec<(u32, Vec<u8>)>,
     ) -> Result<()> {
+        // every prefix snapshot collects here: pin the window it resumes from
+        self.kv_window.queue_pin(seq);
         aux_reuse::collect_aux_reuse_into(out, self.layers.len(), |i, buf| {
             self.layers[i as usize].snapshot_aux_into(
                 seq.layer_states[i as usize].as_ref(),

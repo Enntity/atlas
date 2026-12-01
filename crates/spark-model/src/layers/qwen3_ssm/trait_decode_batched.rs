@@ -367,12 +367,10 @@ impl Qwen3SsmLayer {
                     stream,
                 )?;
             } else {
-                ops::w8a16_gemm(
-                    ctx.gpu,
-                    self.w8a16_gemm_k,
+                self.ssm_fp8_gemm(
+                    ctx,
                     normed,
-                    fp8.weight,
-                    fp8.row_scale,
+                    fp8,
                     proj_dst,
                     k,
                     qkvz_size as u32,
@@ -806,8 +804,10 @@ impl Qwen3SsmLayer {
                 // out-of-bounds panic instead of an actionable error (see #bugs
                 // m0t0chan EP=2 2026-04-05). Most-common cause: EP=2 worker started
                 // without `--speculative --mtp-quantization` to mirror the head.
-                if ssm_state.h_state_intermediates.len() + 1 < num_tokens
-                    || ssm_state.conv_state_intermediates.len() < num_tokens
+                // A deferred step (`gdn_commit_pending`) stores no snapshots.
+                if !ssm_state.gdn_commit_pending
+                    && (ssm_state.h_state_intermediates.len() + 1 < num_tokens
+                        || ssm_state.conv_state_intermediates.len() < num_tokens)
                 {
                     anyhow::bail!(
                         "SSM MTP intermediate buffers not allocated (need K-1 h + K conv; \
@@ -936,8 +936,9 @@ impl Qwen3SsmLayer {
                                 .as_any_mut()
                                 .downcast_mut::<SsmLayerState>()
                                 .ok_or_else(|| anyhow::anyhow!("Expected SsmLayerState"))?;
-                            if ssm_state.h_state_intermediates.len() + 1 < kk
-                                || ssm_state.conv_state_intermediates.len() < kk
+                            if !ssm_state.gdn_commit_pending
+                                && (ssm_state.h_state_intermediates.len() + 1 < kk
+                                    || ssm_state.conv_state_intermediates.len() < kk)
                             {
                                 anyhow::bail!(
                                     "SSM MTP intermediate buffers not allocated for batched \
@@ -1248,12 +1249,10 @@ impl Qwen3SsmLayer {
                     stream,
                 )?;
             } else {
-                ops::w8a16_gemm(
-                    ctx.gpu,
-                    self.w8a16_gemm_k,
+                self.ssm_fp8_gemm(
+                    ctx,
                     normed_out_buf,
-                    fp8.weight,
-                    fp8.row_scale,
+                    fp8,
                     out_proj_buf,
                     k,
                     h as u32,
@@ -1460,7 +1459,7 @@ impl Qwen3SsmLayer {
                 (2 * h) as u32,
                 stream,
             )?;
-        } else if (4..=8).contains(&num_tokens)
+        } else if ((4..=8).contains(&num_tokens) || ctx.levers.dense_exact_rows(num_tokens))
             && self
                 .ffn
                 .try_forward_km(normed2_base, num_tokens as u32, ctx, stream)
@@ -1468,8 +1467,9 @@ impl Qwen3SsmLayer {
                 .unwrap_or(false)
         {
             // K=4..8 verify FFN via batched GEMV (batch4 M<=4, batch8
-            // M=5..8): one weight read per projection for all rows at
-            // near-peak stream bandwidth. nsys (2026-07-18): the
+            // M=5..8; under ATLAS_EXACT_VERIFY beside a DFlash drafter the
+            // K=γ rows to 16 too, row-exact): one weight read per projection
+            // for all rows at near-peak stream bandwidth. nsys (2026-07-18): the
             // forward_prefill MMQ arm below cost 54.8 ms/verify-step across
             // the 64-layer dense FFN stack at M=4 vs the ~31 ms
             // weight-traffic floor this path hits. Falls through to

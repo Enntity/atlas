@@ -1463,3 +1463,164 @@ void w4a16_gemm_t_m128_f16a(const __nv_bfloat16* __restrict__ A, const unsigned 
     unsigned int M, unsigned int N, unsigned int K) {
     w4a16_m128_f16_body<true>((const unsigned short*)A, B_packed, B_scale, scale2, C, M, N, K);
 }
+
+// ═══════════════════════════════════════════════════════════════════
+// w4a16_gemm_t_m32_f16a_n{128,64} — 32-row twin of w4a16_gemm_t_m128_f16a for
+// small M (the DFlash / MTP verify widths, M <= 32).
+//
+// m128_f16a's CTA covers 128 rows (4 warps x 16 rows x two 64-row halves), so
+// at Ripple's M = 17 verify six of its eight 16-row WMMA tiles multiply zero
+// rows, and the kernel runs at ~74 GB/s. This twin keeps the same A staging
+// (bf16 -> f16 in LDS), the same exact NVFP4 -> f16 dequant and the same K loop,
+// but the CTA covers 32 rows and the 4 warps split N instead of M (warp w owns
+// n-blocks [w*NBW, (w+1)*NBW) of the tile, both 16-row tiles). Every 16x16
+// output tile sees the same WMMA operands in the same (k_base, h) order, so it
+// is BIT-IDENTICAL to m128_f16a. NT = 64 halves the N tile for narrow N (more
+// CTAs on N = 5120). gfx1151 kbench 43302086666 (0 differing outputs at every
+// shape), m128_f16a -> m32:
+//   Ripple M=17 gate/up 40960x5120  1589 -> 686 us (NT 128)
+//   Ripple M=17 q|gate  20480x5120   797 -> 324 us (NT 128)
+//   Ripple M=17 down    5120x40960  1563 -> 1231 us (NT 64)
+//   Ripple M=17 o       5120x10240   395 -> 317 us (NT 64)
+//
+// KS (deep K): each barrier interval stages KS consecutive 32-K steps (KS x the
+// LDS, KS B loads in flight per thread) and then runs their computes in
+// ascending k, so every tile still sees the same WMMA operands in the same
+// order (bit-identical). The n64 kernel serves the narrow, long-K shapes
+// (Ripple down 5120x40960, o, fc), where 80 CTAs walking K one step per two
+// barriers are latency-bound at ~100 GB/s; KS = 4 there, gfx1151 kbench
+// 43410492618 (0 differing outputs): down M17 1151 -> 821 us, o 290 -> 205,
+// fc M16 718 -> 506, down M9 1143 -> 797. The wide n128 shapes are bandwidth-
+// bound already and lose occupancy to the bigger LDS (gate/up 647 -> 921 at
+// KS 4), so n128 keeps KS = 1.
+// Grid: (ceil(N/NT), ceil(M/32), 1)   Block: (128, 1, 1)
+// ═══════════════════════════════════════════════════════════════════
+template <int NT, int KS>
+__device__ __forceinline__
+void w4a16_m32_f16a_body(const __nv_bfloat16* __restrict__ A_, const unsigned char* __restrict__ B_packed,
+    const unsigned char* __restrict__ B_scale, const float scale2, __nv_bfloat16* __restrict__ C,
+    unsigned int M, unsigned int N, unsigned int K) {
+    constexpr int NBW = NT / 64;            // 16-col n-blocks per warp
+    constexpr int TPR = NT / 16;            // threads per k-pair row of B (one uint4 = 16 columns each)
+    const unsigned short* A = (const unsigned short*)A_;
+    const unsigned int cta_n = blockIdx.x * NT;
+    const unsigned int cta_m = blockIdx.y * 32;
+    if (cta_m >= M) return;
+    const unsigned int warp_id = threadIdx.x / 32;
+    const unsigned int lane_id = threadIdx.x % 32;
+
+    __shared__ __align__(16) _Float16 sA[KS][32][F16_K_STEP + F16_PAD_T];
+    #define M32_B_OFF(n) ((n) * 40 + ((n) >> 4) * 8)
+    __shared__ __align__(16) _Float16 sB[KS][M32_B_OFF(NT)];
+
+    v8f acc[2][NBW];
+    #pragma unroll
+    for (int r = 0; r < 2; r++)
+        #pragma unroll
+        for (int j = 0; j < NBW; j++) acc[r][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+
+    const unsigned int a_row = threadIdx.x >> 2;          // 0..31
+    const unsigned int a_col = (threadIdx.x & 3) << 3;
+    const bool b_on = threadIdx.x < 16 * TPR;
+    const unsigned int b_kp = threadIdx.x / TPR;
+    const unsigned int b_ns = (threadIdx.x % TPR) << 4;
+
+    auto load = [&](unsigned int kb, uint4& ra, uint4& rb, uint4& rs) {
+        const unsigned int gr = cta_m + a_row, gc = kb + a_col;
+        ra = (gr < M && gc + 7 < K) ? *(const uint4*)&A[(unsigned long long)gr * K + gc] : uint4{0, 0, 0, 0};
+        rb = rs = uint4{0, 0, 0, 0};
+        if (b_on && kb < K) {
+            const unsigned int gke = kb + (b_kp << 1), gns = cta_n + b_ns;
+            if (gke + 1 <= K && gns + 15 < N) rb = *(const uint4*)&B_packed[(unsigned long long)(gke >> 1) * N + gns];
+            const unsigned int sg = kb / F16_GROUP + (b_kp >> 3);
+            if (gns + 15 < N) rs = *(const uint4*)&B_scale[(unsigned long long)sg * N + gns];
+        }
+    };
+    auto store = [&](int s, const uint4& ra, const uint4& rb, const uint4& rs) {
+        *(uint4*)&sA[s][a_row][a_col] = bf16x8_to_f16x8(ra);
+        if (!b_on) return;
+        const unsigned int* pw = (const unsigned int*)&rb;
+        const unsigned int* ps = (const unsigned int*)&rs;
+        #pragma unroll
+        for (int d = 0; d < 4; d++) {
+            const unsigned int hl = e2m1x4_f16hi(pw[d] & 0x0F0F0F0Fu);
+            const unsigned int hh = e2m1x4_f16hi((pw[d] >> 4) & 0x0F0F0F0Fu);
+            const v2h s01 = e4m3x2_f16(ps[d] & 0xFFFFu);
+            const v2h s23 = e4m3x2_f16(ps[d] >> 16);
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const unsigned int sel = 0x0Cu | ((unsigned)j << 8) | (0x0Cu << 16) | ((4u + j) << 24);
+                const unsigned int wb = __builtin_amdgcn_perm(hh, hl, sel);
+                v2h w; __builtin_memcpy(&w, &wb, 4);
+                const _Float16 sc = (j == 0) ? s01.x : (j == 1) ? s01.y : (j == 2) ? s23.x : s23.y;
+                w = w * (v2h){sc, sc};
+                *(v2h*)&sB[s][M32_B_OFF(b_ns + d * 4 + j) + b_kp * 2] = w;
+            }
+        }
+    };
+    auto compute = [&](int s) {
+        const unsigned int r0 = lane_id & 15;
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            v16h a0, a1;
+            __builtin_memcpy(&a0, &sA[s][r0][h * 16], 32);
+            __builtin_memcpy(&a1, &sA[s][16 + r0][h * 16], 32);
+            #pragma unroll
+            for (int j = 0; j < NBW; j++) {
+                const unsigned int nc = (warp_id * NBW + j) * 16 + (lane_id & 15);
+                v16h b;
+                __builtin_memcpy(&b, &sB[s][M32_B_OFF(nc) + h * 16], 32);
+                acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc[0][j]);
+                acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc[1][j]);
+            }
+        }
+    };
+
+    uint4 ra[KS], rb[KS], rs[KS];
+    #pragma unroll
+    for (int s = 0; s < KS; s++) load(s * F16_K_STEP, ra[s], rb[s], rs[s]);
+    #pragma unroll
+    for (int s = 0; s < KS; s++) store(s, ra[s], rb[s], rs[s]);
+    __syncthreads();
+    unsigned int k_cur = 0;
+    for (unsigned int k_base = KS * F16_K_STEP; k_base < K; k_base += KS * F16_K_STEP) {
+        #pragma unroll
+        for (int s = 0; s < KS; s++) load(k_base + s * F16_K_STEP, ra[s], rb[s], rs[s]);
+        #pragma unroll
+        for (int s = 0; s < KS; s++) compute(s);
+        __syncthreads();
+        #pragma unroll
+        for (int s = 0; s < KS; s++) store(s, ra[s], rb[s], rs[s]);
+        __syncthreads();
+        k_cur = k_base;
+    }
+    #pragma unroll
+    for (int s = 0; s < KS; s++)
+        if (k_cur + s * F16_K_STEP < K) compute(s);
+    #undef M32_B_OFF
+
+    #pragma unroll
+    for (int rt = 0; rt < 2; rt++)
+        #pragma unroll
+        for (int j = 0; j < NBW; j++)
+            #pragma unroll
+            for (int e = 0; e < 8; e++) {
+                const unsigned int r = cta_m + rt * 16 + 2 * e + (lane_id >> 4);
+                const unsigned int c = cta_n + (warp_id * NBW + j) * 16 + (lane_id & 15);
+                if (r < M && c < N) C[(unsigned long long)r * N + c] = __float2bfloat16(acc[rt][j][e] * scale2);
+            }
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void w4a16_gemm_t_m32_f16a_n128(const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ B_packed,
+    const unsigned char* __restrict__ B_scale, const float scale2, __nv_bfloat16* __restrict__ C,
+    unsigned int M, unsigned int N, unsigned int K) {
+    w4a16_m32_f16a_body<128, 1>(A, B_packed, B_scale, scale2, C, M, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void w4a16_gemm_t_m32_f16a_n64(const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ B_packed,
+    const unsigned char* __restrict__ B_scale, const float scale2, __nv_bfloat16* __restrict__ C,
+    unsigned int M, unsigned int N, unsigned int K) {
+    w4a16_m32_f16a_body<64, 4>(A, B_packed, B_scale, scale2, C, M, N, K);
+}

@@ -145,10 +145,12 @@ struct Target {
     behavior_tool_retry: bool,
     behavior_preserve_thinking: Option<bool>,
     behavior_verbatim_prompt: bool,
+    behavior_nvfp4_verbatim_prompt: Option<bool>,
     behavior_eos_ends_thinking: bool,
     behavior_tool_call_steering: bool,
     behavior_verbatim_reasoning_effort: bool,
     behavior_ban_tool_call_without_tools: bool,
+    behavior_spec_think: bool,
     /// Which `(model_type, hidden_size)` pairs this kernel target supports.
     /// Parsed from `[[model_types]]` in MODEL.toml.
     model_type_matches: Vec<ModelTypeMatch>,
@@ -171,6 +173,7 @@ struct DflashRaw {
     window_size: usize,
     mask_token_id: u32,
     target_layer_ids: Vec<usize>,
+    drop_bf16: bool,
 }
 
 fn main() {
@@ -681,26 +684,26 @@ fn closure_attestation(
         if sources.is_empty() {
             continue;
         }
-        let model_dir = target.model_kernel_dir.parent();
+        // The target's own MODEL.toml (a `kernel_source` target still reads its
+        // own, not the source's) and every layer's KERNEL.toml, the files
+        // `resolve_targets` reads for it; `taxon::configs` lists the same.
+        let hw_dir = workspace_root.join("kernels").join(&target.hw);
         let configs = [
-            workspace_root
-                .join("kernels")
-                .join(&target.hw)
-                .join("HARDWARE.toml"),
+            hw_dir.join("HARDWARE.toml"),
             target
                 .common_kernel_dir
                 .as_ref()
                 .map(|d| d.join("KERNEL.toml"))
                 .unwrap_or_default(),
-            model_dir.map(|d| d.join("MODEL.toml")).unwrap_or_default(),
-            target
-                .base_kernel_dir
-                .as_ref()
-                .map(|d| d.join("KERNEL.toml"))
-                .unwrap_or_default(),
-            target.model_kernel_dir.join("KERNEL.toml"),
+            hw_dir.join(&target.model).join("MODEL.toml"),
         ]
         .into_iter()
+        .chain(
+            target
+                .overlay_dirs()
+                .into_iter()
+                .map(|d| d.join("KERNEL.toml")),
+        )
         .filter(|p| p.is_file())
         .collect();
 
@@ -1387,10 +1390,12 @@ fn resolve_targets(workspace_root: &std::path::Path) -> Vec<Target> {
                 behavior_tool_retry: pb.tool_retry,
                 behavior_preserve_thinking: pb.preserve_thinking,
                 behavior_verbatim_prompt: pb.verbatim_prompt,
+                behavior_nvfp4_verbatim_prompt: pb.nvfp4_verbatim_prompt,
                 behavior_eos_ends_thinking: pb.eos_ends_thinking,
                 behavior_tool_call_steering: pb.tool_call_steering,
                 behavior_verbatim_reasoning_effort: pb.verbatim_reasoning_effort,
                 behavior_ban_tool_call_without_tools: pb.ban_tool_call_without_tools,
+                behavior_spec_think: pb.spec_think,
                 model_type_matches,
                 match_names,
                 dflash,

@@ -23,6 +23,9 @@ pub(super) struct TestModel {
 #[derive(Default)]
 pub(super) struct VerifyScript {
     pub picks: Vec<u32>,
+    /// Scripted verify whose head still writes full logits: the
+    /// argmax-only split head is OFF even though picks are scripted.
+    pub full_logits: bool,
     pub is_ep: bool,
     pub fail_candidates: bool,
     pub fail_full_rows: bool,
@@ -42,6 +45,12 @@ thread_local! {
     /// kernels) instead of the fixed fixture.
     pub(super) static SCRIPT: std::cell::RefCell<Option<Script>> =
         const { std::cell::RefCell::new(None) };
+}
+
+thread_local! {
+    /// What [`Model::verify_bit_exact`] answers on this test thread (an
+    /// `ATLAS_EXACT_VERIFY` target, `verify_dflash_step::exact_picks` tests).
+    pub(super) static EXACT_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(super) struct Script {
@@ -311,8 +320,11 @@ impl Model for TestModel {
         self.log(format!("owner {owner}"));
         Ok(())
     }
+    fn verify_bit_exact(&self) -> bool {
+        EXACT_VERIFY.with(|e| e.get())
+    }
     fn verify_logits_argmax_only(&self) -> bool {
-        self.verify.is_some()
+        self.verify.as_ref().is_some_and(|v| !v.full_logits)
     }
     /// A scripted split head (`split_rows` tests): two ranks of the scripted
     /// rows from the cursor on, each sending its best [`SPLIT_CANDIDATES`].

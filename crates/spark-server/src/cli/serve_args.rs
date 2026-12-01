@@ -516,6 +516,14 @@ pub struct ServeArgs {
     #[arg(long)]
     pub content_loop_watchdog: Option<bool>,
 
+    /// Arm or disarm the stream loop guards, overriding MODEL.toml's
+    /// `[behavior].enable_stream_loop_guards`. The guards (SimHash
+    /// sentence-repeat and token-loop) end a streamed response on a
+    /// detected loop, and also end answers that repeat by design, such as
+    /// table-driven tests. Precedence: this flag → MODEL.toml.
+    #[arg(long)]
+    pub stream_loop_guards: Option<bool>,
+
     /// Override the content-loop watchdog's repeat threshold (end-anchored
     /// consecutive repeats that constitute a loop; built-in default 3).
     /// Raise it for models whose legitimate output is short-period
@@ -590,6 +598,24 @@ pub struct ServeArgs {
     /// through from the target's MODEL.toml `[dflash].draft_model` field.
     #[arg(long)]
     pub draft_model: Option<String>,
+
+    /// HuggingFace id (or local path) of a weight overlay loaded beside the
+    /// checkpoint: every `*.safetensors` tensor in it is added to the model's
+    /// weights under its own name (a name the checkpoint already has is an
+    /// error). Inkling 2's Spark mode reads `Enntity/Inkling-2-Mini-Spark-NVFP4`
+    /// this way, so the checkpoint serves from its own repo.
+    #[arg(long)]
+    pub weight_overlay: Option<String>,
+
+    /// A second DFlash drafter for the same target (HF id or local path),
+    /// loaded beside `--draft-model`: each request proposes with whichever
+    /// of the two its recent rounds measure faster (tokens per round over
+    /// round time), probing the other now and then. Typical pair: a DFlash2
+    /// drafter (prose) with a DSpine drafter (code, JSON, tool calls). Both
+    /// drafters read one union of target capture layers; each keeps its own
+    /// block size, and `--dflash-gamma` should be the larger of the two.
+    #[arg(long, requires = "dflash")]
+    pub draft_model_alt: Option<String>,
 
     /// DFlash block size γ (parallel draft tokens per step). Precedence
     /// (highest wins): this flag → the target's MODEL.toml `[dflash].gamma`
@@ -691,6 +717,14 @@ pub struct ServeArgs {
     /// Set to 0 to disable (process entire prompt at once).
     #[arg(long, default_value_t = 8192)]
     pub max_prefill_tokens: usize,
+
+    /// Most knowledge packs `/v1/score` holds (`"pack"`): token blocks encoded
+    /// once whose K/V and SSM state later requests read instead of
+    /// recomputing. Each holds its KV blocks and one SSM slot (one sequence
+    /// fewer per score pass); the least recently used is evicted first.
+    /// 0 = packs off.
+    #[arg(long, default_value_t = 0)]
+    pub score_packs: usize,
 
     /// Minimum free GPU memory (in MB) to keep as a safety margin during
     /// model loading. If free memory drops below this threshold after any

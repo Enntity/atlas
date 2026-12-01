@@ -133,9 +133,15 @@ impl<'a> Tick<'a> {
 
     /// One tick's continue phase.
     pub(super) fn step(&mut self) {
+        self.step_spec(false, false);
+    }
+
+    /// One tick's continue phase on a serve that speculates with MTP
+    /// (`use_mtp`) or DFlash (`dflash`, which implies it).
+    pub(super) fn step_spec(&mut self, use_mtp: bool, dflash: bool) {
         let spec = SpecStep {
             num_drafts: 0,
-            dflash_verify_raw_argmax: false,
+            dflash_verify_raw_argmax: dflash,
         };
         let mut rode = Vec::new();
         continue_in_progress_prefills(
@@ -148,7 +154,7 @@ impl<'a> Tick<'a> {
             false,
             0,
             0,
-            false,
+            use_mtp || dflash,
             false,
             false,
             None,

@@ -32,17 +32,19 @@ use spark_runtime::weights::WeightStore;
 use crate::weight_map::{DenseWeight, QuantizedWeight, dense_auto};
 
 mod config;
+mod conv;
+mod dspine;
+mod inkling;
+mod layer_attention;
 mod own_head;
 
 pub use config::*;
+pub use conv::DflashConvWeights;
+pub use dspine::*;
+pub use inkling::{
+    INKLING2_DSPARK_ARCH, INKLING2_DSPARK_TAPS, Inkling2DsparkWeights, load_inkling2_dspark,
+};
 pub(crate) use own_head::own_lm_head_present;
-
-/// DFlash2 2-tap grouped dynamic convolution weights.
-#[derive(Clone)]
-pub struct DflashConvWeights {
-    pub base_kernel: DenseWeight,
-    pub kernel_projection: DenseWeight,
-}
 
 /// DFlash2 bilinear candidate selector weights.
 #[derive(Clone)]
@@ -71,6 +73,15 @@ pub struct DflashWeights {
     /// Own NVFP4 lm_head (LiLiCorr-style drafters, `has_own_lm_head: true`).
     /// `None` on generic DFlash — the head shares the target's.
     pub lm_head: Option<QuantizedWeight>,
+    /// DSpine's code bridge (`selected_prefix_bridge.*`), when declared.
+    pub dspine: Option<DspineBridgeWeights>,
+    /// Inkling 2's DSpark tensors (fuse mix, context K/V, rnn Markov head);
+    /// its `fc` and `hidden_norm` are then unused NULL placeholders.
+    pub inkling: Option<Inkling2DsparkWeights>,
+    /// A DFlash2 drafter on an Inkling 2 target: the target's final norm
+    /// (`model.llm.norm.weight`, as shipped) and epsilon for the last tap, set
+    /// by the factory once the target is loaded.
+    pub inkling_tap_norm: Option<(spark_runtime::gpu::DevicePtr, f32)>,
 }
 
 /// Per-drafter-layer raw weights (BF16).
@@ -99,7 +110,9 @@ pub struct DflashLayerWeights {
 /// canonical `z-lab/Qwen3.6-{27B,35B-A3B}-DFlash` checkpoints ship the
 /// bare layout (verified against commit 42d3b34, May 2026).
 pub fn store_has_dflash_weights(store: &WeightStore) -> bool {
-    store.contains("fc.weight") || store.contains("model.fc.weight")
+    store.contains("fc.weight")
+        || store.contains("model.fc.weight")
+        || store.contains("fuse_weight")
 }
 
 /// Load DFlash drafter weights from a separate [`WeightStore`] pointing at
@@ -154,12 +167,23 @@ pub fn load_dflash_weights(
         ""
     };
 
+    // Inkling 2 mixes its taps per layer instead of one `fc` + `hidden_norm`.
+    let inkling = load_inkling2_dspark(drafter_store, drafter_config, gpu)?;
+    let placeholder = DenseWeight {
+        weight: spark_runtime::gpu::DevicePtr::NULL,
+    };
     // dense_auto: BF16 as-is, packed NVFP4 (Lightning DSpark MLP/fc/markov_w2)
     // dequanted once at load.
-    let fc = dense_auto(drafter_store, &format!("{prefix}fc.weight"), gpu)
-        .context("DFlash drafter: load fc.weight")?;
-    let hidden_norm = dense_auto(drafter_store, &format!("{prefix}hidden_norm.weight"), gpu)
-        .context("DFlash drafter: load hidden_norm.weight")?;
+    let fc = match &inkling {
+        Some(_) => placeholder,
+        None => dense_auto(drafter_store, &format!("{prefix}fc.weight"), gpu)
+            .context("DFlash drafter: load fc.weight")?,
+    };
+    let hidden_norm = match &inkling {
+        Some(_) => placeholder,
+        None => dense_auto(drafter_store, &format!("{prefix}hidden_norm.weight"), gpu)
+            .context("DFlash drafter: load hidden_norm.weight")?,
+    };
     let norm = dense_auto(drafter_store, &format!("{prefix}norm.weight"), gpu)
         .context("DFlash drafter: load norm.weight")?;
 
@@ -190,29 +214,18 @@ pub fn load_dflash_weights(
         } else {
             None
         };
-        let attn_conv_base = format!("{lp}.attention_conv.base_kernel");
-        let attn_conv_proj = format!("{lp}.attention_conv.kernel_projection.weight");
-        let attention_conv =
-            if drafter_store.contains(&attn_conv_base) && drafter_store.contains(&attn_conv_proj) {
-                Some(DflashConvWeights {
-                    base_kernel: dense_auto(drafter_store, &attn_conv_base, gpu)?,
-                    kernel_projection: dense_auto(drafter_store, &attn_conv_proj, gpu)?,
-                })
-            } else {
-                None
-            };
-
-        let mlp_conv_base = format!("{lp}.mlp_conv.base_kernel");
-        let mlp_conv_proj = format!("{lp}.mlp_conv.kernel_projection.weight");
-        let mlp_conv =
-            if drafter_store.contains(&mlp_conv_base) && drafter_store.contains(&mlp_conv_proj) {
-                Some(DflashConvWeights {
-                    base_kernel: dense_auto(drafter_store, &mlp_conv_base, gpu)?,
-                    kernel_projection: dense_auto(drafter_store, &mlp_conv_proj, gpu)?,
-                })
-            } else {
-                None
-            };
+        let attention_conv = conv::load_conv(
+            drafter_store,
+            &format!("{lp}.attention_conv"),
+            drafter_config,
+            gpu,
+        )?;
+        let mlp_conv = conv::load_conv(
+            drafter_store,
+            &format!("{lp}.mlp_conv"),
+            drafter_config,
+            gpu,
+        )?;
 
         let layer = DflashLayerWeights {
             input_layernorm: dense_auto(
@@ -323,6 +336,8 @@ pub fn load_dflash_weights(
         );
     }
 
+    let dspine = load_dspine_bridge(drafter_store, drafter_config, prefix, gpu)?;
+
     if let Ok(fc_meta) = drafter_store.get(&format!("{prefix}fc.weight"))
         && fc_meta.dtype == spark_runtime::weights::WeightDtype::UInt8
         && fc_meta.shape.len() == 2
@@ -364,6 +379,9 @@ pub fn load_dflash_weights(
         embed_tokens,
         candidate_selector,
         lm_head,
+        dspine,
+        inkling,
+        inkling_tap_norm: None,
     }))
 }
 

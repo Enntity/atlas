@@ -17,14 +17,21 @@ use crate::weight_map::{
 
 #[path = "dense_ffn_dp4a.rs"]
 mod dp4a_decode;
+#[path = "dense_ffn_exact.rs"]
+mod exact_rows;
 #[path = "dense_ffn_native.rs"]
 mod native;
 #[path = "dense_ffn_prefill_bf16.rs"]
 mod prefill_bf16;
+#[path = "dense_ffn_prefill_bf16mma.rs"]
+mod prefill_bf16mma;
 #[path = "dense_ffn_tp_split.rs"]
 mod tp_split;
+#[path = "dense_ffn_w4a4_rows.rs"]
+mod w4a4_rows;
 pub use native::DenseNative;
 pub(crate) use tp_split::dense_tp_split_requested;
+pub use w4a4_rows::W4a4InputScales;
 
 pub struct DenseFfnWeights {
     pub gate_proj: QuantizedWeight,
@@ -158,6 +165,8 @@ pub struct DenseFfnLayer {
     // ~10 TFLOPS at M=8k and was the flat ~155 tok/s dense-FFN prefill
     // bottleneck on Qwen3.6-27B. KernelHandle(0) on miss → scalar-tile fallback.
     w4a16_gemm_t_m128_k: KernelHandle,
+    /// Small-M row-GEMV (`ATLAS_FFN_ROWGEMV=1`); handles 0 off strix-hip.
+    w4a16_rowgemv: super::ops::RowGemvKernels,
     w4a16_gemm_t_m128_k16_k: KernelHandle,
     // v2: 8-warp (256-thread) variant of t_m128 — parallel chunk MMAs, 3 CTAs/SM.
     // Preferred over t_m128 for dense-FFN prefill when present. KernelHandle(0) → use t_m128.
@@ -255,6 +264,14 @@ pub struct DenseFfnLayer {
     w4a16_gemm_t_k64_k: KernelHandle,
     /// SiLU(gate)*up or GELU(gate)*up depending on activation.
     act_mul: KernelHandle,
+    /// Multi-row passes on W4A4 at the checkpoint's input scales (`enable_w4a4_rows`).
+    w4a4_rows: Option<w4a4_rows::W4a4Rows>,
+    /// TP-sharded dense FFN's local intermediate width. `Some(n)`: the
+    /// loader installed gate/up column-parallel and down row-parallel on
+    /// `intermediate_size / tp_world_size`, so every row path runs on `n`
+    /// and each public entry all-reduces its `[rows, hidden]` output.
+    /// `None`: ordinary full-width FFN (untouched).
+    local_inter: Option<u32>,
     /// BF16 dense MLP weights — when `Some`, all forward paths use the
     /// `dense_gemv_bf16` / `dense_gemm_bf16` kernels instead of w4a16
     /// NVFP4. Falls back to the NVFP4 weights when `None`. Set via
@@ -330,6 +347,8 @@ pub struct DenseFfnLayer {
     // KernelHandle(0) when absent → falls back to the transient-dequant path.
     q2_0_mmq_nc_k: KernelHandle,
     q2_0_mmq_wc_k: KernelHandle,
+    /// NVFP4 prefill on BF16 tensor cores (`dense_ffn_prefill_bf16mma.rs`).
+    bf16mma: ops::DenseBf16mma,
 }
 
 /// Whether the NVFP4 W4A4 MMQ prefill arm (`atlas_nvfp4_mmq*` + the FP4
@@ -505,6 +524,7 @@ impl DenseFfnLayer {
             w4a16_batchm: W4a16BatchmTiers::resolve(gpu, model_type == "glm5_next"),
             w4a16_gemm: gpu.kernel("w4a16", "w4a16_gemm")?,
             w4a16_gemm_t_m128_k: super::ops::w4a16_m128_kernel(gpu),
+            w4a16_rowgemv: super::ops::RowGemvKernels::resolve(gpu)?,
             w4a16_gemm_t_m128_k16_k: super::try_kernel(gpu, "w4a16", "w4a16_gemm_t_m128_k16"),
             w4a16_gemm_t_m128_v2_k: super::w4a16_v2_kernel(gpu),
             w4a16_gemm_t_m128_bf16_k: super::try_kernel(gpu, "w4a16", "w4a16_gemm_t_m128_bf16"),
@@ -554,6 +574,8 @@ impl DenseFfnLayer {
             fp4mmq_down: std::sync::OnceLock::new(),
             w4a16_gemm_t_k64_k: super::k64_kernel(gpu).unwrap_or(KernelHandle(0)),
             act_mul,
+            w4a4_rows: None,
+            local_inter: None,
             bf16_weights: None,
             prefill_bf16_weights: None,
             dense_gemv_bf16_k,
@@ -591,6 +613,7 @@ impl DenseFfnLayer {
             // packed-Q2 weights.
             q2_0_mmq_nc_k: KernelHandle(0),
             q2_0_mmq_wc_k: KernelHandle(0),
+            bf16mma: ops::DenseBf16mma::load(gpu),
         };
         Ok(layer)
     }
@@ -987,10 +1010,65 @@ impl DenseFfnLayer {
         Ok(*cell.get().expect("q4k weight cell set above"))
     }
 
+    /// Replace the SiLU-multiply kernel (same signature as `moe_silu_mul`) for
+    /// a model whose activation differs (Ricursive's clamped SwiGLU). The fused
+    /// SiLU-input GEMVs compute their own unclamped SiLU, so they are disabled.
+    pub fn set_act_mul(&mut self, kernel: KernelHandle) {
+        self.act_mul = kernel;
+        self.w4a16_gemv_silu_input = KernelHandle(0);
+        self.w4a16_gemv_silu_input_sw = KernelHandle(0);
+    }
+
+    /// Mark this FFN TP-sharded on `local_inter` (`intermediate_size` /
+    /// `tp_world_size`): gate/up column-parallel, down row-parallel. Every
+    /// row path below then computes on the local width and each public
+    /// entry all-reduces its `[rows, hidden]` output before returning.
+    /// Only a loader that actually shards the weights may set this.
+    pub fn set_tp_sharded(&mut self, local_inter: usize) {
+        self.local_inter = Some(local_inter as u32);
+    }
+
+    /// The intermediate width this FFN's weights span: the TP-local slice
+    /// when [`Self::set_tp_sharded`] ran, else the config's full size.
+    fn inter(&self, ctx: &ForwardContext) -> u32 {
+        self.local_inter
+            .unwrap_or(ctx.config.intermediate_size as u32)
+    }
+
+    /// Sum the `[rows, hidden]` partial output a TP-sharded FFN leaves in
+    /// `moe_output` (its down projection is row-parallel) across the TP
+    /// ranks. No-op on a full-width layer.
+    fn tp_reduce(&self, rows: usize, ctx: &ForwardContext, stream: u64) -> Result<()> {
+        if self.local_inter.is_none() || ctx.config.tp_world_size <= 1 {
+            return Ok(());
+        }
+        let Some(comm) = ctx.comm else {
+            anyhow::bail!("TP-sharded dense FFN ran without a communicator");
+        };
+        comm.all_reduce_async(
+            ctx.buffers.moe_output().0,
+            rows * ctx.config.hidden_size * 2,
+            stream,
+        )
+    }
+
+    /// Single-token decode, then the TP output all-reduce (a no-op seam
+    /// on a full-width layer). See `forward_inner` for the dispatch.
+    pub fn forward(
+        &self,
+        input: DevicePtr,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        let out = self.forward_inner(input, ctx, stream)?;
+        self.tp_reduce(1, ctx, stream)?;
+        Ok(out)
+    }
+
     /// Single-token decode: 2-3 kernel launches depending on activation.
     /// SiLU: dual GEMV + SiLU-fused down GEMV (2 launches).
     /// GELU: dual GEMV + gelu_mul + down GEMV (3 launches, no fused GELU down kernel).
-    pub fn forward(
+    fn forward_inner(
         &self,
         input: DevicePtr,
         ctx: &ForwardContext,
@@ -1000,7 +1078,7 @@ impl DenseFfnLayer {
             return Ok(ctx.buffers.moe_output());
         }
         let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
 
         let gate_out = ctx.buffers.expert_gate_out();
         let up_out = ctx.buffers.expert_up_out();
@@ -1448,7 +1526,7 @@ impl DenseFfnLayer {
                 self.activation
             );
         }
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
         let gate_out = ctx.buffers.expert_gate_out();
         let up_out = ctx.buffers.expert_up_out();
         let batchm = |w: &PackedQ2Weight, inp: DevicePtr, out: DevicePtr| -> Result<()> {
@@ -1470,10 +1548,20 @@ impl DenseFfnLayer {
         Ok(())
     }
 
+    /// K=2 speculative + the TP output all-reduce (no-op on a full-width layer).
+    pub fn forward_k2(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
+        self.forward_k2_inner(input, ctx, stream)?;
+        self.tp_reduce(2, ctx, stream)
+    }
+
     /// K=2 speculative: read-once batched GEMV for two tokens.
     /// Native BF16 uses separate gate/up batch2 launches; NVFP4 keeps its fused path.
-    pub fn forward_k2(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
+    fn forward_k2_inner(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
         if self.try_glm_canonical_rows(input, 2, ctx, stream)? {
+            return Ok(());
+        }
+        // ATLAS_EXACT_VERIFY: serial decode's arithmetic per row (`dense_ffn_exact.rs`).
+        if self.forward_rows_exact(input, 2, ctx, stream)? {
             return Ok(());
         }
         // Packed-Q2: NVFP4 fallback weights are NULL, so the NVFP4 batch2 GEMVs
@@ -1486,7 +1574,7 @@ impl DenseFfnLayer {
             self.dense_gemv_bf16_batch2_k.0 != 0,
         ) {
             let h = ctx.config.hidden_size as u32;
-            let inter = ctx.config.intermediate_size as u32;
+            let inter = self.inter(ctx);
             let weights = self.bf16_weights.as_ref().unwrap();
             let gate_out = ctx.buffers.expert_gate_out();
             let up_out = ctx.buffers.expert_up_out();
@@ -1536,14 +1624,14 @@ impl DenseFfnLayer {
         }
         if native_small_batch_uses_prefill(self.bf16_weights.is_some(), self.fp8_weights.is_some())
         {
-            return self.forward_prefill(input, 2, ctx, stream);
+            return self.forward_prefill_inner(input, 2, ctx, stream);
         }
         if self.forward_dp4a_batch(input, 2, ctx, stream)? {
             return Ok(());
         }
 
         let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
 
         let gate_out = ctx.buffers.expert_gate_out();
         let up_out = ctx.buffers.expert_up_out();
@@ -1585,10 +1673,20 @@ impl DenseFfnLayer {
         Ok(())
     }
 
+    /// K=3 speculative + the TP output all-reduce (no-op on a full-width layer).
+    pub fn forward_k3(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
+        self.forward_k3_inner(input, ctx, stream)?;
+        self.tp_reduce(3, ctx, stream)
+    }
+
     /// K=3 speculative: batched GEMV for 3 tokens.
     /// 3 launches: dual batch3 (gate+up) + silu_mul + batch3 (down).
-    pub fn forward_k3(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
+    fn forward_k3_inner(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
         if self.try_glm_canonical_rows(input, 3, ctx, stream)? {
+            return Ok(());
+        }
+        // ATLAS_EXACT_VERIFY: serial decode's arithmetic per row (`dense_ffn_exact.rs`).
+        if self.forward_rows_exact(input, 3, ctx, stream)? {
             return Ok(());
         }
         // Packed-Q2: route to the keep-packed batchm FFN (m=3); NVFP4 weights null.
@@ -1597,14 +1695,14 @@ impl DenseFfnLayer {
         }
         if native_small_batch_uses_prefill(self.bf16_weights.is_some(), self.fp8_weights.is_some())
         {
-            return self.forward_prefill(input, 3, ctx, stream);
+            return self.forward_prefill_inner(input, 3, ctx, stream);
         }
         if self.forward_dp4a_batch(input, 3, ctx, stream)? {
             return Ok(());
         }
 
         let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
 
         let gate_out = ctx.buffers.expert_gate_out();
         let up_out = ctx.buffers.expert_up_out();
@@ -1680,8 +1778,19 @@ impl DenseFfnLayer {
     /// measures ~290 GB/s on the same shapes (w8a16_gemv_batch4 sibling),
     /// putting this path at the ~31 ms weight-traffic floor. m=5..8 uses
     /// `w4a16_gemv_batch8` (batchm_bench: same weight-streaming bandwidth,
-    /// removing the M>4 tile-GEMM cliff for chain-verify K=5..8).
+    /// removing the M>4 tile-GEMV cliff for chain-verify K=5..8).
     pub fn forward_km(
+        &self,
+        input: DevicePtr,
+        m: u32,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        self.forward_km_inner(input, m, ctx, stream)?;
+        self.tp_reduce(m as usize, ctx, stream)
+    }
+
+    fn forward_km_inner(
         &self,
         input: DevicePtr,
         m: u32,
@@ -1691,11 +1800,15 @@ impl DenseFfnLayer {
         if self.try_glm_canonical_rows(input, m as usize, ctx, stream)? {
             return Ok(());
         }
+        // ATLAS_EXACT_VERIFY: serial decode's arithmetic per row (`dense_ffn_exact.rs`).
+        if self.forward_rows_exact(input, m, ctx, stream)? {
+            return Ok(());
+        }
         if self.forward_dp4a_batch(input, m, ctx, stream)? {
             return Ok(());
         }
         let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
         let kh = self.batchm_kernel(m);
 
         let gate_out = ctx.buffers.expert_gate_out();
@@ -1778,6 +1891,14 @@ impl DenseFfnLayer {
         // `layers::ops::ModelLevers` — resolved when the model is built and carried
         // on `ForwardContext`, because a static outlives the model whose flags it
         // encodes.
+        if let Some(wt) = wt
+            && ctx.levers.ffn_rowgemv
+            && self.w4a16_rowgemv.fits(m, n, k)
+        {
+            return self
+                .w4a16_rowgemv
+                .launch(ctx.gpu, input, wt, output, m, n, k, stream);
+        }
         if let Some(wt) = wt {
             if m <= 64 && k.is_multiple_of(32) && ctx.levers.ffn_small_m {
                 if k >= crate::layers::w4a16_k64_min_k()
@@ -1863,7 +1984,8 @@ impl DenseFfnLayer {
         stream: u64,
     ) -> Result<()> {
         if !ctx.profile {
-            return self.forward_prefill_inner(input, num_tokens, ctx, stream);
+            self.forward_prefill_inner(input, num_tokens, ctx, stream)?;
+            return self.tp_reduce(num_tokens, ctx, stream);
         }
         let t0 = std::time::Instant::now();
         let r = self.forward_prefill_inner(input, num_tokens, ctx, stream);
@@ -1875,7 +1997,8 @@ impl DenseFfnLayer {
             num_tokens,
             t0.elapsed().as_micros()
         );
-        r
+        r?;
+        self.tp_reduce(num_tokens, ctx, stream)
     }
 
     fn forward_prefill_inner(
@@ -1885,13 +2008,14 @@ impl DenseFfnLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
-        if self.try_glm_canonical_rows(input, num_tokens, ctx, stream)?
+        if self.try_w4a4_rows(input, num_tokens, ctx, stream)?
+            || self.try_glm_canonical_rows(input, num_tokens, ctx, stream)?
             || self.try_glm_prefill_bf16(input, num_tokens, ctx, stream)?
         {
             return Ok(());
         }
         let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = self.inter(ctx);
         let m = num_tokens as u32;
 
         let gate_out = ctx.buffers.expert_gate_out();
@@ -2237,6 +2361,9 @@ impl DenseFfnLayer {
             return Ok(());
         }
 
+        if self.try_prefill_bf16mma(input, m, ctx, stream)? {
+            return Ok(());
+        }
         // Prefill: prefer the 128x128 cp.async-pipelined `w4a16_gemm_t_m128`
         // (the kernel attention/SSM use) over the M64xN64 base `w4a16_gemm`
         // (~10 TFLOPS, the flat ~155 tok/s bottleneck). That kernel needs the

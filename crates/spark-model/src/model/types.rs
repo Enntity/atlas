@@ -95,6 +95,10 @@ pub struct TransformerModel {
     /// with `lm_head_nvfp4` (that stays `None` on the FP8 path). Additive: when
     /// `None`, the NVFP4/BF16 LM-head dispatch is byte-identical to before.
     pub(super) lm_head_fp8: Option<Fp8DenseWeight>,
+    /// Score passes' host copies of BF16 LM-head rows (bounded).
+    pub(super) score_head_rows: super::trait_impl::prefill_b::score_head::HeadRows,
+    /// Score passes' held knowledge packs (`score_pack.rs`).
+    pub(super) score_packs: super::trait_impl::prefill_b::score_pack::ScorePacks,
     pub(super) layers: Vec<Box<dyn TransformerLayer>>,
     pub(super) buffers: BufferArena,
     /// `ATLAS_GLM_PREFILL_PIPE2`: the second half-chunk's arena and stream
@@ -116,6 +120,8 @@ pub struct TransformerModel {
     /// keeps the decode-graph path byte-identical to today.
     pub(super) lora_rotatable: bool,
     pub(super) kv_cache: Mutex<PagedKvCache>,
+    /// The cache's window geometry and queued snapshot pins (`kv_window`).
+    pub(super) kv_window: super::kv_window::KvWindow,
     pub(super) gpu: Box<dyn GpuBackend>,
     /// TQ+ InnerQ calibration driver, when `TURBO_INNERQ` is set. Owned here
     /// rather than parked in a static: it writes `__device__` globals in THIS
@@ -658,6 +664,9 @@ impl TransformerModel {
         };
 
         attempt("native MTP prefixes", self.clear_native_mtp_prefix());
+        self.score_head_rows.clear();
+        // Packs hold KV blocks and SSM slots: return them before the pools go.
+        attempt("score packs", self.score_packs_release());
         attempt("derived weights", self.derived.release(gpu));
         attempt("ssm snapshots", self.ssm_snapshots.release(gpu));
         // The pool is Arc'd because slots are handed out to sequences. A live

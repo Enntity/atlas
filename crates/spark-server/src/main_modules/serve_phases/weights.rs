@@ -219,6 +219,8 @@ pub(crate) fn load_weight_store(
             .load(model_dir, gpu, oom_reserve_bytes)
             .context("Failed to load model weights")?
     };
+    let mut store = store;
+    super::weight_sidecar::absorb_weight_overlay(args, &mut store, gpu)?;
     tracing::info!("Loaded {} weight tensors", store.len());
     Ok(store)
 }
@@ -237,7 +239,6 @@ pub(crate) fn load_dflash_drafter(
         spark_model::weight_loader::DflashConfig,
     )>,
 > {
-    use spark_runtime::weights::WeightLoader;
     if !args.dflash {
         return Ok(None);
     }
@@ -249,9 +250,37 @@ pub(crate) fn load_dflash_drafter(
             "--dflash set but no drafter HF id provided: pass --draft-model <ID> \
              or use a target whose MODEL.toml has a [dflash] section",
         )?;
+    load_drafter(args, &drafter_id, gpu).map(Some)
+}
+
+/// `--draft-model-alt`'s drafter, when given (see [`load_dflash_drafter`]).
+pub(crate) fn load_dflash_drafter_alt(
+    args: &cli::ServeArgs,
+    gpu: &dyn spark_runtime::gpu::GpuBackend,
+) -> Result<
+    Option<(
+        spark_runtime::weights::WeightStore,
+        spark_model::weight_loader::DflashConfig,
+    )>,
+> {
+    match args.draft_model_alt.as_deref() {
+        Some(id) if args.dflash => load_drafter(args, id, gpu).map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn load_drafter(
+    args: &cli::ServeArgs,
+    drafter_id: &str,
+    gpu: &dyn spark_runtime::gpu::GpuBackend,
+) -> Result<(
+    spark_runtime::weights::WeightStore,
+    spark_model::weight_loader::DflashConfig,
+)> {
+    use spark_runtime::weights::WeightLoader;
     tracing::info!("DFlash: resolving drafter '{drafter_id}'");
     let drafter_dir =
-        crate::model_resolver::resolve_model_dir(&drafter_id, args.cache_dir.as_deref())
+        crate::model_resolver::resolve_model_dir(drafter_id, args.cache_dir.as_deref())
             .context("Failed to resolve DFlash drafter checkpoint")?;
     let drafter_config_json = std::fs::read_to_string(drafter_dir.join("config.json"))
         .with_context(|| {
@@ -260,6 +289,12 @@ pub(crate) fn load_dflash_drafter(
                 drafter_dir.display()
             )
         })?;
+    // A drafter inside its target's repo (Inkling 2 Mini's mtp.safetensors).
+    let (drafter_config_json, drafter_dir) =
+        match super::weight_sidecar::embedded_drafter(&drafter_dir, &drafter_config_json)? {
+            Some((json, dir)) => (json, dir),
+            None => (drafter_config_json, drafter_dir),
+        };
     let drafter_config =
         spark_model::weight_loader::dflash_loader::parse_dflash_config(&drafter_config_json)?;
     // Only the head proposes. A worker keeps the drafter's config (its target
@@ -273,10 +308,7 @@ pub(crate) fn load_dflash_drafter(
             "DFlash: rank {} keeps the drafter config only; the head proposes",
             args.rank
         );
-        return Ok(Some((
-            spark_runtime::weights::WeightStore::empty(),
-            drafter_config,
-        )));
+        return Ok((spark_runtime::weights::WeightStore::empty(), drafter_config));
     }
     // The fast loader stores the same tensors and bytes
     // (`dflash_fast_load_check`: 0.6 s against 5.3 s for the 2.2 GB drafter).
@@ -308,7 +340,7 @@ pub(crate) fn load_dflash_drafter(
         drafter_store.len(),
         drafter_store.total_bytes()
     );
-    Ok(Some((drafter_store, drafter_config)))
+    Ok((drafter_store, drafter_config))
 }
 
 /// Startup-loaded LoRA adapter: its own WeightStore + parsed PEFT config.
@@ -419,45 +451,19 @@ fn skip_mtp(config: &ModelConfig, args: &cli::ServeArgs) -> bool {
     // 5.21 GB of BF16 held resident for nothing, which on a 119.6 GB unified box
     // comes straight out of the KV cache. With the flag it is the drafter, on
     // rank 0 only (`factory::build`): every other rank skips it as well.
-    matches!(config.model_type.as_str(), "qwen4_exp") && (!args.speculative || config.ep_rank != 0)
+    let qwen4_exp = matches!(config.model_type.as_str(), "qwen4_exp")
+        && (!args.speculative || config.ep_rank != 0);
+    // The dense hybrid under `--dflash`: the DFlash drafter is the only
+    // proposer, so an MTP head would be built only to be replaced (its BF16
+    // weights, 0.85 GB on the 27B, and a private KV pool as large as 1/16 of
+    // the target's, left allocated for the life of the process).
+    let dense_dflash = config.model_type == "qwen3_5" && args.dflash && !args.speculative;
+    qwen4_exp || dense_dflash
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{quant_multiplier, skip_mtp};
-    use atlas_core::config::ModelConfig;
-    use clap::Parser as _;
-
-    /// qwen4_exp's `mtp.*` (5.21 GB) is uploaded only where it drafts: rank 0
-    /// under `--speculative`.
-    #[test]
-    fn qwen4_exp_mtp_is_uploaded_on_the_drafting_rank_only() {
-        let args = |more: &[&str]| {
-            let argv = ["spark", "some/model"].iter().chain(more);
-            crate::cli::ServeArgs::parse_from(argv)
-        };
-        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
-        config.model_type = "qwen4_exp".to_string();
-        assert!(skip_mtp(&config, &args(&[])));
-        assert!(!skip_mtp(&config, &args(&["--speculative"])));
-        config.ep_rank = 1;
-        assert!(skip_mtp(&config, &args(&["--speculative"])));
-    }
-
-    #[test]
-    fn qwen4_exp_uses_measured_load_peak() {
-        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
-        config.model_type = "qwen4_exp".to_string();
-        assert_eq!(quant_multiplier(&config), Some(1.2));
-    }
-
-    #[test]
-    fn non_fp8_qwen35_keeps_generic_multiplier() {
-        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
-        config.model_type = "qwen3_5".to_string();
-        assert_eq!(quant_multiplier(&config), None);
-    }
-}
+#[path = "weights_tests.rs"]
+mod tests;
 
 // GLM's predictor is a physical appended layer, not the generic `mtp.*` tree.
 // Without speculative decoding the factory never consumes any of its tensors.
@@ -471,26 +477,5 @@ fn unused_glm_mtp_prefix(config: &ModelConfig, speculative: bool) -> Option<Stri
 }
 
 #[cfg(test)]
-mod unused_glm_mtp_tests {
-    use super::*;
-
-    #[test]
-    fn unused_glm_mtp_policy_uses_actual_prefix_and_target_layer_count() {
-        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
-        assert!(unused_glm_mtp_prefix(&config, false).is_none());
-        config.model_type = "glm5_next".into();
-        config.weight_prefix = "model.language_model".into();
-        config.num_hidden_layers = 45;
-        assert_eq!(
-            unused_glm_mtp_prefix(&config, false).as_deref(),
-            Some("model.language_model.layers.45.")
-        );
-        assert!(unused_glm_mtp_prefix(&config, true).is_none());
-        config.weight_prefix = "fixture".into();
-        config.num_hidden_layers = 3;
-        assert_eq!(
-            unused_glm_mtp_prefix(&config, false).as_deref(),
-            Some("fixture.layers.3.")
-        );
-    }
-}
+#[path = "weights_glm_mtp_tests.rs"]
+mod unused_glm_mtp_tests;

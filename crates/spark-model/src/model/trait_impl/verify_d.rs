@@ -33,6 +33,20 @@ impl TransformerModel {
         // (`glm_verify_masks`): eager only, and the split head must serve.
         allow: Option<spark_runtime::gpu::DevicePtr>,
     ) -> Result<Vec<u32>> {
+        self.decode_verify_graphed_kgamma_dispatch_with(tokens, seq, _stream, allow, None)
+    }
+
+    /// [`Self::decode_verify_graphed_kgamma_dispatch`]; with `tree`, the rows
+    /// of an exact tree verify (`verify_tree.rs`): its per-row metadata, its
+    /// layers' tree arms (`draft_tree::enter`) and its own graphs.
+    pub(super) fn decode_verify_graphed_kgamma_dispatch_with(
+        &self,
+        tokens: &[u32],
+        seq: &mut SequenceState,
+        _stream: u64,
+        allow: Option<spark_runtime::gpu::DevicePtr>,
+        tree: Option<&super::verify_tree::TreePlan>,
+    ) -> Result<Vec<u32>> {
         let k = tokens.len();
         if k == 0 {
             return Ok(Vec::new());
@@ -63,21 +77,15 @@ impl TransformerModel {
 
         // ── Phase 1: Pre-graph (varies per step, NOT captured) ──
 
-        // 1a. Embed K tokens
-        for t in 0..k {
-            self.embed(tokens[t], hidden.offset(t * h * fp32), stream)?;
-        }
-
-        // 1b. Allocate KV blocks for all K positions
+        // 1a/1b. Embed K tokens, allocate KV blocks for all K positions.
         let bs = kv_cache.block_size();
-        for t in 0..k {
-            let pos = seq.seq_len + t;
-            let blocks_needed = (pos / bs) + 1;
-            self.reserve_decode_blocks(seq, blocks_needed - 1, &mut kv_cache, stream)?;
-        }
+        self.kgamma_embed_reserve(tokens, seq, hidden, h * fp32, &mut kv_cache, stream)?;
 
         // 1c. Upload K-entry attention metadata (see `kgamma_upload_meta`).
-        let metadata = self.kgamma_upload_meta(seq, k, bs, stream)?;
+        let metadata = match tree {
+            Some(plan) => self.kgamma_upload_meta_tree(seq, plan, stream)?,
+            None => self.kgamma_upload_meta(seq, k, bs, stream)?,
+        };
 
         // Phase 6.2.c — HSS host I/O is illegal under CUDA graph capture.
         let hss_engaged = kv_cache.config().cache_blocks_per_seq.is_some();
@@ -96,7 +104,7 @@ impl TransformerModel {
         // ATLAS_LORA_EAGER: LoRA graph-vs-eager debugging hatch (see decode_a).
         let lora_eager = self.lora.is_some() && self.levers.lora_eager;
         // Host-maintained per-layer state must not freeze during graph replay.
-        let layer_veto = self.layers.iter().any(|l| l.decode_graph_unsupported());
+        let layer_veto = self.layers_veto_batched_graphs();
         // Preserve K5 opt-in; repaired C1 K2 has a separate default-off gate.
         let glm_tp_graphs = (self.config.model_type == "glm5_next"
             && k == 5
@@ -209,7 +217,16 @@ impl TransformerModel {
             None
         };
 
-        let cache_key = (seq.slot_idx, k);
+        let cache_key = (
+            seq.slot_idx,
+            if tree.is_some() {
+                k | super::verify_tree::TREE_KEY
+            } else {
+                k
+            },
+        );
+        // A tree's layers read its descriptor while recording or running.
+        let _tree_scope = tree.map(|p| crate::speculative::draft_tree::enter(p.dev));
         let cached_for_slot = graph_cache
             .as_ref()
             .and_then(|c| c.get(&cache_key).copied());
@@ -220,8 +237,16 @@ impl TransformerModel {
         }
         let need_run = cached_for_slot.is_none();
         if need_run {
-            let seq_lens_vec: Vec<usize> = (0..k).map(|t| seq.seq_len + t).collect();
-            let block_tables_vec: Vec<Vec<u32>> = vec![seq.block_table.clone(); k];
+            let (seq_lens_vec, block_tables_vec): (Vec<usize>, Vec<Vec<u32>>) = match tree {
+                Some(plan) => (
+                    plan.positions.iter().map(|&p| p as usize).collect(),
+                    plan.tables.clone(),
+                ),
+                None => (
+                    (0..k).map(|t| seq.seq_len + t).collect(),
+                    vec![seq.block_table.clone(); k],
+                ),
+            };
 
             if use_graphs {
                 self.gpu.begin_capture(stream)?;
@@ -468,32 +493,6 @@ impl TransformerModel {
         }
 
         // ── Phase 3: Post-graph (D2H copy only) ──
-
-        let out_ptr = self.buffers.scratch();
-        let mut buf = vec![0u8; k * 4];
-        self.gpu.copy_d2h(out_ptr, &mut buf)?;
-        let mut out = Vec::with_capacity(k);
-        for t in 0..k {
-            let off = t * 4;
-            out.push(u32::from_le_bytes([
-                buf[off],
-                buf[off + 1],
-                buf[off + 2],
-                buf[off + 3],
-            ]));
-        }
-
-        // The diagnostic compares against an unmasked head; masked rows differ.
-        if allow.is_none() {
-            self.check_glm_k5_bf16_head(k, &out, stream)?;
-        }
-
-        // See decode_verify_graphed for rationale on `seq_len += k` fix.
-        for &t in tokens {
-            seq.tokens.push(t);
-        }
-        seq.seq_len += k;
-
-        Ok(out)
+        self.kgamma_finish(tokens, seq, allow, stream)
     }
 }
