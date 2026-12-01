@@ -55,7 +55,19 @@ pub(super) fn resolve_context_window(
 ) -> Result<(Option<usize>, usize)> {
     let Some(windows) = config.mixed_layer_windows()? else {
         let window = requested.or_else(|| config.sliding_window());
-        return Ok((window, env_ctx_window.unwrap_or(UNIFORM_CTX_WINDOW)));
+        // A bidirectional (non-causal) uniform drafter caps its context
+        // accumulator to `window_size` (`ctx_window_len`), so sizing scratch
+        // and the paged KV pool to an explicit `--dflash-window-size` avoids
+        // dead allocation above the window while leaving causal SWA drafters
+        // (and default `requested = None`) on `UNIFORM_CTX_WINDOW`.
+        let ctx_window = env_ctx_window
+            .or_else(|| {
+                (!config.query_causal())
+                    .then_some(requested.filter(|&w| w > 0))
+                    .flatten()
+            })
+            .unwrap_or(UNIFORM_CTX_WINDOW);
+        return Ok((window, ctx_window));
     };
     let widest = windows.iter().flatten().copied().max().unwrap_or(0);
     let window = requested.filter(|&w| w > widest).ok_or_else(|| {
@@ -221,6 +233,22 @@ mod tests {
         c.sliding_window = Some(2048);
         assert_eq!(
             resolve_context_window(None, &c, None).unwrap(),
+            (Some(2048), 4096)
+        );
+        // An explicit `--dflash-window-size` on a bidirectional uniform drafter
+        // sizes scratch/KV to match it unless `ATLAS_DFLASH_CTX_WINDOW` overrides.
+        assert_eq!(
+            resolve_context_window(Some(2048), &c, None).unwrap(),
+            (Some(2048), 2048)
+        );
+        assert_eq!(
+            resolve_context_window(Some(2048), &c, Some(4096)).unwrap(),
+            (Some(2048), 4096)
+        );
+        // Causal uniform drafters keep the 4096 context retention floor.
+        c.is_causal = Some(true);
+        assert_eq!(
+            resolve_context_window(Some(2048), &c, None).unwrap(),
             (Some(2048), 4096)
         );
     }

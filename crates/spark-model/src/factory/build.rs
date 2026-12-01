@@ -992,6 +992,50 @@ pub fn build_model(
         }
     }
 
+    // On GLM-5 non-leader ranks (rank > 0), full-vocab logits are never
+    // sampled — rank 0 owns sampling, and split-head verify reads this rank's
+    // MXFP8 shard (`SHARD_MX`). Once any rank-local DFlash head has built its
+    // own quantized head twin (or no DFlash head exists), the 1.2 GiB BF16
+    // `lm_head` is dead weight. Free it BEFORE `gpu.free_memory()` so the
+    // bottleneck worker rank turns it into extra KV cache blocks.
+    let lm_head = if config.model_type == "glm5_next"
+        && config.ep_rank != 0
+        && !native_glm_mtp
+        && !q4e_mtp_loaded
+        && v4_mtp_module.is_none()
+        && glm5_mtp_head.is_none()
+        && lm_head_nvfp4.is_none()
+        && lm_head_fp8.is_none()
+        && !lm_head.weight.is_null()
+        && lm_head.weight != embed.weight
+        && crate::model::glm_head_has_mxfp8_shard()
+        && dflash_head
+            .as_ref()
+            .is_none_or(|h| h.has_quantized_lm_head())
+    {
+        if let Err(e) = gpu.free(lm_head.weight) {
+            tracing::warn!(
+                rank = config.ep_rank,
+                "worker BF16 lm_head free failed: {e}"
+            );
+        }
+        store.mark_freed_elsewhere(&[lm_head.weight])?;
+        if let Some(ref mut head) = dflash_head {
+            head.clear_lm_head_shared();
+        }
+        let freed_gib =
+            (config.vocab_size * config.hidden_size * 2) as f64 / (1u64 << 30) as f64;
+        tracing::info!(
+            rank = config.ep_rank,
+            "Freed unused worker BF16 lm_head ({freed_gib:.2} GiB) before KV sizing"
+        );
+        crate::weight_map::DenseWeight {
+            weight: spark_runtime::gpu::DevicePtr::NULL,
+        }
+    } else {
+        lm_head
+    };
+
     let total_mem = gpu.total_memory()?;
     let actual_free = gpu.free_memory()?;
     let gib = kv_budget::gib;
@@ -1025,15 +1069,18 @@ pub fn build_model(
         &ssm_pools.snapshots,
         layers.iter().map(|l| l.aux_bytes_per_token()).sum(),
     );
-    // The drafter's per-sequence context accumulators, taken at request time.
-    let dflash_post_kv = dflash_args.as_ref().map_or(0, |_| {
-        dflash_reserve::bytes(
+    // The drafter's per-sequence context accumulators, taken at request time
+    // only on ranks that actually constructed a DFlash head, sized to its
+    // resolved `ctx_window_len()` (2048 when `--dflash-window-size 2048`).
+    let dflash_post_kv = match (&dflash_head, &dflash_args) {
+        (Some(head), Some(_)) => dflash_reserve::bytes_for_ctx(
             config.dflash_capture_layers.len(),
             config.hidden_size,
-            max_seq_len,
+            head.ctx_window_len(),
             max_batch_size,
-        )
-    });
+        ),
+        _ => 0,
+    };
     if dflash_post_kv > 0 {
         tracing::info!(
             "DFlash context accumulators reserved from the KV \

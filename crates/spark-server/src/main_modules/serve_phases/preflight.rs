@@ -341,7 +341,8 @@ pub(crate) fn preflight_reserve(
         let value_dim = config.linear_num_value_heads * config.linear_value_head_dim;
         let nv = config.linear_num_value_heads;
         let conv_dim = key_dim * 2 + value_dim;
-        if conv_dim > 0 && config.num_ssm_layers() > 0 {
+        // GLM-5 linear-attention layers are KDA (no GDN two-phase buffer).
+        if conv_dim > 0 && config.num_ssm_layers() > 0 && config.model_type != "glm5_next" {
             let sl = if bounded {
                 max_batch_tokens_pre.min(args.max_seq_len)
             } else {
@@ -371,7 +372,7 @@ pub(crate) fn preflight_reserve(
             let value_dim = config.linear_num_value_heads * config.linear_value_head_dim;
             let nv = config.linear_num_value_heads;
             let conv_dim = key_dim * 2 + value_dim;
-            if conv_dim > 0 && config.num_ssm_layers() > 0 {
+            if conv_dim > 0 && config.num_ssm_layers() > 0 && config.model_type != "glm5_next" {
                 (conv_dim * 2) + (nv * 2 * 4) + (value_dim * 2) + (value_dim * 2)
             } else {
                 0

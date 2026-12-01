@@ -137,6 +137,20 @@ pub(super) fn nvfp4_tc_supported(m: u32) -> bool {
 }
 
 impl BlockDiffusionDraftHead {
+    /// Whether the drafter has its own quantized copy of the shared LM head
+    /// (NVFP4, MXFP8, or FP8 mirror), so freeing the target's BF16 `lm_head`
+    /// on a non-leader worker rank leaves no reader behind.
+    pub(crate) fn has_quantized_lm_head(&self) -> bool {
+        self.twins.lm_head_q4.is_some()
+            || self.twins.lm_head_mx.is_some()
+            || self.lm_head_shared_fp8.is_some()
+    }
+
+    /// Clear the shared BF16 LM-head pointer after the target frees it.
+    pub(crate) fn clear_lm_head_shared(&mut self) {
+        self.lm_head_shared = DevicePtr::NULL;
+    }
+
     /// Install the twins the `ATLAS_DFLASH_*` levers request, after the
     /// Phase G FP8 install. main's NVFP4 install is skipped when MXFP8 serves
     /// the layers (its twins would never be read at γ > 4).

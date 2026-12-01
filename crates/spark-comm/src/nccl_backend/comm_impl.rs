@@ -28,7 +28,9 @@ impl CommBackend for NcclBackend {
             if self.try_rdma_all_reduce(ptr, bytes, self.legacy_stream)? {
                 return Ok(());
             }
-            return self.all_reduce_2rank(ptr, bytes, self.legacy_stream);
+            if self.recv_buffer != 0 {
+                return self.all_reduce_2rank(ptr, bytes, self.legacy_stream);
+            }
         }
         if self.try_chain_all_reduce(ptr, bytes, self.legacy_stream)? {
             return Ok(());
@@ -63,15 +65,17 @@ impl CommBackend for NcclBackend {
             if self.try_rdma_all_reduce(ptr, bytes, compute_stream)? {
                 return Ok(());
             }
-            // Use event-based async with 2-rank send/recv path.
-            nccl::record_event(self.compute_done_event, compute_stream)?;
-            nccl::stream_wait_event(self.comm_stream, self.compute_done_event)?;
+            if self.recv_buffer != 0 {
+                // Use event-based async with 2-rank send/recv path.
+                nccl::record_event(self.compute_done_event, compute_stream)?;
+                nccl::stream_wait_event(self.comm_stream, self.compute_done_event)?;
 
-            self.all_reduce_2rank(ptr, bytes, self.comm_stream)?;
+                self.all_reduce_2rank(ptr, bytes, self.comm_stream)?;
 
-            nccl::record_event(self.comm_done_event, self.comm_stream)?;
-            nccl::stream_wait_event(compute_stream, self.comm_done_event)?;
-            return Ok(());
+                nccl::record_event(self.comm_done_event, self.comm_stream)?;
+                nccl::stream_wait_event(compute_stream, self.comm_done_event)?;
+                return Ok(());
+            }
         }
         if self.try_chain_all_reduce(ptr, bytes, compute_stream)? {
             return Ok(());

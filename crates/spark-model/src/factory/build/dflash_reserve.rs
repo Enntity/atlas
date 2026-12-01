@@ -34,16 +34,32 @@ fn drafter_kv_per_seq(c: &DflashConfig, ctx: usize, gamma: usize) -> usize {
     blocks * BLOCK * c.num_hidden_layers * 2 * c.num_key_value_heads * c.head_dim * BF16
 }
 
+/// The context accumulators of `max_batch` sequences for an explicit `ctx`
+/// row capacity (matching `BlockDiffusionDraftHead::ctx_window_len()`).
+pub(super) fn bytes_for_ctx(
+    capture_layers: usize,
+    target_hidden: usize,
+    ctx: usize,
+    max_batch: usize,
+) -> usize {
+    // The accumulator holds the union capture (one per sequence).
+    (ctx + 1) * capture_layers * target_hidden * BF16 * max_batch.max(1)
+}
+
 /// The context accumulators of `max_batch` sequences.
+#[allow(dead_code)]
 pub(super) fn bytes(
     capture_layers: usize,
     target_hidden: usize,
     max_seq_len: usize,
     max_batch: usize,
 ) -> usize {
-    let ctx = ctx_capacity(max_seq_len);
-    // The accumulator holds the union capture (one per sequence).
-    (ctx + 1) * capture_layers * target_hidden * BF16 * max_batch.max(1)
+    bytes_for_ctx(
+        capture_layers,
+        target_hidden,
+        ctx_capacity(max_seq_len),
+        max_batch,
+    )
 }
 
 #[cfg(test)]

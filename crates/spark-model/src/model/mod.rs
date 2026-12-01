@@ -52,7 +52,9 @@ pub(crate) use glm_verify_masks::prepare as prepare_glm_verify_masks;
 pub use glm_verify_sample::SplitRow;
 pub(crate) use glm_verify_sample::prepare as prepare_glm_verify_sample;
 pub(crate) mod graph_flags;
-pub(crate) use glm_vocab_split::prepare_shard_mxfp8 as prepare_glm_head_mxfp8;
+pub(crate) use glm_vocab_split::{
+    has_mxfp8_shard as glm_head_has_mxfp8_shard, prepare_shard_mxfp8 as prepare_glm_head_mxfp8,
+};
 pub(crate) mod dspark_generation;
 #[cfg(test)]
 mod dspark_generation_tests;

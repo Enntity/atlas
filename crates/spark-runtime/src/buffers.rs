@@ -164,6 +164,9 @@ pub struct BufferArena {
     /// Rows `ssm_conv_out_f32` holds at its widest writer's row
     /// (`BufferSizes::conv_wide_rows`), for `zero_dirty`.
     conv_wide_rows: usize,
+    /// Rows `(attn_output, ssm_deinterleaved, ssm_qkvz)` hold at MLA absorbed
+    /// row width (`BufferSizes::mla_wide_rows`), for `zero_dirty`.
+    mla_wide_rows: [usize; 3],
     /// Rows a pass may have written since the arena was last all zero
     /// (`accessors`, `zero_dirty`); `usize::MAX` when unknown.
     dirty_rows: std::sync::atomic::AtomicUsize,
@@ -367,6 +370,7 @@ impl BufferArena {
             lend_unzeroed,
             max_batch_tokens,
             conv_wide_rows: sizes.conv_wide_rows(config, max_batch_tokens),
+            mla_wide_rows: sizes.mla_wide_rows(config, max_batch_tokens),
             dirty_rows: std::sync::atomic::AtomicUsize::new(usize::MAX),
             decode_meta,
             sizes,

@@ -89,7 +89,7 @@ impl TransformerModel {
                     h as u32,
                     stream,
                 )?;
-            } else {
+            } else if !self.worker_bf16_lm_head_freed() {
                 ops::dense_gemv(
                     self.gpu.as_ref(),
                     self.dense_gemv_kernel,

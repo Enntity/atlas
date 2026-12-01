@@ -40,6 +40,9 @@ impl TransformerModel {
                 stream,
             )?;
         }
+        if self.worker_bf16_lm_head_freed() {
+            return Ok(vec![Vec::new(); options.len()]);
+        }
         if self.lm_head_nvfp4.is_none() && self.lm_head_fp8.is_none() {
             let head = self.lm_head_weight.weight;
             return self.score_head_gathered(normed, options, stream, head.0, |t, buf| {

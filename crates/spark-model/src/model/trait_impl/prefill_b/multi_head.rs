@@ -52,6 +52,7 @@ impl TransformerModel {
         if n < 2
             || self.lm_head_fp8.is_some()
             || self.lm_head_nvfp4.is_some()
+            || self.lm_head_weight.weight.is_null()
             || self.overlays.is_some()
             || self.logit_softcap_kernel.0 != 0
             || self.dense_gemv_batchm_kernel.0 == 0

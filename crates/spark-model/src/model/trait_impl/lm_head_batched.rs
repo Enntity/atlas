@@ -110,6 +110,9 @@ impl TransformerModel {
         stream: u64,
     ) -> Result<DevicePtr> {
         let logits = self.buffers.logits();
+        if self.worker_bf16_lm_head_freed() {
+            return Ok(logits);
+        }
         let v = self.config.vocab_size;
         // qwen3_5's batch lever (`exact_verify.rs`): each row the single-row
         // decode head's bytes (`dense_gemv_bf16` arithmetic, 8 rows a pass

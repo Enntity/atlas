@@ -39,9 +39,9 @@ fn long_context_dflash_lane_resolves_tp_local_topology_before_reserve() {
                     reserve.resolved_prefill.as_ref().unwrap().max_batch_tokens,
                     rows
                 );
-                let gdn = rows * (12288 * 2 + 32 * 2 * 4 + 4096 * 2 * 2);
-                assert_eq!(reserve.gdn_two_phase_bytes, gdn);
-                assert_eq!(reserve.inference_reserve, gdn + (512usize << 20));
+                // GLM-5 uses KDA, never Qwen3's GDN two-phase buffer.
+                assert_eq!(reserve.gdn_two_phase_bytes, 0);
+                assert_eq!(reserve.inference_reserve, 512usize << 20);
                 assert_eq!(
                     reserve.buffer_arena_bytes,
                     spark_runtime::buffers::BufferSizes::from_config(

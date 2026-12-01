@@ -8,7 +8,7 @@ use super::BlockDiffusionDraftHead;
 impl BlockDiffusionDraftHead {
     /// Rows of the per-sequence context accumulator: the drafter window,
     /// capped at `max_seq_len`.
-    pub(super) fn ctx_window_len(&self) -> usize {
+    pub(crate) fn ctx_window_len(&self) -> usize {
         let capacity = self.ctx_window.min(self.max_seq_len);
         if self.query_causal {
             capacity
