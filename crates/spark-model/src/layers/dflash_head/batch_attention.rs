@@ -76,6 +76,7 @@ impl BlockDiffusionDraftHead {
             self.head_dim as u32,
             16,
             self.layer_attn_window(layer_idx),
+            self.attn_causal(),
             1.0 / (self.head_dim as f32).sqrt(),
             sinks,
             stream,

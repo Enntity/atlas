@@ -53,6 +53,9 @@ const NONE: u32 = u32::MAX;
 
 /// Every rank's records, rank by rank (allocated at load, before KV sizing).
 static RECORDS: OnceLock<DevicePtr> = OnceLock::new();
+/// Pinned host staging for `RECORDS` D2H on rank 0 (avoids the 1–3 ms GB10
+/// pageable `copy_d2h` stall on every `T > 0` sampled verify step).
+static RECORDS_HOST_PINNED: OnceLock<usize> = OnceLock::new();
 
 /// One sampled verify row as the head sees it: the tokens present, with their
 /// logits, and what the absent ones add up to (`None`: nothing is absent).
@@ -70,11 +73,17 @@ pub(crate) fn prepare(
     if config.model_type != "glm5_next" || !super::glm_vocab_split::serves(config.ep_world_size) {
         return Ok(());
     }
-    let buf = gpu.alloc(config.ep_world_size * RANK_BYTES)?;
+    let total_bytes = config.ep_world_size * RANK_BYTES;
+    let buf = gpu.alloc(total_bytes)?;
     ensure!(
         RECORDS.set(buf).is_ok(),
         "GLM sampled verify records attached twice"
     );
+    if let Ok(pinned) = gpu.alloc_host_pinned(total_bytes)
+        && !pinned.is_null()
+    {
+        let _ = RECORDS_HOST_PINNED.set(pinned as usize);
+    }
     Ok(())
 }
 
@@ -200,13 +209,25 @@ impl TransformerModel {
         self.ep_broadcast_tokens(&words)?;
         let (base, ranks) = self.exchange_candidates(&words)?;
         let stream = self.gpu.default_stream();
-        self.gpu.synchronize(stream)?;
-        let mut host = vec![0u8; ranks * RANK_BYTES];
-        self.gpu.copy_d2h(base, &mut host)?;
-        let words: Vec<u32> = host
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
+        let bytes = ranks * RANK_BYTES;
+        let words: Vec<u32> = if let Some(&host_addr) = RECORDS_HOST_PINNED.get() {
+            // SAFETY: `host_addr` is a pinned host allocation of `ranks * RANK_BYTES`
+            // from `prepare()`, and `glm_verify_candidates` runs serially on rank 0.
+            let slice = unsafe { std::slice::from_raw_parts_mut(host_addr as *mut u8, bytes) };
+            self.gpu.copy_d2h_async(base, slice, stream)?;
+            self.gpu.synchronize(stream)?;
+            slice
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        } else {
+            self.gpu.synchronize(stream)?;
+            let mut host = vec![0u8; bytes];
+            self.gpu.copy_d2h(base, &mut host)?;
+            host.chunks_exact(4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        };
         let per_rank: Vec<&[u32]> = words.chunks_exact(RANK_BYTES / 4).collect();
         merge_records(&per_rank, rows, temperature, specials)
     }

@@ -70,7 +70,7 @@ pub(super) fn try_step_verify_tree(
         a.abort_on_engine_error(format_args!("sync_secondary: {e:#}"));
         return true;
     }
-    let step_timing = std::env::var("ATLAS_DFLASH_STEP_TIMING").ok().as_deref() == Some("1");
+    let step_timing = super::dflash_step_timing_enabled();
     let k = tree.rows();
     let t_verify = std::time::Instant::now();
     let argmax = match model.decode_verify_dflash_tree(&tree, &mut a.seq) {

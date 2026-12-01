@@ -257,13 +257,15 @@ pub(crate) fn set_pair_expert_tp(on: bool) {
     let _ = PAIR_EXPERT_TP.set(on);
 }
 
-/// Whether a lone owner's 2-row verify is priced on its row line instead of
-/// carrying [`LONE_TWO_ROWS_MS`]: on the pair under expert TP, where it runs
-/// the grouped path its 3-row verify does and measured 42.0 ms against 47.4
-/// (SparkGLM 0.3.2, prose, 2026-11-11, `ATLAS_DFLASH_FIXED_WIDTH=1`). A
-/// single GPU and a pair without expert TP still take the fused path.
+/// Whether a lone owner's 2-row verify runs the grouped path (expert TP,
+/// no fused `forward_k2` overhead): both TP2 pair and TP4 chain under expert
+/// TP run the grouped path for 2-row verifies.
 pub(super) fn lone_two_on_row_line() -> bool {
     !on_chain() && PAIR_EXPERT_TP.get().copied().unwrap_or(false)
+}
+
+fn chain_expert_tp() -> bool {
+    PAIR_EXPERT_TP.get().copied().unwrap_or(false)
 }
 
 /// Verify step cost in ms on the TP4 chain for `owners` owners of `rows`
@@ -276,12 +278,16 @@ pub(super) fn lone_two_on_row_line() -> bool {
 /// five to seven, a 64-row budget then) within 8%. Past the verify budget
 /// (`glm_long_owner::ROW_BUDGET`) it is infinite.
 pub(super) fn chain_step_ms(owners: usize, rows: usize) -> f32 {
+    chain_step_ms_with(owners, rows, chain_expert_tp())
+}
+
+pub(super) fn chain_step_ms_with(owners: usize, rows: usize, expert_tp: bool) -> f32 {
     const BASE: [f32; 8] = [19.0, 30.0, 37.0, 50.0, 56.0, 62.8, 66.8, 68.0];
     let owners = owners.clamp(1, 8);
     if owners * rows > spark_model::layer::glm_long_owner::ROW_BUDGET {
         return f32::INFINITY;
     }
-    let lone_two = if owners == 1 && rows <= 2 {
+    let lone_two = if owners == 1 && rows <= 2 && !expert_tp {
         LONE_TWO_ROWS_MS
     } else {
         0.0

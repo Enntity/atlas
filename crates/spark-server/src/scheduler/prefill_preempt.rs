@@ -22,7 +22,9 @@
 
 use anyhow::Result;
 use spark_model::model::kv_admission::kv_admission_refusal;
-use spark_model::traits::{ChunkStep, EP_CMD_PREFILL_SLICE, Model, SequenceState};
+use spark_model::traits::{
+    ChunkStep, EP_CMD_PREFILL_CACHED, EP_CMD_PREFILL_SLICE, Model, SequenceState,
+};
 
 use super::lifecycle::send_error;
 use super::types::ActiveSeq;
@@ -124,10 +126,27 @@ fn send_and_run(
         model.ep_broadcast_cmd_for_seq(slot, EP_CMD_PREFILL_SLICE)?;
         model.ep_broadcast_cmd(n)?;
     }
-    model.ep_broadcast_cmd_for_seq(slot, 0xFFFFFFF0)?;
+    let cached_prompt = model.supports_cached_ep_prompt()
+        && !prompt.is_empty()
+        && seq.ep_prompt_sent == prompt.len();
+    let cmd = if cached_prompt {
+        EP_CMD_PREFILL_CACHED
+    } else {
+        0xFFFFFFF0
+    };
+    model.ep_broadcast_cmd_for_seq(slot, cmd)?;
     model.ep_broadcast_cmd((end - start) as u32)?;
     model.ep_broadcast_cmd(start as u32)?;
     model.ep_broadcast_cmd(prompt.len() as u32)?;
-    model.ep_broadcast_tokens(prompt)?;
-    model.prefill_chunk_slice(prompt, seq, start, end - start, is_last, stream, layers)
+    if !cached_prompt {
+        model.ep_broadcast_tokens(prompt)?;
+        if model.supports_cached_ep_prompt() {
+            seq.ep_prompt_sent = prompt.len();
+        }
+    }
+    let step = model.prefill_chunk_slice(prompt, seq, start, end - start, is_last, stream, layers)?;
+    if is_last && matches!(step, ChunkStep::Done(_)) {
+        seq.ep_prompt_sent = 0;
+    }
+    Ok(step)
 }

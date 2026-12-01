@@ -167,6 +167,13 @@ pub trait Model: Send + Sync {
     /// the driver could outlive the model whose device symbols it writes.
     fn poll_innerq(&self) {}
 
+    /// Whether this model's EP worker supports [`crate::traits::EP_CMD_PREFILL_CACHED`]
+    /// (caching the prompt token slice per sequence on chunk 0 so chunks 1..N,
+    /// layer slices, and retries avoid re-broadcasting the full prompt).
+    fn supports_cached_ep_prompt(&self) -> bool {
+        false
+    }
+
     /// True when this model implements run-to-completion beam search
     /// ([`Self::generate_beam_batch`]). Default `false` — only encoder-decoder
     /// translation models (NLLB) override it.

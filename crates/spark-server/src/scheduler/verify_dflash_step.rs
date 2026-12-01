@@ -15,6 +15,31 @@ pub(super) use think_end::accept_with_forced_think_end;
 
 pub(super) use glm_owner::step_verify_glm_long_strict;
 
+pub(super) fn dflash_step_timing_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_DFLASH_STEP_TIMING").as_deref() == Ok("1"))
+}
+
+fn mtp_step_timing_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_MTP_TIMING").as_deref() == Ok("1"))
+}
+
+fn lightning_verify_token_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_LIGHTNING_VERIFY_TOKEN_TRACE").as_deref() == Ok("1"))
+}
+
+fn dflash_verify_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_DFLASH_VERIFY_TRACE").as_deref() == Ok("1"))
+}
+
+fn dflash_eagle_fix_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_DFLASH_EAGLE_FIX").as_deref() == Ok("1"))
+}
+
 /// Width-generic γ-token verify with accept-prefix. `draft_conf` is the
 /// drafter's confidence in `drafts` (`ActiveSeq::take_drafts`; empty when
 /// not measured).
@@ -141,12 +166,11 @@ fn step_verify_dflash_inner(
     // The ledger never had this split — it guessed "FFN + double sweep". This
     // measures it. Gated so the hot path pays nothing when the env is unset.
     // Native MTP and DFlash have separate timing switches.
-    let timing_env = if model.native_mtp_enabled() {
-        "ATLAS_MTP_TIMING"
+    let step_timing = if model.native_mtp_enabled() {
+        mtp_step_timing_enabled()
     } else {
-        "ATLAS_DFLASH_STEP_TIMING"
+        dflash_step_timing_enabled()
     };
-    let step_timing = std::env::var(timing_env).ok().as_deref() == Some("1");
     let t_verify = std::time::Instant::now();
     let verified_argmax = match model.decode_verify_dflash(&tokens, &mut a.seq, 0) {
         Ok(v) => v,
@@ -207,7 +231,7 @@ pub(super) fn verify_dflash_tail(
     record_stats: bool,
 ) -> Option<usize> {
     let native_mtp = model.native_mtp_enabled();
-    let raw_trace = if std::env::var("ATLAS_LIGHTNING_VERIFY_TOKEN_TRACE").as_deref() == Ok("1") {
+    let raw_trace = if lightning_verify_token_trace_enabled() {
         Some(verified_argmax.clone())
     } else {
         None
@@ -326,7 +350,7 @@ pub(super) fn verify_dflash_tail(
             num_accepted
         );
     }
-    if std::env::var("ATLAS_DFLASH_VERIFY_TRACE").ok().as_deref() == Some("1") {
+    if dflash_verify_trace_enabled() {
         let n = drafts.len().min(verified.len()).min(4);
         tracing::info!(
             "DFLASH CMP last={} drafts[0..{n}]={:?} verified[0..{n}]={:?} accepted={}",
@@ -388,7 +412,7 @@ pub(super) fn verify_dflash_tail(
                 tracing::error!("commit_ctx (kgamma): {e:#}");
             }
         } else {
-            let eagle_fix = std::env::var("ATLAS_DFLASH_EAGLE_FIX").ok().as_deref() == Some("1");
+            let eagle_fix = dflash_eagle_fix_enabled();
             if eagle_fix
                 && let Err(e) =
                     model.dflash_eagle_kgamma_append(&mut a.seq, num_accepted, pre_verify_len)

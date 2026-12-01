@@ -217,6 +217,13 @@ pub struct SequenceState {
     /// that share its prefix (`ATLAS_GLM_PC_INFLIGHT`, [`EP_CMD_PC_PLANT`]).
     /// Becomes `pc_branch_at` at the first chunk where it is still ahead.
     pub pc_plant_at: Option<usize>,
+    /// Head: length of the prompt already broadcast to EP workers for this
+    /// sequence (so chunks 1..N, retries and layer slices send
+    /// [`EP_CMD_PREFILL_CACHED`] with zero token bytes).
+    pub ep_prompt_sent: usize,
+    /// Worker: full prompt cached from this sequence's initial `0xFFFFFFF0`
+    /// broadcast, reused across subsequent [`EP_CMD_PREFILL_CACHED`] chunks.
+    pub ep_prompt_tokens: Vec<u32>,
     /// This prefill's pass stopped between layers
     /// ([`Model::prefill_chunk_slice`]). Until the same chunk call ends it,
     /// the sequence's layer states are ahead of `seq_len` and `tokens`.
@@ -361,6 +368,8 @@ impl SequenceState {
             prefix_lookup_skip: false,
             pc_branch_at: None,
             pc_plant_at: None,
+            ep_prompt_sent: 0,
+            ep_prompt_tokens: Vec::new(),
             paused_pass: None,
             finish_leaf: Default::default(),
             kv_valid_tokens: 0,
@@ -493,5 +502,5 @@ mod seq_vision;
 pub use eos_ban::EosBan;
 pub use logprobs::*;
 pub use model::{BeamReq, Model, ScoreInput, ScorePackInfo, UnknownScorePack, padded_batch_n};
-pub use model_defaults::{EP_CMD_PC_PLANT, EP_CMD_PREFILL_SLICE};
+pub use model_defaults::{EP_CMD_PC_PLANT, EP_CMD_PREFILL_CACHED, EP_CMD_PREFILL_SLICE};
 pub use seq_vision::SeqVision;

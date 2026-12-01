@@ -51,6 +51,17 @@ impl BlockDiffusionDraftHead {
         ctx: &crate::layer::ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        self.batched_head_logits_from(self.batch_norm, batch_rows, ctx, stream)
+    }
+
+    /// The shared LM head over `input` (`[batch_rows, hidden]` BF16) into `batch_logits`.
+    pub(super) fn batched_head_logits_from(
+        &self,
+        input: spark_runtime::gpu::DevicePtr,
+        batch_rows: u32,
+        ctx: &crate::layer::ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
         let hidden = u32::try_from(self.hidden_size)
             .map_err(|_| anyhow::anyhow!("DFlash hidden width exceeds u32"))?;
         let vocab = u32::try_from(self.vocab_size)
@@ -63,7 +74,7 @@ impl BlockDiffusionDraftHead {
             crate::layers::ops::fp8_gemm_n128_row_scaled(
                 ctx.gpu,
                 self.kernels.fp8_gemm_n128_row_scaled,
-                self.batch_norm,
+                input,
                 fp8,
                 self.batch_logits,
                 batch_rows,
@@ -91,7 +102,7 @@ impl BlockDiffusionDraftHead {
                     crate::layers::ops::w4a16_gemv_batchm(
                         ctx.gpu,
                         kernel,
-                        self.batch_norm.offset(row as usize * hidden as usize * 2),
+                        input.offset(row as usize * hidden as usize * 2),
                         nvfp4,
                         self.batch_logits.offset(row as usize * vocab as usize * 2),
                         rows,
@@ -113,7 +124,7 @@ impl BlockDiffusionDraftHead {
                 crate::layers::ops::w4a16_gemm(
                     ctx.gpu,
                     self.kernels.w4a16_gemm,
-                    self.batch_norm,
+                    input,
                     nvfp4,
                     self.batch_logits,
                     batch_rows,
@@ -127,7 +138,7 @@ impl BlockDiffusionDraftHead {
             // same dispatch as the serial tail.
             self.project_head(
                 ctx.gpu,
-                self.batch_norm,
+                input,
                 self.batch_logits,
                 batch_rows,
                 stream,

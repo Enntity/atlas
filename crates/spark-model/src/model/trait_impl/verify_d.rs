@@ -440,9 +440,9 @@ impl TransformerModel {
                 det.tap("v_final", normed, (0, k), h * bf16);
             }
 
-            // LM head + argmax for K tokens, inside the graph (fixed scratch
-            // addresses — graph-safe).
-            let argmax_out = self.buffers.scratch();
+            // LM head + argmax for K tokens, inside the graph (fixed device
+            // address — graph-safe; host-mapped on UMA for zero-copy readback).
+            let argmax_out = self.verify_argmax_out(k);
             let split_argmax =
                 self.glm_split_head_argmax(normed, k, argmax_out, (ban_rows, &ban), allow, stream)?;
             if split_argmax && self.native_glm_mtp {

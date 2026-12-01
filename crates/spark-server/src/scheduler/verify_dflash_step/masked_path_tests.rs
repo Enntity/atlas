@@ -164,12 +164,26 @@ fn masked_path_matches_serial_after_close_and_across_in_span_close() {
     for (inside, raw) in [(false, vec![99, 98, 44]), (true, vec![99, 99, 98])] {
         let (got, wire, want) = run(true, inside, &raw);
         assert_eq!(got, want, "inside={inside}; wire={wire:?}");
-        assert!(wire.contains(&"full 3".to_string()), "{wire:?}");
-        let full = wire.iter().position(|s| s == "full 3").unwrap();
+        let exchange = wire
+            .iter()
+            .position(|s| s == "candidates 3" || s == "full 3")
+            .unwrap_or_else(|| panic!("expected split exchange in {wire:?}"));
         let verdict = wire.iter().position(|s| s == "cmd 0x2").unwrap();
         assert!(
-            full < verdict,
-            "rows gathered before accepted-prefix verdict"
+            exchange < verdict,
+            "rows gathered before accepted-prefix verdict: {wire:?}"
+        );
+    }
+    // Unmasked greedy rows skip both candidates and full-row gathers completely
+    // while remaining bit-identical to serial decode.
+    for (inside, raw) in [(false, vec![44, 45, 46]), (true, vec![44, 45, 46])] {
+        let (got, wire, want) = run(true, inside, &raw);
+        assert_eq!(got, want, "unmasked inside={inside}; wire={wire:?}");
+        assert!(
+            !wire
+                .iter()
+                .any(|s| s.starts_with("candidates ") || s.starts_with("full ")),
+            "unmasked greedy span should do zero split exchange: {wire:?}"
         );
     }
 }

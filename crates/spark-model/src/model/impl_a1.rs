@@ -500,6 +500,18 @@ impl TransformerModel {
         // Secondary stream + event for pipelining checkpoint D2D with MTP propose.
         let secondary_stream = gpu.create_stream()?;
         let secondary_event = gpu.create_event()?;
+        let verify_done_event = gpu.create_event()?;
+        // Host-mapped verify argmax buffer (64 u32s = 256 B) for zero-copy UMA readback.
+        let (verify_argmax_dev, verify_argmax_host) = match gpu.alloc_host_pinned(256) {
+            Ok(host) => match gpu.host_ptr_to_device(host) {
+                Ok(dev) => (dev, host),
+                Err(_) => {
+                    let _ = gpu.free_host_pinned(host, 256);
+                    (DevicePtr::NULL, std::ptr::null_mut())
+                }
+            },
+            Err(_) => (DevicePtr::NULL, std::ptr::null_mut()),
+        };
         // Event ordering SSM-snapshot saves (default stream) before a warm
         // Marconi restore (prefill stream). See `snapshot_event` doc in types.rs.
         let snapshot_event = gpu.create_event()?;
@@ -824,6 +836,9 @@ impl TransformerModel {
             warm,
             secondary_stream,
             secondary_event,
+            verify_done_event,
+            verify_argmax_dev,
+            verify_argmax_host,
             gdn_fuse: Default::default(),
             snapshot_event,
             comm,

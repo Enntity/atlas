@@ -29,21 +29,20 @@ impl TransformerModel {
     /// Rank 0 sends `words`; another rank receives as many in their place.
     /// Returns the message on every rank.
     ///
-    /// Each side still drains its stream at the message, as the broadcast
-    /// path does (the head's synchronous upload, the worker's sync before its
-    /// copy back), so the host work that follows a command word sees every
-    /// earlier kernel finished on either path.
+    /// The command ring lives in host memory and carries pure control metadata
+    /// (opcodes, slots, token IDs, verdicts), never GPU buffers. Skipping a
+    /// stream drain per word lets multi-word headers and owner tails pipeline
+    /// back-to-back on the CUDA stream without CPU-GPU bubbles; worker commands
+    /// that free or host-inspect GPU resources (`0xFFFFFFF1`, `0xFFFFFFF8`,
+    /// `EP_CMD_PC_PLANT`, `EP_CMD_VISION_STATE`, `0xFFFFFFFF`) sync explicitly.
     pub(super) fn ep_cmd_words(&self, words: &[u32]) -> Result<Vec<u32>> {
         let comm = self.comm.as_ref().expect("ep_cmd_words without comm");
-        let stream = self.gpu.default_stream();
         if comm.rank() == 0 {
-            self.gpu.synchronize(stream)?;
             comm.send_command_words(words)?;
             Ok(words.to_vec())
         } else {
             let mut received = vec![0u32; words.len()];
             comm.recv_command_words(&mut received)?;
-            self.gpu.synchronize(stream)?;
             Ok(received)
         }
     }

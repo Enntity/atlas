@@ -427,7 +427,7 @@ impl TransformerModel {
             self.config.rms_norm_eps as f32,
             stream,
         )?;
-        let argmax = self.buffers.scratch();
+        let argmax = self.verify_argmax_out(total);
         let split =
             self.glm_split_head_argmax(normed, total, argmax, (ban_rows, &ban), allow, stream)?;
         if split && self.native_glm_mtp {
@@ -464,12 +464,12 @@ impl TransformerModel {
             true,
             stream,
         )?;
-        let mut buf = vec![0u8; total * 4];
-        self.gpu.copy_d2h(argmax, &mut buf)?;
-        let ids: Vec<u32> = buf
-            .chunks_exact(4)
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-            .collect();
+        let is_worker = self.comm.as_ref().is_some_and(|c| c.rank() != 0);
+        let ids = if is_worker && snapshot.is_none() {
+            Vec::new()
+        } else {
+            self.read_verify_argmax(total, stream)?
+        };
         if let Some(snapshot) = snapshot {
             drop(kv_cache);
             let masked = allow.is_some();

@@ -95,6 +95,10 @@ impl Model for TransformerModel {
         self.lightning_dspark_identity.policy()
     }
 
+    fn supports_cached_ep_prompt(&self) -> bool {
+        self.comm.is_some()
+    }
+
     fn teardown(&mut self) -> Result<()> {
         self.release_pools()
     }

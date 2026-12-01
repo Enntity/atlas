@@ -199,6 +199,9 @@ impl CommBackend for NcclBackend {
     }
 
     fn broadcast_async(&self, ptr: u64, bytes: usize, root: usize, stream: u64) -> Result<bool> {
+        if self.try_rdma_broadcast(ptr, bytes, root, stream)? {
+            return Ok(true);
+        }
         self.try_chain_broadcast_parts(ptr, bytes, root, stream)
     }
 

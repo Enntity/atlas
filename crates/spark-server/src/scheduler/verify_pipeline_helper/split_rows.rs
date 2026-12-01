@@ -35,17 +35,28 @@ pub(in crate::scheduler) fn split_verify_picks(
 ) -> anyhow::Result<Vec<u32>> {
     let k = argmax_ids.len();
     let vocab = model.vocab_size();
-    let t = std::time::Instant::now();
-    let rows = if candidates_serve(a, ctx, k) {
-        Some(model.verify_split_candidates(k, a.temperature, &specials(a, ctx))?)
-    } else {
-        None
-    };
-    ctx.timing.record(Phase::D2h, t);
+    let mut rows: Option<Vec<spark_model::model::SplitRow>> = None;
+    let mut rows_checked = false;
     let mut whole: Option<HostRows> = None;
     let mut view = VIEW.with(|v| std::mem::take(&mut *v.borrow_mut()));
     let mut ids: Vec<u32> = Vec::new();
     let picks = super::selection::span_picks(k, a, ctx, Some(drafts), |i, a| {
+        if let Some(pick) = greedy_raw_pick(argmax_ids[i], a, ctx) {
+            return Ok(pick);
+        }
+        if !rows_checked {
+            rows_checked = true;
+            if candidates_serve(a, ctx, k) {
+                let t = std::time::Instant::now();
+                let temp = if a.temperature > 0.0 && !ctx.sampling.force_temp_zero {
+                    a.temperature
+                } else {
+                    1.0
+                };
+                rows = Some(model.verify_split_candidates(k, temp, &specials(a, ctx))?);
+                ctx.timing.record(Phase::D2h, t);
+            }
+        }
         if let Some(row) = rows.as_ref().map(|r| &r[i]) {
             view.clear();
             view.resize(vocab, f32::NAN);
@@ -79,22 +90,131 @@ pub(in crate::scheduler) fn split_verify_picks(
     picks
 }
 
-/// Whether the candidates can serve this sequence's rows: a sampled row whose
-/// pipeline acts on the special tokens alone (no grammar, neutral penalties
-/// and bias, nothing forced, no loop steer, no F2 confidence sums).
+/// Whether `ForcedThinkEndInjector` can fire or tick `sentence_defer_count` on
+/// this row's state.
+fn forced_think_end_armed(a: &ActiveSeq) -> bool {
+    use crate::scheduler::confidence::{
+        MAX_SENTENCE_DEFER_TOKENS, THINK_DEFER_ABS_CEILING, THINK_DEFER_BUDGET_FACTOR,
+    };
+    if !a.inside_thinking {
+        return false;
+    }
+    let defer_hard_override = match a.thinking_budget {
+        Some(b) => a.thinking_tokens >= b.saturating_mul(THINK_DEFER_BUDGET_FACTOR),
+        None => a.thinking_tokens >= THINK_DEFER_ABS_CEILING,
+    } || a.sentence_defer_count >= MAX_SENTENCE_DEFER_TOKENS;
+    a.force_end_thinking || defer_hard_override
+}
+
+/// Per-row greedy fast path on the split head: when `raw` (already computed by
+/// the split GPU argmax) is provably invariant under every active pipeline
+/// stage and penalty at this row's `SpanShadow` state, return `Some(raw)` with
+/// zero RDMA gather, zero stream sync, and zero host dequant.
+fn greedy_raw_pick(raw: u32, a: &ActiveSeq, ctx: &LogitsContext) -> Option<u32> {
+    if !ctx.sampling.fast_masked || ctx.sampling.adadec_diagnostic {
+        return None;
+    }
+    let greedy = a.temperature == 0.0 || ctx.sampling.force_temp_zero;
+    if !greedy {
+        return None;
+    }
+    if crate::scheduler::min_tokens_ban::banned_ids(a).is_some_and(|b| b.contains(&raw))
+        || crate::scheduler::loop_steer::banned_token(a) == Some(raw)
+    {
+        return None;
+    }
+    if ctx.sampling.force_temp_zero {
+        return Some(raw);
+    }
+    // Stage 1 (F2): mutates confidence streak from full softmax.
+    let f2_runs = !ctx.sampling.disable_watchdogs
+        && a.inside_thinking
+        && !a.force_end_thinking
+        && a.thinking_tokens >= 400
+        && ctx.watchdog.confidence_early_stop;
+    if f2_runs || forced_think_end_armed(a) {
+        return None;
+    }
+    // Stage 2 (MidWordThinkEndMask): masks `think_end` while thinking.
+    if !ctx.sampling.disable_watchdogs
+        && ctx.glm_tool_boundary.is_none()
+        && ctx.limits.message_open.is_none()
+        && a.inside_thinking
+        && Some(raw) == ctx.think_end_token
+    {
+        return None;
+    }
+    // Stage 3 (PostCloseThinkMask): masks `think_end` / `think_start`.
+    if a.think_ended {
+        if ctx.limits.message_open.is_some() {
+            if a.think_force_closed && Some(raw) == a.think_start_token {
+                return None;
+            }
+        } else if Some(raw) == ctx.think_end_token || Some(raw) == a.think_start_token {
+            return None;
+        }
+    }
+    // Stage 4 (ToolCallDuringThinkingMask): masks or lowers `tool_call_start`.
+    let native_boundary = a.tools_present
+        && ctx.glm_tool_boundary.is_some()
+        && ctx.glm_tool_boundary == ctx.tool_call_start_token;
+    if ((a.inside_thinking && !native_boundary) || (!a.inside_thinking && a.suppress_tool_call))
+        && Some(raw) == ctx.tool_call_start_token
+    {
+        return None;
+    }
+    // Stage 6 (PinToToolCallStart) and Stages 7-8 (active grammar).
+    if (crate::scheduler::fast_greedy::tool_pin_armed(a) && ctx.tool_call_start_token.is_some())
+        || a.grammar_state.as_ref().is_some_and(|gs| !gs.is_terminated())
+    {
+        return None;
+    }
+    // Penalties + bias: non-raising biases that do not touch `raw` (including
+    // the A4 `-8.0` floor on `</think>` and hard `-inf` bans) cannot move the
+    // argmax away from `raw`.
+    let p = crate::scheduler::sample_step::verify_penalty_params(a);
+    let penalties_neutral = p.repetition_penalty == 1.0
+        && p.presence_penalty == 0.0
+        && p.frequency_penalty == 0.0
+        && p.lz_penalty == 0.0
+        && p.dry_multiplier == 0.0
+        && p.logit_bias
+            .iter()
+            .all(|&(id, delta)| delta <= 0.0 && (id != raw || delta == 0.0));
+    penalties_neutral.then_some(raw)
+}
+
+/// Whether the candidates can serve this sequence's rows: either a sampled row
+/// whose pipeline acts on the special tokens alone (no grammar, neutral
+/// penalties and bias, nothing forced, no loop steer, no F2 confidence sums),
+/// or a greedy row with non-raising biases (e.g. a masked special token or A4
+/// floor) whose argmax can be decided by the top-64 candidates without
+/// fetching whole `[K, vocab]` rows.
 fn candidates_serve(a: &ActiveSeq, ctx: &LogitsContext, k: usize) -> bool {
     use crate::scheduler::fast_greedy::{PenaltyGate, classify_penalties, tool_pin_armed};
-    a.temperature > 0.0
-        && ctx.sampling.mtp_verify_sample
-        && !ctx.sampling.force_temp_zero
+    let common = !ctx.sampling.adadec_diagnostic
         && a.grammar_state.is_none()
         && !a.require_tool_call
         && !tool_pin_armed(a)
-        && !(a.inside_thinking && a.force_end_thinking)
+        && !forced_think_end_armed(a)
         && a.loop_steers >= a.loop_steer_max
-        && !super::prepick::f2_may_run(a, ctx, k)
-        && classify_penalties(&crate::scheduler::sample_step::verify_penalty_params(a))
-            == PenaltyGate::Neutral
+        && !super::prepick::f2_may_run(a, ctx, k);
+    if !common {
+        return false;
+    }
+    let p = crate::scheduler::sample_step::verify_penalty_params(a);
+    if a.temperature > 0.0 && ctx.sampling.mtp_verify_sample && !ctx.sampling.force_temp_zero {
+        classify_penalties(&p) == PenaltyGate::Neutral
+    } else if a.temperature == 0.0 || ctx.sampling.force_temp_zero {
+        p.repetition_penalty == 1.0
+            && p.presence_penalty == 0.0
+            && p.frequency_penalty == 0.0
+            && p.lz_penalty == 0.0
+            && p.dry_multiplier == 0.0
+            && p.logit_bias.iter().all(|&(_, delta)| delta <= 0.0)
+    } else {
+        false
+    }
 }
 
 /// The tokens the pipeline masks or biases on such a row.

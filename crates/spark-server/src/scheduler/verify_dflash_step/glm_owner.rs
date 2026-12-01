@@ -211,7 +211,7 @@ fn owner_step(
         .collect();
     let flat: Vec<u32> = tokens.concat();
     let positions: Vec<usize> = group.iter().map(|a| a.seq.seq_len).collect();
-    let step_timing = std::env::var("ATLAS_DFLASH_STEP_TIMING").ok().as_deref() == Some("1");
+    let step_timing = super::dflash_step_timing_enabled();
     let t_verify = std::time::Instant::now();
     let verified = {
         let mut seqs: Vec<&mut SequenceState> = group.iter_mut().map(|a| &mut a.seq).collect();

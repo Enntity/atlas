@@ -36,6 +36,11 @@ impl Drop for TransformerModel {
         // never ran (the buffer is allocated on first spill).
         self.ssm_snapshots.free_staging(self.gpu.as_ref());
         self.dflash_warm_store.free(self.gpu.as_ref());
+        if !self.verify_argmax_host.is_null()
+            && let Err(e) = self.gpu.free_host_pinned(self.verify_argmax_host, 256)
+        {
+            tracing::warn!("verify argmax host-mapped buffer release: {e:#}");
+        }
         // Page-locked verify block-table staging (`pinned_upload.rs`); no-op
         // when the switch never ran.
         if let Err(e) = self.verify_bt_stage.lock().release(self.gpu.as_ref()) {

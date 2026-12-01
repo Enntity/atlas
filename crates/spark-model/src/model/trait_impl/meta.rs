@@ -403,6 +403,8 @@ impl TransformerModel {
             prefix_lookup_skip: false,
             pc_branch_at: None,
             pc_plant_at: None,
+            ep_prompt_sent: 0,
+            ep_prompt_tokens: Vec::new(),
             paused_pass: None,
             finish_leaf: Default::default(),
             kv_valid_tokens: 0,

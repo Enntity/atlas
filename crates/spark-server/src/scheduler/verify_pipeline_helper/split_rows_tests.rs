@@ -178,3 +178,27 @@ fn split_head_speculation_samples_what_serial_decode_samples() {
         }
     }
 }
+
+#[test]
+fn split_head_greedy_unmasked_skips_exchange_and_matches_serial() {
+    for seed in 0..4u64 {
+        SCRIPT.with(|s| {
+            *s.borrow_mut() = Some(Script {
+                rows: rows(seed * 97 + 11),
+                cursor: 0,
+            })
+        });
+        let verify = Arc::new(VerifyScript::default());
+        let m = model(&verify);
+        let p: Params = (0.0, 0, 1.0, 0.0, 0.0);
+        let want = serial(&m, p, seed);
+        let got = speculative(&m, p, seed, &want);
+        assert_eq!(got, want, "greedy seed {seed}");
+        let log = verify.log.lock().unwrap();
+        assert!(
+            log.is_empty(),
+            "greedy neutral chat should issue zero split exchanges, got {log:?}"
+        );
+        SCRIPT.with(|s| *s.borrow_mut() = None);
+    }
+}

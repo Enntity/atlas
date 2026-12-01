@@ -373,6 +373,9 @@ pub fn start_chunked_prefill(
             model.ep_broadcast_cmd(0)?; // chunk_start
             model.ep_broadcast_cmd(prompt_tokens.len() as u32)?; // full prompt length
             model.ep_broadcast_tokens(&prompt_tokens)?;
+            if model.supports_cached_ep_prompt() && chunk_len < prompt_tokens.len() {
+                seq.ep_prompt_sent = prompt_tokens.len();
+            }
             Ok(())
         })() {
             let msg = format!("deferred prefill EP broadcast failed: {e:#}");
@@ -481,6 +484,9 @@ pub fn start_chunked_prefill(
         model.ep_broadcast_cmd(0)?; // chunk_start
         model.ep_broadcast_cmd(prompt_tokens.len() as u32)?; // full prompt length
         model.ep_broadcast_tokens(&prompt_tokens)?;
+        if model.supports_cached_ep_prompt() && !is_last {
+            seq.ep_prompt_sent = prompt_tokens.len();
+        }
 
         super::ttft_trace::mark(seq.slot_idx, super::ttft_trace::Mark::PrefillStart);
         let _pt0 = std::time::Instant::now();
