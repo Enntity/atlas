@@ -18,7 +18,7 @@
 //! audits are unchanged. They are process-wide: the lever is read once and a
 //! process drives one GPU backend.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
@@ -185,6 +185,54 @@ pub(super) fn launch(
         l = l.arg_tensormap(km).arg_tensormap(vm);
     }
     l.launch(stream)
+}
+
+/// Single-stream `ATLAS_ATTN_ROWS128=1` wrapper for `paged_attn.rs`: stages the
+/// single `[block_table]` pointer into a process-reused 8-byte device slot and
+/// dispatches [`launch`] with `batch_size = 1` and `Tiles::PerHead`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_launch_single(
+    gpu: &dyn GpuBackend,
+    pools: Pools,
+    [q, output, block_table]: [DevicePtr; 3],
+    [q_len, kv_len, q_offset]: [u32; 3],
+    dims: [u32; 5],
+    inv_sqrt_d: f32,
+    stream: u64,
+) -> Result<bool> {
+    if dims[2] != 256 || !available(gpu, Tiles::PerHead) {
+        return Ok(false);
+    }
+    static SINGLE_BT_PTR: OnceLock<Mutex<Option<(usize, DevicePtr)>>> = OnceLock::new();
+    let gpu_id = gpu as *const dyn GpuBackend as *const () as usize;
+    let slot = {
+        let mut guard = SINGLE_BT_PTR
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .expect("rows128 single_bt_ptr lock poisoned");
+        match *guard {
+            Some((id, ptr)) if id == gpu_id && !ptr.is_null() => ptr,
+            _ => {
+                let ptr = gpu.alloc(std::mem::size_of::<u64>())?;
+                *guard = Some((gpu_id, ptr));
+                ptr
+            }
+        }
+    };
+    gpu.copy_h2d_async(&block_table.0.to_le_bytes(), slot, stream)?;
+    launch(
+        gpu,
+        Tiles::PerHead,
+        pools,
+        [q, output, slot],
+        1,
+        [DevicePtr::NULL; 4],
+        [q_len, kv_len, q_offset],
+        dims,
+        inv_sqrt_d,
+        stream,
+    )?;
+    Ok(true)
 }
 
 /// The K and V tensor maps (`[blocks * 16] x [row]` BF16, 16 x 64 boxes,

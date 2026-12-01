@@ -408,25 +408,44 @@ impl Qwen3AttentionLayer {
                     kv_cache.nvfp4_data_bytes() as u64,
                     stream,
                 )?,
-                (KvCacheDtype::Bf16, true) => ops::prefill_attention_paged_64(
-                    ctx.gpu,
-                    self.prefill_attn_paged_64_k,
-                    q_contiguous,
-                    kv_cache.k_pool_ptr(self.attn_layer_idx),
-                    kv_cache.v_pool_ptr(self.attn_layer_idx),
-                    attn_out,
-                    meta.block_table,
-                    n,
-                    kv_len,
-                    seq_len_start as u32,
-                    nq,
-                    nkv,
-                    hd,
-                    bs_u,
-                    self.sliding_window.unwrap_or(0),
-                    inv_sqrt_d,
-                    stream,
-                )?,
+                (KvCacheDtype::Bf16, true) => {
+                    let pools = super::rows128::Pools {
+                        k: kv_cache.k_pool_ptr(self.attn_layer_idx),
+                        v: kv_cache.v_pool_ptr(self.attn_layer_idx),
+                        blocks: kv_cache.num_blocks(),
+                        block_stride: kv_cache.block_stride_bytes_for_layer(self.attn_layer_idx),
+                    };
+                    let dims = [nq, nkv, hd, bs_u, self.sliding_window.unwrap_or(0)];
+                    if !super::rows128::try_launch_single(
+                        ctx.gpu,
+                        pools,
+                        [q_contiguous, attn_out, meta.block_table],
+                        [n, kv_len, seq_len_start as u32],
+                        dims,
+                        inv_sqrt_d,
+                        stream,
+                    )? {
+                        ops::prefill_attention_paged_64(
+                            ctx.gpu,
+                            self.prefill_attn_paged_64_k,
+                            q_contiguous,
+                            pools.k,
+                            pools.v,
+                            attn_out,
+                            meta.block_table,
+                            n,
+                            kv_len,
+                            seq_len_start as u32,
+                            nq,
+                            nkv,
+                            hd,
+                            bs_u,
+                            dims[4],
+                            inv_sqrt_d,
+                            stream,
+                        )?;
+                    }
+                }
                 (KvCacheDtype::Bf16, false) => ops::prefill_attention_paged(
                     ctx.gpu,
                     self.prefill_attn_paged_k,
