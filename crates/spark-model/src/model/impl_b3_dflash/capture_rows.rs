@@ -86,11 +86,18 @@ impl TransformerModel {
                 .launch(stream);
         }
         let src = self.buffers.hidden_states();
-        for t in 0..rows {
-            self.gpu.copy_d2d_async(
-                src.offset((row0 + t) * h * 2),
-                dst.offset(t * dst_stride),
-                h * 2,
+        let row_bytes = h * 2;
+        if rows == 1 {
+            self.gpu
+                .copy_d2d_async(src.offset(row0 * row_bytes), dst, row_bytes, stream)?;
+        } else {
+            self.gpu.copy_d2d_2d_async(
+                src.offset(row0 * row_bytes),
+                row_bytes,
+                dst,
+                dst_stride,
+                row_bytes,
+                rows,
                 stream,
             )?;
         }

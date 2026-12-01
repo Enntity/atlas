@@ -9,6 +9,8 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
 use super::{DenseBf16mma, QUANT_MAX_K, SMEM_W4A4, SMEM_W4A8};
+#[path = "dense_bf16mma_reuse.rs"]
+mod reuse;
 
 /// The MX8 down: the W4A8 stages plus two groups of 128 tokens' 16 scale
 /// bytes (`db_smem_bytes` with `DB_A_MX8`).
@@ -322,6 +324,9 @@ impl DenseBf16mma {
         [m, k]: [u32; 2],
         stream: u64,
     ) -> Result<DevicePtr> {
+        if let Some(hit) = reuse::lookup_reused_quant(nvfp4, input, lowp, [m, k], stream) {
+            return Ok(hit);
+        }
         let (kernel, block_scales) = match nvfp4 {
             true => (self.quant_nvfp4, m as usize * (k as usize / 16)),
             false => (self.quant_fp8, 0),
@@ -337,6 +342,7 @@ impl DenseBf16mma {
             false => launch,
         };
         launch.arg_ptr(token_scales).arg_u32(k).launch(stream)?;
+        reuse::record_reused_quant(nvfp4, input, lowp, [m, k], stream, token_scales);
         Ok(token_scales)
     }
 

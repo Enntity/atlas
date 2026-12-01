@@ -349,15 +349,22 @@ impl TransformerModel {
                 slide.drop_n,
             );
         }
-        for t in plan.skip..proc_count {
-            let row = plan.first_row + (t - plan.skip);
-            if row >= acc_rows {
-                break; // accumulator capacity; retention is enforced by the slide
-            }
-            let src = src_base.offset(t * h * bf16);
-            let dst_offset = row * n_capture * h * bf16 + slot_idx * h * bf16;
-            self.gpu
-                .copy_d2d_async(src, acc_base.offset(dst_offset), h * bf16, stream)?;
+        let cap_rows = proc_count
+            .saturating_sub(plan.skip)
+            .min(acc_rows.saturating_sub(plan.first_row));
+        if cap_rows > 0 {
+            let row_bytes = h * bf16;
+            let dst_stride = n_capture * row_bytes;
+            let dst = acc_base.offset(plan.first_row * dst_stride + slot_idx * row_bytes);
+            self.gpu.copy_d2d_2d_async(
+                src_base.offset(plan.skip * row_bytes),
+                row_bytes,
+                dst,
+                dst_stride,
+                row_bytes,
+                cap_rows,
+                stream,
+            )?;
         }
         Ok(())
     }

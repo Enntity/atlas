@@ -122,8 +122,10 @@ impl Qwen3AttentionLayer {
         // path this produced nondeterministic turn-3 output (zero-V positions
         // contribute nothing to attention; combined with the partial boundary
         // block the result diverged run-to-run).
-        ctx.gpu
-            .memset_async(v_contiguous, 0, num_tokens * kv_dim * bf16, stream)?;
+        if self.mla.is_some() {
+            ctx.gpu
+                .memset_async(v_contiguous, 0, num_tokens * kv_dim * bf16, stream)?;
+        }
 
         // ── Standard Q/K/V projection (non-MLA models) ──
         if self.mla.is_none() {

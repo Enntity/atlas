@@ -472,9 +472,15 @@ impl BufferSizes {
         };
 
         // GDN (qwen3_ssm) only: GLM-5's KDA layers share the 128-dim heads but
-        // never read this scratch.
+        // never read this scratch, and Qwen3.8-27B (`qwen3_5`) with
+        // `ATLAS_GDN_CHUNK_TC=1` runs the fused register-resident tensor-core
+        // scan on every single-stream, uniform-batch, and varlen pass instead
+        // of the 3-kernel FLA path (saving ~1.08 GB for the KV pool).
+        let qwen35_chunk_tc = config.model_type == "qwen3_5"
+            && std::env::var("ATLAS_GDN_CHUNK_TC").as_deref() == Ok("1");
         let gdn_fla_scratch = if config.linear_num_value_heads > 0
             && config.model_type != "glm5_next"
+            && !qwen35_chunk_tc
             && config.linear_key_head_dim == 128
             && config.linear_value_head_dim == 128
         {
@@ -519,17 +525,23 @@ impl BufferSizes {
             // the unconditional sizing.
             let hybrid = config.num_experts > 0;
             let env = |name| std::env::var_os(name).is_some();
-            let q4k = !hybrid || env("ATLAS_FFN_MMQ");
+            let dense_bf16mma =
+                std::env::var("ATLAS_DENSE_PREFILL_BF16MMA").as_deref() == Ok("1");
+            let q4k = (!hybrid && !dense_bf16mma) || env("ATLAS_FFN_MMQ");
             let requant = !hybrid || q4k || env("ATLAS_INT8_PREFILL") || env("ATLAS_FP4_PREFILL");
             // GLM-5 FP4-Local serves its 3 dense layers (L0-L2) as MXFP8/BF16,
             // never NVFP4 MMQ — skip the 58 MiB block_fp4_mmq scratch unless
-            // Q4_K MMQ is explicitly requested.
-            let glm_dense_mxfp8 = config.model_type == "glm5_next"
-                && std::env::var("ATLAS_GLM_FP4L_DENSE_MXFP8").as_deref() == Ok("1");
+            // Q4_K MMQ is explicitly requested. Same for dense BF16-MMA prefill
+            // (`ATLAS_DENSE_PREFILL_BF16MMA=1`), which uses `ffn_act_a/scale`
+            // and never touches `ffn_act_q8` unless an MMQ flag is explicitly set
+            // (saving ~1.15 GB on Qwen3.8-27B).
+            let skip_q8 = (config.model_type == "glm5_next"
+                && std::env::var("ATLAS_GLM_FP4L_DENSE_MXFP8").as_deref() == Ok("1"))
+                || (dense_bf16mma && !env("ATLAS_FFN_NVFP4_MMQ"));
             (
                 if q4k {
                     m * kpad * 4 + (1 << 20) // q8_1_mmq: m*kpad*4 + 1MB (matches q8_1_scratch_bytes)
-                } else if glm_dense_mxfp8 {
+                } else if skip_q8 {
                     0
                 } else {
                     m * (kpad / 256) * 144 + (1 << 20) // block_fp4_mmq

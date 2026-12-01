@@ -52,6 +52,7 @@ impl Qwen3AttentionLayer {
             };
         }
 
+        let _lowp_qkv_reuse = ops::DenseBf16mma::begin_quant_reuse(normed, n, h, stream);
         let qg_out = ctx.buffers.qkv_output();
         let t0 = std::time::Instant::now();
         self.cache_skip_one_proj(
