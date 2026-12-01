@@ -419,11 +419,13 @@ impl TransformerModel {
             DevicePtr::NULL
         };
 
+        let is_worker = comm.as_ref().is_some_and(|c| c.rank() != 0);
         let (mtp_arena_context, mtp_prefill_hidden) =
             super::impl_a1_spec_init::alloc_mtp_prefill_hidden(
                 &config,
                 max_seq_len,
                 has_mtp,
+                is_worker,
                 dflash_kgamma,
                 mtp_quant,
                 &levers,

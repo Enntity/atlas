@@ -42,22 +42,64 @@ pub(crate) fn applies(
     if store_requested() || rows == 0 {
         return false;
     }
-    let (verify, commit) = if q38::defer_on() {
-        q38::defer_kernels(gpu)
-    } else {
+    if rollback != crate::ssm_reserve::SsmRollbackMode::Snapshot
+        || h_f16_pool
+        || !geometry_fits(config)
+        || crate::layers::qwen3_ssm::ssm_h_fp16_enabled()
+        || crate::layers::qwen3_ssm::gdn_fused_norm_enabled()
+        || crate::speculative::draft_tree::rows_lever() != 0
+    {
         return false;
-    };
-    geometry_fits(config)
-        && config.model_type == "qwen3_5"
-        && crate::model::exact_verify::requested()
-        && rows <= q38::DEFER_ROWS_MAX
-        && rollback == crate::ssm_reserve::SsmRollbackMode::Snapshot
-        && !h_f16_pool
-        && !crate::layers::qwen3_ssm::ssm_h_fp16_enabled()
-        && !crate::layers::qwen3_ssm::gdn_fused_norm_enabled()
-        && crate::speculative::draft_tree::rows_lever() == 0
-        && verify.0 != 0
-        && commit.0 != 0
+    }
+    qwen35_applies(config, rows, gpu) || qwen4exp_applies(config, rows, gpu)
+}
+
+fn qwen35_applies(config: &ModelConfig, rows: usize, gpu: &dyn GpuBackend) -> bool {
+    if config.model_type != "qwen3_5"
+        || !crate::model::exact_verify::requested()
+        || rows > q38::DEFER_ROWS_MAX
+        || !q38::defer_on()
+    {
+        return false;
+    }
+    let (verify, commit) = q38::defer_kernels(gpu);
+    verify.0 != 0 && commit.0 != 0
+}
+
+/// `qwen4_exp` twin: under `ATLAS_QWEN4EXP_EXACT_DEFER=1` +
+/// `ATLAS_QWEN4EXP_EXACT_VERIFY=1` + `ATLAS_QWEN4EXP_BATCH_FAST=1` +
+/// `ATLAS_QWEN4EXP_BATCH_SMALL=1`, every verify runs
+/// `qwen4exp_gdn_verify_defer_rows` and commits via
+/// `qwen4exp_gdn_commit_layers` (single-seq and batched, up to
+/// `GDN_VERIFY_KMAX` = 8 rows). Skipping the unused per-row H/conv snapshot
+/// and checkpoint pools recovers ~4.1 GB/rank on 8-slot TP=2 and ~2.3 GB/rank
+/// on 4-slot 512K/1M.
+fn qwen4exp_applies(config: &ModelConfig, rows: usize, gpu: &dyn GpuBackend) -> bool {
+    use crate::layers::ops::qwen4exp_gdn_defer as q4;
+    if !qwen4exp_shape_fits(config, rows)
+        || !q4::exact_defer_requested()
+        || !crate::model::qwen4exp_exact_verify::requested()
+        || !crate::model::qwen4exp_batch_fast::requested()
+        || !crate::model::qwen4exp_batch_fast::small_requested()
+    {
+        return false;
+    }
+    let (verify, commit) = q4::defer_kernels(gpu);
+    if verify.0 == 0 || commit.0 == 0 {
+        return false;
+    }
+    // Mirror `Qwen3SsmLayer::four_kernel_f32_chain` so `exact_defer_capable`
+    // is guaranteed to accept every GDN layer.
+    crate::layers::try_kernel(gpu, "causal_conv1d", "causal_conv1d_update_l2norm_f32").0 != 0
+        && crate::layers::try_kernel(gpu, "gated_delta_rule", "gated_delta_rule_decode_f32").0 != 0
+        && crate::layers::try_kernel(gpu, "norm", "gated_rms_norm_f32_input_sigmoid").0 != 0
+}
+
+/// Pure shape/gate check for `qwen4_exp` deferred-only verify pools.
+fn qwen4exp_shape_fits(config: &ModelConfig, rows: usize) -> bool {
+    config.model_type == "qwen4_exp"
+        && config.output_gate_type == "sigmoid"
+        && rows <= crate::layers::ops::qwen4exp_gdn_rows::GDN_VERIFY_KMAX
 }
 
 /// The GDN shape `q38_defer_arm` accepts.
@@ -98,5 +140,22 @@ mod tests {
             false,
             &gpu
         ));
+    }
+
+    #[test]
+    fn qwen4exp_shape_requires_sigmoid_and_kmax_bound() {
+        let mut c = ModelConfig::qwen3_next_80b_nvfp4();
+        c.model_type = "qwen4_exp".to_string();
+        c.output_gate_type = "sigmoid".to_string();
+        c.linear_key_head_dim = 128;
+        c.linear_value_head_dim = 128;
+        c.linear_conv_kernel_dim = 4;
+        c.linear_num_key_heads = 8;
+        c.linear_num_value_heads = 24;
+        assert!(geometry_fits(&c));
+        assert!(qwen4exp_shape_fits(&c, 8));
+        assert!(!qwen4exp_shape_fits(&c, 9));
+        c.output_gate_type = "silu".to_string();
+        assert!(!qwen4exp_shape_fits(&c, 8));
     }
 }

@@ -35,11 +35,23 @@ pub(super) fn alloc_glm_long_stage(
     Ok(glm_long_stage)
 }
 
+/// Whether this model and rank actually consume the shared `mtp_prefill_hidden`
+/// capture buffer. `qwen4_exp` uses `Qwen4ExpMtpHead` (`qwen4exp_mtp_prompt`),
+/// which reads the mHC stream highway directly and never implements
+/// `prefill_drafter` / `install_drafter_kv`; worker ranks (`rank != 0`) never
+/// host a drafter. Skipping allocation avoids 1.34 GB/rank at 262K (5.37 GB at
+/// 1M) of dead GPU memory and redundant per-chunk D2D copies.
+pub(super) fn needs_mtp_prefill_hidden(model_type: &str, is_worker: bool) -> bool {
+    !is_worker && model_type != "qwen4_exp"
+}
+
 /// Returns `(mtp_arena_context, mtp_prefill_hidden)`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn alloc_mtp_prefill_hidden(
     config: &ModelConfig,
     max_seq_len: usize,
     has_mtp: bool,
+    is_worker: bool,
     dflash_kgamma: usize,
     mtp_quant: crate::layers::MtpQuantization,
     levers: &ops::ModelLevers,
@@ -66,8 +78,10 @@ pub(super) fn alloc_mtp_prefill_hidden(
         max_seq_len,
     );
     // A DFlash head never prefills from this buffer (its context comes
-    // from the multi-layer capture below), so it is not allocated.
+    // from the multi-layer capture below), nor does `qwen4_exp` or any worker
+    // rank, so it is not allocated.
     let mtp_prefill_hidden = if has_mtp
+        && needs_mtp_prefill_hidden(&config.model_type, is_worker)
         && !crate::weight_loader::glm5_mode::strict_native_mtp()
         && dflash_kgamma == 0
         && mtp_quant.supports_drafter_prefill()
@@ -87,6 +101,7 @@ pub(super) fn alloc_mtp_prefill_hidden(
         gpu.alloc(bytes)?
     } else {
         if has_mtp
+            && needs_mtp_prefill_hidden(&config.model_type, is_worker)
             && !mtp_quant.supports_drafter_prefill()
             && crate::layers::mtp_drafter_prefill_enabled(levers)
         {
@@ -99,4 +114,18 @@ pub(super) fn alloc_mtp_prefill_hidden(
         DevicePtr::NULL
     };
     Ok((mtp_arena_context, mtp_prefill_hidden))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_mtp_prefill_hidden;
+
+    #[test]
+    fn skips_qwen4exp_and_worker_ranks() {
+        assert!(!needs_mtp_prefill_hidden("qwen4_exp", false));
+        assert!(!needs_mtp_prefill_hidden("qwen4_exp", true));
+        assert!(!needs_mtp_prefill_hidden("qwen3_5", true));
+        assert!(needs_mtp_prefill_hidden("qwen3_5", false));
+        assert!(needs_mtp_prefill_hidden("glm5_next", false));
+    }
 }
