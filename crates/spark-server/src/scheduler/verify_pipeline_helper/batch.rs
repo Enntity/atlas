@@ -46,6 +46,32 @@ pub(in crate::scheduler) fn verify_pick_batch(
     batch: &mut [&mut ActiveSeq],
     ctx: &LogitsContext,
 ) -> Vec<Vec<u32>> {
+    verify_pick_batch_inner(model, results, off, None, batch, ctx)
+}
+
+/// `verify_pick_prefix_with_pipeline` for every member of a batched verify:
+/// each member's host pipeline stops after the first row whose pick disagrees
+/// with `drafts_per_seq[i]`, with host-pipelined sequences fanned out across
+/// the rayon pool (`ATLAS_VERIFY_PICK_PAR=1`).
+pub(in crate::scheduler) fn verify_pick_prefix_batch(
+    model: &dyn Model,
+    results: &[u32],
+    off: &[usize],
+    drafts_per_seq: &[Vec<u32>],
+    batch: &mut [&mut ActiveSeq],
+    ctx: &LogitsContext,
+) -> Vec<Vec<u32>> {
+    verify_pick_batch_inner(model, results, off, Some(drafts_per_seq), batch, ctx)
+}
+
+fn verify_pick_batch_inner(
+    model: &dyn Model,
+    results: &[u32],
+    off: &[usize],
+    drafts_per_seq: Option<&[Vec<u32>]>,
+    batch: &mut [&mut ActiveSeq],
+    ctx: &LogitsContext,
+) -> Vec<Vec<u32>> {
     let n = batch.len();
     let vocab = model.vocab_size();
     let mut picks: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -79,7 +105,8 @@ pub(in crate::scheduler) fn verify_pick_batch(
     }
     let run = |(i, buf, a): &mut (usize, Vec<u8>, &mut ActiveSeq), ctx: &LogitsContext| {
         let k = off[*i + 1] - off[*i];
-        (*i, slow(buf, k, vocab, a, ctx, None))
+        let drafts = drafts_per_seq.map(|d| d[*i].as_slice());
+        (*i, slow(buf, k, vocab, a, ctx, drafts))
     };
     let done: Vec<(usize, Vec<u32>)> = if jobs.len() > 1 {
         let parts = ctx.parts();

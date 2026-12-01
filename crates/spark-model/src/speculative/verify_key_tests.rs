@@ -423,3 +423,31 @@ fn kill_switch_dominates_width_and_override() {
         assert_eq!(key_through_gate(&n8, min_width, false), key_for(&n8, false));
     }
 }
+
+/// DFlash batched-verify CUDA graphs bake per-sequence hidden-save regions
+/// indexed by `dflash_save_slots`. The extended key must match the plain key
+/// when `None`, distinguish any slot/order change, and stay disjoint from
+/// equal-length plain keys so `graph_borrow` and cache lookups can never mix
+/// them.
+#[test]
+fn dflash_graph_key_is_injective_and_disjoint_from_plain() {
+    let p1 = [(0u32, 8u32)];
+    let p2 = [(0u32, 8u32), (1, 8)];
+    assert_eq!(
+        verify_graph_key_with_dflash(&p2, false, None),
+        verify_graph_key(&p2, false)
+    );
+    let k_a = verify_graph_key_with_dflash(&p2, false, Some(&[0, 1]));
+    let k_b = verify_graph_key_with_dflash(&p2, false, Some(&[1, 0]));
+    let k_c = verify_graph_key_with_dflash(&p2, false, Some(&[0, 2]));
+    let k_wy = verify_graph_key_with_dflash(&p2, true, Some(&[0, 1]));
+    assert_ne!(k_a, k_b);
+    assert_ne!(k_a, k_c);
+    assert_ne!(k_a, k_wy);
+    // Equal-length disjointness: n=1 DFlash key has len 5 == n=2 plain key.
+    let d1 = verify_graph_key_with_dflash(&p1, false, Some(&[0]));
+    let plain2 = verify_graph_key(&p2, false);
+    assert_eq!(d1.len(), plain2.len());
+    assert_ne!(d1.last(), plain2.last());
+    assert_eq!(d1.last(), Some(&DFLASH_GRAPH_KEY_TAG));
+}

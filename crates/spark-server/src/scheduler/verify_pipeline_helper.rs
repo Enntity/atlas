@@ -54,7 +54,9 @@
 
 mod argmax;
 mod batch;
-pub(in crate::scheduler) use batch::{applies as pick_batch_applies, verify_pick_batch};
+pub(in crate::scheduler) use batch::{
+    applies as pick_batch_applies, verify_pick_batch, verify_pick_prefix_batch,
+};
 mod fast_masked;
 mod prepick;
 pub(in crate::scheduler) mod scored;

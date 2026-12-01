@@ -255,20 +255,25 @@ impl TransformerModel {
         // Per-layer DFlash timing must see real launches, not one replayed
         // graph, so it disables capture the same way k4 diag does.
         let time_layers = std::env::var("ATLAS_DFLASH_LAYER_TIMING").ok().as_deref() == Some("1");
-        // DFlash veto: the capture's copy destinations are owner-slot regions
-        // (generation-scoped, immutable across ssm-slot reuse) — NOT a pure
-        // function of the (ssm_slot, k) graph key. A replayed graph could
-        // bake a dead generation's regions and write another sequence's
-        // hiddens. Eager forward still collapses the per-seq weight reads —
-        // the scaling win — while a proper owner-in-key (or owner-in-entry)
-        // replay is follow-up.
+        // DFlash batched-verify capture copies into fixed owner-slot regions
+        // of `self.dflash_hidden_save` via async D2D/2D copies, which are pure
+        // functions of `dflash_save_slots` and CUDA-graph-capturable once those
+        // slots are baked into `graph_key`. Only `ATLAS_DFLASH_CAPTURE_TRACE=1`
+        // (blocking per-layer D2H) vetoes capture, and drain-tail graph borrow
+        // stays off for DFlash so ghost rows never touch unowned save regions.
         let graphs_on = super::verify_e2::verify_graphs_enabled()
             && !k4_diag
             && !layer_veto
             && !time_layers
-            && dflash_save_slots.is_none();
+            && !(dflash_save_slots.is_some()
+                && super::verify_e2::dflash_capture_trace_enabled());
         let graph_key = if graphs_on {
-            self.verify_batched_graph_key(&*seqs, ks, wy_tables_base.is_null())
+            self.verify_batched_graph_key(
+                &*seqs,
+                ks,
+                wy_tables_base.is_null(),
+                dflash_save_slots.as_deref(),
+            )
         } else {
             None
         };
@@ -291,7 +296,7 @@ impl TransformerModel {
                 e.1 = tick;
                 replay = Some(e.0);
                 outcome = super::verify_e2::VerifyGraphOutcome::Replay;
-            } else if super::graph_borrow::graph_borrow_enabled() {
+            } else if dflash_save_slots.is_none() && super::graph_borrow::graph_borrow_enabled() {
                 let wy_present = !wy_tables_base.is_null();
                 let borrowed =
                     super::graph_borrow::find_borrowable_verify_key(key, g.0.keys(), |s, k| {
@@ -562,7 +567,7 @@ impl TransformerModel {
             let piece_key = if dflash_save_slots.is_none()
                 && self.decode_pieces_admitted(capture, &kv_cache, &ctx)
             {
-                self.verify_batched_graph_key(&*seqs, ks, wy_tables_base.is_null())
+                self.verify_batched_graph_key(&*seqs, ks, wy_tables_base.is_null(), None)
             } else {
                 None
             };

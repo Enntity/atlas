@@ -3,12 +3,14 @@
 //! `verify_pick_batch` (members' host pipelines on the rayon pool) picks and
 //! leaves state exactly as `verify_pick_all_with_pipeline` per member does.
 
-use super::verify_pick_batch;
+use super::{verify_pick_batch, verify_pick_prefix_batch};
 use crate::scheduler::cancel_test_model::{SCRIPT, Script, TestModel};
 use crate::scheduler::sched_ctx::SchedCtx;
 use crate::scheduler::test_support::{THINK_END, THINK_START, test_seq};
 use crate::scheduler::types::ActiveSeq;
-use crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline;
+use crate::scheduler::verify_pipeline_helper::{
+    verify_pick_all_with_pipeline, verify_pick_prefix_with_pipeline,
+};
 use spark_runtime::sampler::argmax_first_wins_f32;
 use std::sync::Arc;
 
@@ -114,6 +116,82 @@ fn batch_picks_equal_per_member_picks() {
         let mut got: Vec<ActiveSeq> = (0..ks.len()).map(member).collect();
         let mut refs: Vec<&mut ActiveSeq> = got.iter_mut().collect();
         let got_picks = verify_pick_batch(&model, &gpu, &off, &mut refs, &ctx);
+
+        assert_eq!(got_picks, want_picks, "seed {seed}");
+        for (g, w) in got.iter().zip(&want) {
+            let state = |a: &ActiveSeq| {
+                (
+                    a.inside_thinking,
+                    a.thinking_tokens,
+                    a.force_end_thinking,
+                    a.consecutive_confident,
+                    a.sentence_defer_count,
+                    a.output_tokens.clone(),
+                )
+            };
+            assert_eq!(state(g), state(w), "seed {seed}");
+        }
+        SCRIPT.with(|s| *s.borrow_mut() = None);
+    }
+}
+
+#[test]
+fn prefix_batch_picks_equal_per_member_prefix_picks() {
+    let model = TestModel {
+        tokens: Vec::new(),
+        host_logits: false,
+        cancel_after_sampling: None,
+        cancel_after_row_commit: None,
+        verify: None,
+    };
+    for seed in 1..=12u64 {
+        let ks = [4usize, 3, 4, 1, 2, 4, 4, 3];
+        let mut off = vec![0usize];
+        for k in ks {
+            off.push(off.last().unwrap() + k);
+        }
+        let stream = rows(seed, off[ks.len()]);
+        let gpu: Vec<u32> = stream.iter().map(|r| argmax_first_wins_f32(r)).collect();
+        // Mix matching prefixes and early mismatches across members.
+        let drafts_per_seq: Vec<Vec<u32>> = (0..ks.len())
+            .map(|i| {
+                let mut d = gpu[off[i]..off[i + 1] - 1].to_vec();
+                if i % 2 == 1 && !d.is_empty() {
+                    let cut = i % d.len();
+                    d[cut] = d[cut].wrapping_add(1) % V as u32;
+                }
+                d
+            })
+            .collect();
+        SCRIPT.with(|s| {
+            *s.borrow_mut() = Some(Script {
+                rows: stream,
+                cursor: 0,
+            })
+        });
+        let s = sched();
+        let ctx = s.verify_logits_ctx(Some(THINK_END), Some(THINK_START), None, None);
+
+        let mut want: Vec<ActiveSeq> = (0..ks.len()).map(member).collect();
+        let want_picks: Vec<Vec<u32>> = want
+            .iter_mut()
+            .enumerate()
+            .map(|(i, a)| {
+                verify_pick_prefix_with_pipeline(
+                    &model,
+                    &gpu[off[i]..off[i + 1]],
+                    &drafts_per_seq[i],
+                    a,
+                    &ctx,
+                    off[i],
+                )
+            })
+            .collect();
+
+        let mut got: Vec<ActiveSeq> = (0..ks.len()).map(member).collect();
+        let mut refs: Vec<&mut ActiveSeq> = got.iter_mut().collect();
+        let got_picks =
+            verify_pick_prefix_batch(&model, &gpu, &off, &drafts_per_seq, &mut refs, &ctx);
 
         assert_eq!(got_picks, want_picks, "seed {seed}");
         for (g, w) in got.iter().zip(&want) {

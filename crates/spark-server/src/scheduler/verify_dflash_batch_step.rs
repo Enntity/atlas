@@ -135,50 +135,67 @@ pub(super) fn step_verify_dflash_batched(
         dflash_verify_raw_argmax,
         model.batch_verify_bit_exact(),
     );
-    let mut verifieds: Vec<Vec<u32>> = Vec::with_capacity(n);
-    let mut accepts: Vec<usize> = Vec::with_capacity(n);
-    for i in 0..n {
-        let a = &mut batch[i];
-        let drafts = &drafts_per_seq[i];
-        let raw = &results[off[i]..off[i + 1]];
-        if exact {
-            let verified =
-                crate::scheduler::verify_pipeline_helper::verify_pick_prefix_with_pipeline(
-                    model, raw, drafts, a, verify_ctx, off[i],
-                );
-            let num_accepted = drafts
-                .iter()
-                .zip(&verified)
-                .take_while(|(d, v)| d == v)
-                .count()
-                .min(verified.len().saturating_sub(1));
+    let (verifieds, accepts): (Vec<Vec<u32>>, Vec<usize>) = if exact {
+        use crate::scheduler::verify_pipeline_helper as vph;
+        let verifieds: Vec<Vec<u32>> = if vph::pick_batch_applies(verify_ctx, n) {
+            vph::verify_pick_prefix_batch(model, &results, &off, &drafts_per_seq, batch, verify_ctx)
+        } else {
+            (0..n)
+                .map(|i| {
+                    vph::verify_pick_prefix_with_pipeline(
+                        model,
+                        &results[off[i]..off[i + 1]],
+                        &drafts_per_seq[i],
+                        batch[i],
+                        verify_ctx,
+                        off[i],
+                    )
+                })
+                .collect()
+        };
+        let accepts = drafts_per_seq
+            .iter()
+            .zip(&verifieds)
+            .map(|(d, v)| {
+                d.iter()
+                    .zip(v)
+                    .take_while(|(x, y)| x == y)
+                    .count()
+                    .min(v.len().saturating_sub(1))
+            })
+            .collect();
+        (verifieds, accepts)
+    } else {
+        let mut verifieds: Vec<Vec<u32>> = Vec::with_capacity(n);
+        let mut accepts: Vec<usize> = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = &mut batch[i];
+            let raw = &results[off[i]..off[i + 1]];
+            let mut verified: Vec<u32> = if crate::scheduler::helpers::dflash_seq_uses_raw_argmax(
+                dflash_verify_raw_argmax,
+                sched.levers.dflash_masked_verify,
+                model,
+                a,
+                raw,
+            ) {
+                raw.to_vec()
+            } else {
+                crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
+                    model, raw, a, verify_ctx, off[i],
+                )
+            };
+            let num_accepted = super::verify_dflash_step::accept_with_forced_think_end(
+                a,
+                verify_ctx.think_end_token,
+                verify_ctx.boundary_mask.as_deref(),
+                &drafts_per_seq[i],
+                &mut verified,
+            );
             accepts.push(num_accepted);
             verifieds.push(verified);
-            continue;
         }
-        let mut verified: Vec<u32> = if crate::scheduler::helpers::dflash_seq_uses_raw_argmax(
-            dflash_verify_raw_argmax,
-            sched.levers.dflash_masked_verify,
-            model,
-            a,
-            raw,
-        ) {
-            raw.to_vec()
-        } else {
-            crate::scheduler::verify_pipeline_helper::verify_pick_all_with_pipeline(
-                model, raw, a, verify_ctx, off[i],
-            )
-        };
-        let num_accepted = super::verify_dflash_step::accept_with_forced_think_end(
-            a,
-            verify_ctx.think_end_token,
-            verify_ctx.boundary_mask.as_deref(),
-            drafts,
-            &mut verified,
-        );
-        accepts.push(num_accepted);
-        verifieds.push(verified);
-    }
+        (verifieds, accepts)
+    };
     tracing::info!(
         "DFLASH BATCHED verify n={n} R={} {:.1}ms accept={:?}",
         acc,
