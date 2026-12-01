@@ -128,8 +128,7 @@ impl DenseFfnLayer {
                 stream,
             )?;
         } else {
-            self.native_prefill_gemm(&native, 0, input, gate, rows, inter, h, ctx, stream)?;
-            self.native_prefill_gemm(&native, 1, input, up, rows, inter, h, ctx, stream)?;
+            self.native_prefill_gate_up(&native, input, gate, up, rows, inter, h, ctx, stream)?;
         }
         ops::silu_mul(
             ctx.gpu,
@@ -157,6 +156,59 @@ impl DenseFfnLayer {
             self.native_prefill_gemm(&native, 2, gate, out, rows, h, inter, ctx, stream)?;
         }
         Ok(true)
+    }
+
+    /// Prefill gate + up on the same `input`: shares one `mx_quant_rows` per
+    /// chunk when W8A8 is active (bit-identical to two separate quant passes).
+    #[allow(clippy::too_many_arguments)]
+    fn native_prefill_gate_up(
+        &self,
+        native: &DenseNative,
+        input: DevicePtr,
+        gate: DevicePtr,
+        up: DevicePtr,
+        m: usize,
+        n: usize,
+        k: usize,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        if let Some(ops) = native.w8a8 {
+            let (wg, wu) = (&ops[0], &ops[1]);
+            let quant = native_kernels(ctx.gpu).mx_quant;
+            ensure!(
+                wg.n == n && wg.k == k && wu.n == n && wu.k == k && quant.0 != 0,
+                "native dense W8A8 gate/up: operands [{}, {}]/[{}, {}] for [{n}, {k}]",
+                wg.n, wg.k, wu.n, wu.k
+            );
+            let chunk = w8a8_chunk_rows(
+                ctx.buffers.fp8_act_bytes(),
+                ctx.buffers.sizes().fp8_act_scale,
+                k,
+            );
+            ensure!(
+                chunk > 0,
+                "native dense W8A8: no 128-row [_, {k}] tile fits the FP8 scratch"
+            );
+            for first in (0..m).step_by(chunk) {
+                let rows = (m - first).min(chunk);
+                let act = ops::mx_act_scratch(ctx.buffers, rows, k)?;
+                ops::mx_quant_rows(
+                    ctx.gpu,
+                    quant,
+                    input.offset(first * k * 2),
+                    act,
+                    0..rows,
+                    k,
+                    stream,
+                )?;
+                wg.gemm(act, gate.offset(first * n * 2), rows, stream)?;
+                wu.gemm(act, up.offset(first * n * 2), rows, stream)?;
+            }
+            return Ok(());
+        }
+        self.native_prefill_gemm(native, 0, input, gate, m, n, k, ctx, stream)?;
+        self.native_prefill_gemm(native, 1, input, up, m, n, k, ctx, stream)
     }
 
     /// Prefill projection `i` (gate, up, down) of `m` rows: the W8A8 GEMM in

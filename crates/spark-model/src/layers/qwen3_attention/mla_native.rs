@@ -198,6 +198,7 @@ impl Qwen3AttentionLayer {
     pub(crate) fn mla_native_pair(
         &self,
         gpu: &dyn spark_runtime::gpu::GpuBackend,
+        buffers: &spark_runtime::buffers::BufferArena,
         [(w0, out0, n0), (w1, out1, n1)]: [(&DenseWeight, DevicePtr, u32); 2],
         input: DevicePtr,
         m: u32,
@@ -210,10 +211,31 @@ impl Qwen3AttentionLayer {
         ) else {
             return Ok(false);
         };
-        if m as usize > NATIVE_GEMV_MAX_ROWS
-            || crate::layers::glm_packed_scope::active()
-            || a.tiled != b.tiled
-        {
+        if m as usize > NATIVE_GEMV_MAX_ROWS {
+            let Some(mode) = self.mla_native.prefill else {
+                return Ok(false);
+            };
+            if mode == Fp8bPrefill::Bf16 || a.tiled || b.tiled {
+                return Ok(false);
+            }
+            ensure!(
+                [a_n, a_k, b_n, b_k] == [n0 as usize, k as usize, n1 as usize, k as usize],
+                "GLM MLA native prefill pair: twins [{a_n}, {a_k}] / [{b_n}, {b_k}] for [{n0}, {k}] / [{n1}, {k}]"
+            );
+            ops::fp8b_prefill_gemm_pair(
+                gpu,
+                &ops::native_kernels(gpu),
+                ops::Fp8ActScratch::of(buffers),
+                mode,
+                [(a, out0, a_n), (b, out1, b_n)],
+                input,
+                m as usize,
+                k as usize,
+                stream,
+            )?;
+            return Ok(true);
+        }
+        if crate::layers::glm_packed_scope::active() || a.tiled != b.tiled {
             return Ok(false);
         }
         ensure!(

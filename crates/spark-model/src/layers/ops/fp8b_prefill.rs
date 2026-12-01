@@ -346,6 +346,66 @@ pub fn fp8b_prefill_gemm(
     }
 }
 
+/// Two prefill projections sharing `input` (`[m, k]`): in W8A8 on the
+/// CUTLASS / in-tree path, quantizes each row chunk ONCE into `scratch` and
+/// runs both GEMMs on the same quantized activations (bit-identical to two
+/// separate `fp8b_prefill_gemm` calls).
+#[allow(clippy::too_many_arguments)]
+pub fn fp8b_prefill_gemm_pair(
+    gpu: &dyn GpuBackend,
+    kernels: &NativeKernels,
+    scratch: Fp8ActScratch,
+    mode: Fp8bPrefill,
+    [(w0, out0, n0), (w1, out1, n1)]: [(&Fp8BlockWeight, DevicePtr, usize); 2],
+    input: DevicePtr,
+    m: usize,
+    k: usize,
+    stream: u64,
+) -> Result<()> {
+    if mode == Fp8bPrefill::W8a8
+        && !w0.tiled
+        && !w1.tiled
+        && n0.is_multiple_of(FP8_BLOCK)
+        && n1.is_multiple_of(FP8_BLOCK)
+        && k.is_multiple_of(FP8_BLOCK)
+        && !fp8b_w8a8_lt(w0, n0, k)
+        && !fp8b_w8a8_lt(w1, n1, k)
+    {
+        let cutlass = fp8b_cutlass_requested()?;
+        ensure!(
+            kernels.act_quant.0 != 0 && (cutlass || kernels.w8a8_gemm.0 != 0),
+            "per_token_group_quant_fp8 / fp8_gemm_t_blockscaled are missing"
+        );
+        let chunk = (scratch.act_bytes / k).min(scratch.scale_bytes / (k / FP8_BLOCK * 4)) / 64 * 64;
+        ensure!(
+            chunk > 0,
+            "FP8 W8A8 prefill pair: the FP8 scratch holds no 64-row [_, {k}] tile"
+        );
+        let src = Fp8bRows::Bf16(input);
+        for first in (0..m).step_by(chunk) {
+            let rows = (m - first).min(chunk);
+            let (act, scale) = src.pass(gpu, kernels, scratch, (first, rows), k, stream)?;
+            for (w, out, n) in [(w0, out0, n0), (w1, out1, n1)] {
+                let dst = out.offset(first * n * 2);
+                if cutlass {
+                    spark_runtime::cutlass::fp8_blockwise_gemm_act_weight_t(
+                        act.0, scale.0, w.data.0, w.scales.0, dst.0,
+                        [rows as u32, n as u32, k as u32], stream,
+                    )?;
+                } else {
+                    super::super::fp8_gemm_t_blockscaled(
+                        gpu, kernels.w8a8_gemm, act, scale, w.data, w.scales,
+                        dst, rows as u32, n as u32, k as u32, stream,
+                    )?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    fp8b_prefill_gemm(gpu, kernels, scratch, mode, w0, input, out0, m, n0, k, stream)?;
+    fp8b_prefill_gemm(gpu, kernels, scratch, mode, w1, input, out1, m, n1, k, stream)
+}
+
 /// The W8A8 arm of [`fp8b_prefill_gemm`] on `input` rows, BF16 or already
 /// cast: the same passes and kernels either way, so cast rows give the bytes
 /// their BF16 rows would.

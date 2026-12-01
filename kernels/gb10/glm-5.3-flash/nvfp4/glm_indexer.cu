@@ -328,6 +328,17 @@ __device__ __forceinline__ unsigned int glm_topk_block_exclusive_scan(
     return before + in_warp;
 }
 
+__device__ __forceinline__ unsigned int glm_topk_lower_bound(
+    const unsigned int* arr, unsigned int n, unsigned int val) {
+    unsigned int lo = 0, hi = n;
+    while (lo < hi) {
+        const unsigned int mid = (lo + hi) >> 1;
+        if (arr[mid] < val) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
 __device__ __forceinline__ void glm_index_topk_expand_impl(
     const float* __restrict__ logits,
     int* __restrict__ output,
@@ -339,9 +350,22 @@ __device__ __forceinline__ void glm_index_topk_expand_impl(
     unsigned int output_width) {
     const unsigned int row = blockIdx.x;
     if (row >= rows) return;
-    __shared__ unsigned int hist[256];
+    constexpr unsigned int K_TOP_BINS = 4096u;
+    constexpr unsigned int K_MAX_GT = 1024u;
+    constexpr unsigned int K_MAX_EQ = 2048u;
+    __shared__ union {
+        unsigned int hist12[K_TOP_BINS];
+        struct {
+            unsigned int gt_pools[K_MAX_GT];
+            unsigned int eq_bits[K_MAX_EQ];
+            unsigned int eq_pools[K_MAX_EQ];
+        } cand;
+    } sm;
+    __shared__ unsigned int sub_hist[256];
+    __shared__ unsigned int sel_eq[K_MAX_GT];
     __shared__ unsigned int warp_sums[32];
-    __shared__ unsigned int s_prefix, s_rank;
+    __shared__ unsigned int s_top12, s_need, s_bucket_count, s_prefix, s_rank;
+
     const unsigned int pool_count = seq_len / pool_size;
     const unsigned int pool_budget = topk_tokens / pool_size;
     const unsigned int select_pools = pool_budget < pool_count ? pool_budget : pool_count;
@@ -349,58 +373,206 @@ __device__ __forceinline__ void glm_index_topk_expand_impl(
     for (unsigned int i = threadIdx.x; i < output_width; i += blockDim.x) out[i] = -1;
     const float* row_logits = logits + (unsigned long long)row * logits_stride;
 
-    // Threshold: the select_pools-th largest ordered score, and how many
-    // pools equal to it are taken (`rank`).
-    unsigned int prefix = 0, mask = 0, rank = select_pools;
-    if (select_pools == pool_count) {
-        prefix = 0;      // everything: any score is >= 0 in ordered space
-        rank = 0;        // ... and no tie filling is needed
-    } else {
-        for (int shift = 24; shift >= 0; shift -= 8) {
-            for (unsigned int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0;
-            __syncthreads();
-            for (unsigned int p = threadIdx.x; p < pool_count; p += blockDim.x) {
-                const unsigned int bits = glm_ordered_float(row_logits[p]);
-                if ((bits & mask) == prefix) atomicAdd(&hist[(bits >> shift) & 255u], 1u);
-            }
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                unsigned int need = rank, bin = 255;
-                for (;; --bin) {
-                    const unsigned int c = hist[bin];
-                    if (c >= need || bin == 0) break;
-                    need -= c;
-                }
-                s_prefix = prefix | (bin << shift);
-                s_rank = need;
-            }
-            __syncthreads();
-            prefix = s_prefix;
-            rank = s_rank;
-            mask |= 255u << shift;
-        }
-    }
-
-    // Ordered selection: scores above the threshold, then the first `rank`
-    // pools equal to it, written in ascending pool order.
-    unsigned int ties_seen = 0, written = 0;
-    for (unsigned int base = 0; base < pool_count; base += blockDim.x) {
-        const unsigned int p = base + threadIdx.x;
-        const bool live = p < pool_count;
-        const unsigned int bits = live ? glm_ordered_float(row_logits[p]) : 0u;
-        const bool gt = live && (select_pools == pool_count || bits > prefix);
-        const bool eq = live && select_pools != pool_count && bits == prefix;
-        unsigned int eq_total;
-        const unsigned int tie_rank = ties_seen + glm_topk_block_exclusive_scan(eq, warp_sums, eq_total);
-        const bool take = gt || (eq && tie_rank < rank);
-        unsigned int take_total;
-        const unsigned int dst = written + glm_topk_block_exclusive_scan(take, warp_sums, take_total);
-        if (take && dst < select_pools) {
+    if (select_pools == 0) {
+        // Nothing to select from pools; tail expansion below still runs.
+    } else if (select_pools == pool_count) {
+        for (unsigned int p = threadIdx.x; p < pool_count; p += blockDim.x) {
             for (unsigned int i = 0; i < pool_size; ++i)
-                out[dst * pool_size + i] = (int)(p * pool_size + i);
+                out[p * pool_size + i] = (int)(p * pool_size + i);
         }
-        ties_seen += eq_total;
-        written += take_total;
+    } else {
+        // Pass 1 (1st DRAM sweep): 12-bit top radix histogram (4096 bins).
+        for (unsigned int i = threadIdx.x; i < K_TOP_BINS; i += blockDim.x) sm.hist12[i] = 0;
+        __syncthreads();
+        for (unsigned int p = threadIdx.x; p < pool_count; p += blockDim.x) {
+            const unsigned int bits = glm_ordered_float(__ldg(row_logits + p));
+            atomicAdd(&sm.hist12[bits >> 20], 1u);
+        }
+        __syncthreads();
+        // Two-level reduction: 256 groups of 16 bins, then thread 0 locates top12.
+        for (unsigned int g = threadIdx.x; g < 256u; g += blockDim.x) {
+            unsigned int sum = 0;
+            const unsigned int base = g * 16u;
+#pragma unroll
+            for (unsigned int k = 0; k < 16u; ++k) sum += sm.hist12[base + k];
+            sub_hist[g] = sum;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned int need = select_pools;
+            unsigned int g = 255u;
+            for (;; --g) {
+                const unsigned int c = sub_hist[g];
+                if (c >= need || g == 0) break;
+                need -= c;
+            }
+            unsigned int bin = g * 16u + 15u;
+            for (;; --bin) {
+                const unsigned int c = sm.hist12[bin];
+                if (c >= need || bin == g * 16u) break;
+                need -= c;
+            }
+            s_top12 = bin;
+            s_need = need;
+            s_bucket_count = sm.hist12[bin];
+        }
+        __syncthreads();
+        const unsigned int top12 = s_top12;
+        const unsigned int need = s_need;
+        const unsigned int bucket_count = s_bucket_count;
+
+        if (bucket_count <= K_MAX_EQ && select_pools <= K_MAX_GT) {
+            // Fast path (2nd and final DRAM sweep): gather gt_pools and
+            // boundary-bucket (eq_bits, eq_pools) in smem, then resolve the
+            // remaining 20 bits and tie-break completely in shared memory.
+            __syncthreads();
+            unsigned int gt_written = 0, eq_written = 0;
+            for (unsigned int base = 0; base < pool_count; base += blockDim.x) {
+                const unsigned int p = base + threadIdx.x;
+                const bool live = p < pool_count;
+                const unsigned int bits = live ? glm_ordered_float(__ldg(row_logits + p)) : 0u;
+                const unsigned int b12 = bits >> 20;
+                const bool is_gt = live && (b12 > top12);
+                const bool is_eq = live && (b12 == top12);
+                if (__syncthreads_or(is_gt || is_eq)) {
+                    unsigned int gt_tot = 0;
+                    const unsigned int gt_pos =
+                        gt_written + glm_topk_block_exclusive_scan(is_gt, warp_sums, gt_tot);
+                    if (is_gt && gt_pos < K_MAX_GT) sm.cand.gt_pools[gt_pos] = p;
+                    gt_written += gt_tot;
+                    unsigned int eq_tot = 0;
+                    const unsigned int eq_pos =
+                        eq_written + glm_topk_block_exclusive_scan(is_eq, warp_sums, eq_tot);
+                    if (is_eq && eq_pos < K_MAX_EQ) {
+                        sm.cand.eq_bits[eq_pos] = bits;
+                        sm.cand.eq_pools[eq_pos] = p;
+                    }
+                    eq_written += eq_tot;
+                }
+            }
+            __syncthreads();
+            // Resolve remaining 20 bits (8 + 8 + 4) inside smem over eq_written items.
+            unsigned int prefix = top12 << 20, mask = 0xfff00000u, rank = need;
+            const unsigned int shifts[3] = {12u, 4u, 0u};
+            const unsigned int wmasks[3] = {255u, 255u, 15u};
+            for (int pass = 0; pass < 3; ++pass) {
+                const unsigned int shift = shifts[pass];
+                const unsigned int wmask = wmasks[pass];
+                const unsigned int nbins = wmask + 1u;
+                for (unsigned int i = threadIdx.x; i < nbins; i += blockDim.x) sub_hist[i] = 0;
+                __syncthreads();
+                for (unsigned int i = threadIdx.x; i < eq_written; i += blockDim.x) {
+                    const unsigned int bits = sm.cand.eq_bits[i];
+                    if ((bits & mask) == prefix)
+                        atomicAdd(&sub_hist[(bits >> shift) & wmask], 1u);
+                }
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    unsigned int rem = rank, bin = wmask;
+                    for (;; --bin) {
+                        const unsigned int c = sub_hist[bin];
+                        if (c >= rem || bin == 0) break;
+                        rem -= c;
+                    }
+                    s_prefix = prefix | (bin << shift);
+                    s_rank = rem;
+                }
+                __syncthreads();
+                prefix = s_prefix;
+                rank = s_rank;
+                mask |= wmask << shift;
+            }
+            // Select the `need` winning pools from eq_pools in ascending pool order.
+            unsigned int ties_seen = 0, sel_written = 0;
+            for (unsigned int base = 0; base < eq_written; base += blockDim.x) {
+                const unsigned int i = base + threadIdx.x;
+                const bool live = i < eq_written;
+                const unsigned int bits = live ? sm.cand.eq_bits[i] : 0u;
+                const bool gt = live && (bits > prefix);
+                const bool eq = live && (bits == prefix);
+                unsigned int eq_total = 0;
+                const unsigned int tie_rank =
+                    ties_seen + glm_topk_block_exclusive_scan(eq, warp_sums, eq_total);
+                const bool take = gt || (eq && tie_rank < rank);
+                unsigned int take_total = 0;
+                const unsigned int dst =
+                    sel_written + glm_topk_block_exclusive_scan(take, warp_sums, take_total);
+                if (take && dst < need) sel_eq[dst] = sm.cand.eq_pools[i];
+                ties_seen += eq_total;
+                sel_written += take_total;
+            }
+            __syncthreads();
+            // Parallel sorted merge of disjoint ascending arrays gt_pools and sel_eq.
+            for (unsigned int i = threadIdx.x; i < gt_written; i += blockDim.x) {
+                const unsigned int p = sm.cand.gt_pools[i];
+                const unsigned int dst = i + glm_topk_lower_bound(sel_eq, sel_written, p);
+                if (dst < select_pools) {
+                    for (unsigned int k = 0; k < pool_size; ++k)
+                        out[dst * pool_size + k] = (int)(p * pool_size + k);
+                }
+            }
+            for (unsigned int j = threadIdx.x; j < sel_written; j += blockDim.x) {
+                const unsigned int p = sel_eq[j];
+                const unsigned int dst = j + glm_topk_lower_bound(sm.cand.gt_pools, gt_written, p);
+                if (dst < select_pools) {
+                    for (unsigned int k = 0; k < pool_size; ++k)
+                        out[dst * pool_size + k] = (int)(p * pool_size + k);
+                }
+            }
+        } else {
+            // Exact DRAM fallback when > K_MAX_EQ pools tie in the boundary 12-bit bucket.
+            unsigned int prefix = top12 << 20, mask = 0xfff00000u, rank = need;
+            const unsigned int shifts[3] = {12u, 4u, 0u};
+            const unsigned int wmasks[3] = {255u, 255u, 15u};
+            for (int pass = 0; pass < 3; ++pass) {
+                const unsigned int shift = shifts[pass];
+                const unsigned int wmask = wmasks[pass];
+                const unsigned int nbins = wmask + 1u;
+                for (unsigned int i = threadIdx.x; i < nbins; i += blockDim.x) sub_hist[i] = 0;
+                __syncthreads();
+                for (unsigned int p = threadIdx.x; p < pool_count; p += blockDim.x) {
+                    const unsigned int bits = glm_ordered_float(__ldg(row_logits + p));
+                    if ((bits & mask) == prefix)
+                        atomicAdd(&sub_hist[(bits >> shift) & wmask], 1u);
+                }
+                __syncthreads();
+                if (threadIdx.x == 0) {
+                    unsigned int rem = rank, bin = wmask;
+                    for (;; --bin) {
+                        const unsigned int c = sub_hist[bin];
+                        if (c >= rem || bin == 0) break;
+                        rem -= c;
+                    }
+                    s_prefix = prefix | (bin << shift);
+                    s_rank = rem;
+                }
+                __syncthreads();
+                prefix = s_prefix;
+                rank = s_rank;
+                mask |= wmask << shift;
+            }
+            unsigned int ties_seen = 0, written = 0;
+            for (unsigned int base = 0; base < pool_count; base += blockDim.x) {
+                const unsigned int p = base + threadIdx.x;
+                const bool live = p < pool_count;
+                const unsigned int bits = live ? glm_ordered_float(__ldg(row_logits + p)) : 0u;
+                const bool gt = live && (bits > prefix);
+                const bool eq = live && (bits == prefix);
+                unsigned int eq_total = 0;
+                const unsigned int tie_rank =
+                    ties_seen + glm_topk_block_exclusive_scan(eq, warp_sums, eq_total);
+                const bool take = gt || (eq && tie_rank < rank);
+                unsigned int take_total = 0;
+                const unsigned int dst =
+                    written + glm_topk_block_exclusive_scan(take, warp_sums, take_total);
+                if (take && dst < select_pools) {
+                    for (unsigned int i = 0; i < pool_size; ++i)
+                        out[dst * pool_size + i] = (int)(p * pool_size + i);
+                }
+                ties_seen += eq_total;
+                written += take_total;
+            }
+        }
     }
     const unsigned int tail_start = pool_count * pool_size;
     const unsigned int tail_count = seq_len - tail_start;

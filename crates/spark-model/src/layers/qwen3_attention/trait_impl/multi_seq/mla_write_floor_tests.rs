@@ -19,8 +19,8 @@ fn ptr(p: DevicePtr) -> Vec<u8> {
 
 /// One cache write: `(kernel, row-major source pointers, slots, rows)`.
 type Write = (u64, Vec<Vec<u8>>, Vec<u8>, u32);
-/// The writes of one pass, then its scratch and slot bases.
-type Pass = (Vec<Write>, [DevicePtr; 2]);
+/// The writes of one pass, then its latent, index-scratch and slot bases.
+type Pass = (Vec<Write>, [DevicePtr; 3]);
 
 /// Cache writes of one `prefill_attention_paged` call over `rows` rows from
 /// `seq_len_start` on a `dtype` cache, in launch order. `edit` runs on the
@@ -149,7 +149,10 @@ fn try_writes(
                 (*k, sources, a[4].clone(), rows)
             })
             .collect();
-        out = Some(Ok((found, [arena.ssm_qkvz(), meta.slot])));
+        out = Some(Ok((
+            found,
+            [arena.expert_gate_out(), arena.ssm_qkvz(), meta.slot],
+        )));
     });
     out.unwrap()
 }
@@ -161,7 +164,7 @@ fn writes(dtype: KvCacheDtype, seq_len_start: usize, rows: usize, floor: usize) 
 /// The index writes an owner of `rows` rows at stacked row `row0` issues when
 /// its first `skip` rows are floored.
 fn owner_index_writes(
-    [scratch, slot]: [DevicePtr; 2],
+    [_, scratch, slot]: [DevicePtr; 3],
     row0: usize,
     rows: usize,
     skip: usize,
@@ -178,13 +181,14 @@ fn owner_index_writes(
 
 fn latent_write(
     dtype: KvCacheDtype,
-    [scratch, slot]: [DevicePtr; 2],
+    [latent, _, slot]: [DevicePtr; 3],
     total: usize,
     floor: usize,
 ) -> Write {
-    let mut sources = vec![ptr(scratch.offset(floor * LATENT_ROW))];
+    let src = ptr(latent.offset(floor * LATENT_ROW));
+    let mut sources = vec![src.clone()];
     if dtype == KvCacheDtype::Bf16 {
-        sources.push(ptr(scratch.offset((total + floor) * LATENT_ROW)));
+        sources.push(src);
     }
     (
         LATENT_WRITE,

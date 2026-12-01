@@ -232,22 +232,17 @@ impl MoeLayer {
                 stream,
             )?;
         } else {
-            let mode = native.gemm_mode();
-            for (w, out) in [(&native.gate, gate_out), (&native.up, up_out)] {
-                ops::fp8b_prefill_gemm(
-                    ctx.gpu,
-                    &kernels,
-                    ops::Fp8ActScratch::of(ctx.buffers),
-                    mode,
-                    w,
-                    input,
-                    out,
-                    n,
-                    inter,
-                    h,
-                    stream,
-                )?;
-            }
+            ops::fp8b_prefill_gemm_pair(
+                ctx.gpu,
+                &kernels,
+                ops::Fp8ActScratch::of(ctx.buffers),
+                native.gemm_mode(),
+                [(&native.gate, gate_out, inter), (&native.up, up_out, inter)],
+                input,
+                n,
+                h,
+                stream,
+            )?;
         }
         ops::silu_mul(
             ctx.gpu,

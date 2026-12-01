@@ -100,10 +100,12 @@ impl Qwen3AttentionLayer {
                 accelerated,
             ),
         };
-        // ATLAS_GLM_FP4L_MLA_FP8: q_a and kv_a in one launch (`mla_native`).
+        // ATLAS_GLM_FP4L_MLA_FP8: q_a and kv_a in one launch (`mla_native`) or
+        // shared W8A8 activation quantization in prefill.
         let paired = cast.is_none()
             && self.mla_native_pair(
                 ctx.gpu,
+                ctx.buffers,
                 [
                     (&mla.wq_a, q_latent, q_lora),
                     (&mla.wkv_a, kv_latent, kv_lora),
@@ -141,30 +143,18 @@ impl Qwen3AttentionLayer {
             eps,
             stream,
         )?;
-        let k_entries = ctx.buffers.ssm_qkvz();
-        let v_entries = k_entries.offset(num_tokens * kv_lora as usize * bf16);
-        ops::mla_cache_assemble_batched(
-            ctx.gpu,
-            self.mla_cache_assemble_batched_k,
-            kv_latent,
-            DevicePtr::NULL,
-            k_entries,
-            v_entries,
-            n,
-            kv_lora,
-            0,
-            kv_lora,
-            stream,
-        )?;
         let joint = ctx
             .attn_metadata
             .expect("GLM paged prefill requires metadata");
+        // Zero-RoPE GLM latent: K and V are identical copies of kv_latent, and
+        // write_kv_cache_bf16_latent never mutates its input (Fp8G128 reads K
+        // only), so pass kv_latent directly and skip mla_cache_assemble_batched.
         if wf < num_tokens {
             let skip = wf * kv_lora as usize * bf16;
             self.write_kv_cache(
                 ctx.gpu,
-                k_entries.offset(skip),
-                v_entries.offset(skip),
+                kv_latent.offset(skip),
+                kv_latent.offset(skip),
                 kv_cache,
                 // slot_mapping entries are int64 (8 bytes each)
                 joint.slot.offset(wf * 8),
@@ -178,7 +168,7 @@ impl Qwen3AttentionLayer {
                 ctx.graph_capture,
             )?;
         }
-        det.tap("kv_lat", k_entries, (0, num_tokens), lat(kv_lora));
+        det.tap("kv_lat", kv_latent, (0, num_tokens), lat(kv_lora));
         det.tap("x_q_lat", q_latent, (0, num_tokens), lat(q_lora));
         Ok(GlmFront {
             q_latent,
