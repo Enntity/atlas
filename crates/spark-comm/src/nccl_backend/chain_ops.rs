@@ -21,6 +21,22 @@ impl NcclBackend {
         Ok(false)
     }
 
+    /// One capturable mixed BF16+FP32 all-reduce op over the chain.
+    pub(super) fn try_chain_sum_mixed(
+        &self,
+        ptr: u64,
+        bf16_bytes: usize,
+        total_bytes: usize,
+        stream: u64,
+    ) -> Result<bool> {
+        #[cfg(atlas_rdma_verbs)]
+        if let Some(chain) = &self.chain {
+            return chain.oneshot().sum_mixed(ptr, bf16_bytes, total_bytes, stream);
+        }
+        let _ = (ptr, bf16_bytes, total_bytes, stream);
+        Ok(false)
+    }
+
     /// A chain all-reduce of any size on `stream`: one one-shot op when it
     /// fits, else consecutive ones of at most the maximum, or a reduce-scatter
     /// and an all-gather. `false` off the chain or while its kernel is missing.

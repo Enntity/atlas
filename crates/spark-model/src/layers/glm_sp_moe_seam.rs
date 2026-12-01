@@ -69,10 +69,11 @@ thread_local! {
     static PENDING: Cell<Option<Pending>> = const { Cell::new(None) };
 }
 
-/// Whether a MoE layer on `sp` leaves its output seam pending: the
-/// four-rank chain (the pair keeps its own seam).
+/// Whether a MoE layer on `sp` leaves its output seam pending: both the
+/// TP2 pair and the four-rank chain overlap the MoE unpermute and
+/// reduce-scatter with the next layer's attention seam.
 pub fn enabled(sp: SpRows) -> bool {
-    sp.ranks > 2
+    sp.ranks >= 2
 }
 
 /// The grid of each unpermute launch of a seam reduced ahead (the `_vec8`

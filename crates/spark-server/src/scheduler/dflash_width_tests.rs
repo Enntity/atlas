@@ -66,8 +66,8 @@ fn a_full_accept_reopens_the_width() {
 fn eight_owners_stay_within_the_row_budget() {
     let counting = curve(7, 7, 60);
     let eight = [&counting; 8];
-    // 8 owners x 4 rows is the widest batch the 32-row budget admits.
-    assert_eq!(best(eight.into_iter(), 7), 3);
+    // 8 owners x 8 rows (7 drafts) fits the 64-row verify budget.
+    assert_eq!(best(eight.into_iter(), 7), 7);
 }
 
 #[test]
@@ -106,8 +106,8 @@ fn the_chain_step_costs_track_its_measured_steps() {
             "{owners} x {rows}: fit {fit} vs measured {ms}"
         );
     }
-    // The chain's default 32-row verify budget, and the lone two-row path.
-    assert!(chain_step_ms(8, 4).is_finite() && chain_step_ms(8, 5).is_infinite());
+    // The chain's 64-row verify budget (8x8), and the lone two-row path.
+    assert!(chain_step_ms(8, 8).is_finite() && chain_step_ms(8, 9).is_infinite());
     assert!(chain_step_ms(1, 2) > chain_step_ms(1, 3));
     // A step costs more with every owner and every row.
     for n in 1..8 {

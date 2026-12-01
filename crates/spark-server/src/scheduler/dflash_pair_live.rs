@@ -77,7 +77,9 @@ fn live_row_ms(owners: usize) -> f32 {
 /// width is priced by: that one is left as it is.
 pub(super) fn uniform_step_ms(owners: usize, rows: usize) -> f32 {
     let owners = owners.max(1);
-    if owners * rows > spark_model::layer::glm_long_owner::ROW_BUDGET {
+    if rows > spark_model::layer::glm_long_owner::MAX_OWNER_ROWS
+        || owners * rows > spark_model::layer::glm_long_owner::ROW_BUDGET
+    {
         return f32::INFINITY;
     }
     BASE_MS + OWNER_MS * (owners - 1) as f32 + live_row_ms(owners) * (owners * rows) as f32

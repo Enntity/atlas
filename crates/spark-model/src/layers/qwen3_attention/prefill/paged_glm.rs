@@ -244,12 +244,13 @@ impl Qwen3AttentionLayer {
             let (sparse_indices, queries_swapped) =
                 self.glm_shard_swap_queries_during(kv_cache, &octx, o.rows, ready, stream, select)?;
             step(&mut prof, "attn.index")?;
-            // The BF16 dense and native kernels read an fp8_g128 owner through
-            // a dequantized view; long owners and verify rows read FP8 directly,
-            // as do, under the pipelined kernel, sparse pieces native declines.
-            let sparse_view = ops::glm_sparse_owner_needs_view(&ctx.config.model_type, on, || {
-                ops::glm_sparse_native_admits(&octx, on, o.seq_len_start, false, stream)
-            })?;
+            // Direct fp8_g128 native reads the FP8 cache/view directly (no BF16 view).
+            let native_fp8 = self.kv_dtype == KvCacheDtype::Fp8G128
+                && ops::glm_sparse_native_fp8g128_admits(&octx, on, o.seq_len_start, false, stream)?;
+            let sparse_view = !native_fp8
+                && ops::glm_sparse_owner_needs_view(&ctx.config.model_type, on, || {
+                    ops::glm_sparse_native_admits(&octx, on, o.seq_len_start, false, stream)
+                })?;
             // Few rows merge per-rank attention under a shard (`ATLAS_GLM_KV_SHARD=1`),
             // the canonical form's bits unsharded; larger sharded owners read a view.
             let latents = self.glm_owner_latents(kv_cache, &octx, o, sequence_end, stream)?;
@@ -335,29 +336,27 @@ impl Qwen3AttentionLayer {
                 };
                 let (physical_blocks, table_blocks, block_bytes) = match view {
                     Some(v) => (v.blocks, v.blocks, 16 * 512 * 2),
-                    None => (
-                        kv_cache.num_blocks(),
-                        o.meta.max_blocks_per_seq as usize,
-                        kv_cache.block_stride_bytes_for_layer(self.attn_layer_idx),
-                    ),
+                    None => {
+                        let bb = kv_cache.block_stride_bytes_for_layer(self.attn_layer_idx);
+                        match kv_cache.latent_shard() {
+                            Some(s) => (s.spec.view_blocks, s.spec.view_blocks, bb),
+                            None => (kv_cache.num_blocks(), o.meta.max_blocks_per_seq as usize, bb),
+                        }
+                    }
                 };
-                // Atlas native sparse-MLA prefill (`ATLAS_GLM_SPARSE_NATIVE=1`)
-                // requires the qualified BF16 cache geometry. Sharded latents
-                // must supply an assembled BF16 view for this kernel path.
-                let native = cache_dtype == KvCacheDtype::Bf16
-                    && (view.is_some() || kv_cache.latent_shard().is_none())
-                    && ops::try_glm_sparse_native(
-                        &octx,
-                        &sparse_args,
-                        o.seq_len_start,
-                        physical_blocks,
-                        table_blocks,
-                        block_bytes,
-                        // This caller is ordinary continued prefill. Repaired K3
-                        // verification has a separate multi-sequence attention path.
-                        false,
-                        stream,
-                    )?;
+                let native = if cache_dtype == KvCacheDtype::Fp8G128 {
+                    ops::try_glm_sparse_native_fp8g128(
+                        &octx, &sparse_args, o.seq_len_start,
+                        physical_blocks, table_blocks, block_bytes, false, stream,
+                    )?
+                } else {
+                    cache_dtype == KvCacheDtype::Bf16
+                        && (view.is_some() || kv_cache.latent_shard().is_none())
+                        && ops::try_glm_sparse_native(
+                            &octx, &sparse_args, o.seq_len_start,
+                            physical_blocks, table_blocks, block_bytes, false, stream,
+                        )?
+                };
                 // Few-row owners (verify) split over the selected IDs; the MoE
                 // expert scratch is dead until this layer's FFN.
                 let accelerated = native

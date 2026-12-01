@@ -114,6 +114,35 @@ impl NcclBackend {
         Ok(false)
     }
 
+    /// Broadcast of rank `root`'s `ptr[..bytes]` to the peer over the 2-rank
+    /// RDMA pair on `stream` (bypassing NCCL proxy throttling for grammar
+    /// bitmasks, prompt tokens, vision tensors, and `ep_min_u32`). Returns
+    /// `false` when the pair is not up or `bytes` exceeds capacity.
+    pub(super) fn try_rdma_broadcast(
+        &self,
+        ptr: u64,
+        bytes: usize,
+        root: usize,
+        stream: u64,
+    ) -> Result<bool> {
+        #[cfg(atlas_rdma_verbs)]
+        if let Some(rdma) = &self.rdma
+            && bytes > 0
+            && root < self.world_size
+            && bytes <= rdma.capacity()
+        {
+            return rdma.exchange(ptr, ptr, bytes, stream, |dst, src, len| {
+                if self.rank == root {
+                    Ok(())
+                } else {
+                    rdma_pair::copy_async(dst, src, len, stream)
+                }
+            });
+        }
+        let _ = (ptr, bytes, root, stream);
+        Ok(false)
+    }
+
     /// One-shot exchange over the RDMA pair (`rdma_pair::oneshot`): on
     /// `stream`, graph-capturable, sharing one device sequence between eager
     /// calls and replays. `false` (nothing enqueued) when `ATLAS_RDMA_ONESHOT`
@@ -131,6 +160,23 @@ impl NcclBackend {
             return oneshot.enqueue(src, dst, bytes, add, stream);
         }
         let _ = (src, dst, bytes, add, stream);
+        Ok(false)
+    }
+
+    /// One-shot mixed BF16+FP32 in-place all-reduce over the RDMA pair: BF16
+    /// `__hadd` on `[0..bf16_bytes)` and FP32 `+` on `[bf16_bytes..total_bytes)`.
+    pub(super) fn try_oneshot_mixed(
+        &self,
+        ptr: u64,
+        bf16_bytes: usize,
+        total_bytes: usize,
+        stream: u64,
+    ) -> Result<bool> {
+        #[cfg(atlas_rdma_verbs)]
+        if let Some(oneshot) = self.rdma.as_ref().and_then(|r| r.oneshot()) {
+            return oneshot.enqueue_mixed(ptr, bf16_bytes, total_bytes, stream);
+        }
+        let _ = (ptr, bf16_bytes, total_bytes, stream);
         Ok(false)
     }
 

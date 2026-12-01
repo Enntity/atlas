@@ -286,15 +286,15 @@ pub fn w4a16_gemv_batchm(
     if super::skinny_mma::try_w4a16_one(gpu, kernel, input, weight, output, (m, n, k), stream)? {
         return Ok(());
     }
-    // Largest template is w4a16_gemv_batch32 (MAX_M=32). Refuse rather than
-    // silently leaving rows above a selected template's bound unwritten.
-    anyhow::ensure!(
-        (1..=32).contains(&m),
-        "w4a16_gemv_batchm: m={m} outside 1..=32"
-    );
-    // Tensor-core tiers own 16 outputs per 8-warp CTA.
+    // Tensor-core tiers own 16 outputs per 8-warp CTA; the wide canonical
+    // tier serves up to 64 rows, every other template up to 32.
     let tc_rows = crate::layers::w4a16_gemv_tiers::tc_rows(kernel);
     let tc = tc_rows.is_some();
+    let max_m = tc_rows.unwrap_or(32).max(32);
+    anyhow::ensure!(
+        (1..=max_m).contains(&m),
+        "w4a16_gemv_batchm: m={m} outside 1..={max_m}"
+    );
     // `ATLAS_WIDE_GEMV`: the same rows' bytes in one wide launch (scalar
     // tiers only: a tensor-core tier is other arithmetic).
     if !tc
@@ -344,9 +344,14 @@ pub fn w4a16_gemv_tc_ld(
     ld_groups: u32,
     stream: u64,
 ) -> Result<()> {
+    let max_m = if crate::layers::w4a16_gemv_tiers::is_tc_ld_wide(kernel) {
+        64
+    } else {
+        32
+    };
     anyhow::ensure!(
         kernel.0 != 0
-            && (1..=32).contains(&m)
+            && (1..=max_m).contains(&m)
             && k.is_multiple_of(16)
             && ld_half >= k / 2
             && ld_groups >= k / 16,

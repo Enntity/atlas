@@ -257,13 +257,15 @@ pub(crate) fn set_pair_expert_tp(on: bool) {
     let _ = PAIR_EXPERT_TP.set(on);
 }
 
-/// Whether a lone owner's 2-row verify is priced on its row line instead of
-/// carrying [`LONE_TWO_ROWS_MS`]: on the pair under expert TP, where it runs
-/// the grouped path its 3-row verify does and measured 42.0 ms against 47.4
-/// (SparkGLM 0.3.2, prose, 2026-11-11, `ATLAS_DFLASH_FIXED_WIDTH=1`). A
-/// single GPU and a pair without expert TP still take the fused path.
+/// Whether a lone owner's 2-row verify runs the grouped path (expert TP,
+/// no fused `forward_k2` overhead): both TP2 pair and TP4 chain under expert
+/// TP run the grouped path for 2-row verifies.
 pub(super) fn lone_two_on_row_line() -> bool {
     !on_chain() && PAIR_EXPERT_TP.get().copied().unwrap_or(false)
+}
+
+fn chain_expert_tp() -> bool {
+    PAIR_EXPERT_TP.get().copied().unwrap_or(false)
 }
 
 /// Verify step cost in ms on the TP4 chain for `owners` owners of `rows`
@@ -276,12 +278,18 @@ pub(super) fn lone_two_on_row_line() -> bool {
 /// five to seven, a 64-row budget then) within 8%. Past the verify budget
 /// (`glm_long_owner::ROW_BUDGET`) it is infinite.
 pub(super) fn chain_step_ms(owners: usize, rows: usize) -> f32 {
+    chain_step_ms_with(owners, rows, chain_expert_tp())
+}
+
+pub(super) fn chain_step_ms_with(owners: usize, rows: usize, expert_tp: bool) -> f32 {
     const BASE: [f32; 8] = [19.0, 30.0, 37.0, 50.0, 56.0, 62.8, 66.8, 68.0];
     let owners = owners.clamp(1, 8);
-    if owners * rows > spark_model::layer::glm_long_owner::ROW_BUDGET {
+    if rows > spark_model::layer::glm_long_owner::MAX_OWNER_ROWS
+        || owners * rows > spark_model::layer::glm_long_owner::ROW_BUDGET
+    {
         return f32::INFINITY;
     }
-    let lone_two = if owners == 1 && rows <= 2 {
+    let lone_two = if owners == 1 && rows <= 2 && !expert_tp {
         LONE_TWO_ROWS_MS
     } else {
         0.0
@@ -341,9 +349,14 @@ fn step_ms(owners: usize, rows: usize) -> f32 {
     }
     // Rows 2..=8, owners 1..=8. A lone owner's 2-row verify takes a slower
     // path than 3 rows, except on the pair under expert TP, where it is the
-    // 3-row cell less the 5.4 ms measured on 2026-11-11. Owners x rows past
-    // the 32-row verify budget never run (infinite cost).
-    const X: f32 = f32::INFINITY;
+    // 3-row cell less the 5.4 ms measured on 2026-11-11. Cells past 32 rows
+    // extrapolate the measured 4-owner per-row slope (~3.3-3.5 ms/row) under
+    // the widened 64-row canonical verify budget.
+    if rows > spark_model::layer::glm_long_owner::MAX_OWNER_ROWS
+        || owners * rows > spark_model::layer::glm_long_owner::ROW_BUDGET
+    {
+        return f32::INFINITY;
+    }
     if owners <= 1 && rows <= 2 && lone_two_on_row_line() {
         return 68.1;
     }
@@ -352,10 +365,10 @@ fn step_ms(owners: usize, rows: usize) -> f32 {
         [93.2, 109.4, 123.1, 144.0, 155.3, 165.2, 175.9],
         [114.1, 141.0, 161.2, 176.3, 191.6, 202.7, 216.3],
         [132.1, 163.1, 186.2, 206.4, 222.1, 236.2, 248.4],
-        [167.9, 189.5, 218.6, 241.4, 259.3, X, X],
-        [184.0, 210.2, 240.4, 263.6, X, X, X],
-        [197.8, 229.0, 262.6, X, X, X, X],
-        [210.2, 246.1, 279.6, X, X, X, X],
+        [167.9, 189.5, 218.6, 241.4, 259.3, 276.3, 292.3],
+        [184.0, 210.2, 240.4, 263.6, 284.6, 304.6, 323.6],
+        [197.8, 229.0, 262.6, 288.6, 313.1, 336.6, 359.1],
+        [210.2, 246.1, 279.6, 308.6, 336.6, 363.6, 389.6],
     ];
     MS[owners.clamp(1, 8) - 1][rows.clamp(2, 8) - 2]
 }

@@ -167,6 +167,13 @@ pub trait Model: Send + Sync {
     /// the driver could outlive the model whose device symbols it writes.
     fn poll_innerq(&self) {}
 
+    /// Whether this model's EP worker supports [`crate::traits::EP_CMD_PREFILL_CACHED`]
+    /// (caching the prompt token slice per sequence on chunk 0 so chunks 1..N,
+    /// layer slices, and retries avoid re-broadcasting the full prompt).
+    fn supports_cached_ep_prompt(&self) -> bool {
+        false
+    }
+
     /// True when this model implements run-to-completion beam search
     /// ([`Self::generate_beam_batch`]). Default `false` — only encoder-decoder
     /// translation models (NLLB) override it.
@@ -493,6 +500,14 @@ pub trait Model: Send + Sync {
     /// a grid cut sit one token apart). Default: unchanged.
     fn align_prefill_chunk(&self, _offset: usize, len: usize, _total: usize) -> usize {
         len
+    }
+
+    /// Where `tokens`' last chunk is cut so the snapshot the prompt's next
+    /// turn resumes from is saved (the tail-checkpoint split a single-stream
+    /// prefill takes itself), for planners that batch several prompts'
+    /// chunks: `None` when the model takes no such cut.
+    fn prefill_tail_cut(&self, _seq: &SequenceState, _tokens: &[u32]) -> Option<usize> {
+        None
     }
 
     /// R11 fix 4: whether the scheduler should run `normalize_ssm_states`

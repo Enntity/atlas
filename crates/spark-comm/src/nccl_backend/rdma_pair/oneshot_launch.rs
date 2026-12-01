@@ -12,6 +12,9 @@ use super::*;
 pub(super) enum Land {
     /// The sum of every rank's payload.
     Sum,
+    /// Mixed BF16+FP32 in-place sum: BF16 on `[0..bf16_bytes)`, FP32 on
+    /// `[bf16_bytes..bytes)`. `bf16_bytes >= 16`, 16-byte aligned.
+    SumMixed(u32),
     /// Rank `root`'s payload (a chain broadcast).
     Root(usize),
     /// Each other rank's payload `stride` bytes per rank from rank 0's (a
@@ -49,6 +52,37 @@ impl OneShot {
         add: bool,
         stream: u64,
     ) -> Result<bool> {
+        self.enqueue_mode(src, dst, bytes, add as u32, stream)
+    }
+
+    /// In-place mixed BF16+FP32 all-reduce on the pair: BF16 `__hadd` on
+    /// `[0..bf16_bytes)` and FP32 `+` on `[bf16_bytes..total_bytes)`.
+    pub(in crate::nccl_backend) fn enqueue_mixed(
+        &self,
+        ptr: u64,
+        bf16_bytes: usize,
+        total_bytes: usize,
+        stream: u64,
+    ) -> Result<bool> {
+        if !ptr.is_multiple_of(16)
+            || bf16_bytes < 16
+            || bf16_bytes > total_bytes
+            || !bf16_bytes.is_multiple_of(16)
+            || !total_bytes.is_multiple_of(16)
+        {
+            return Ok(false);
+        }
+        self.enqueue_mode(ptr, ptr, total_bytes, bf16_bytes as u32, stream)
+    }
+
+    fn enqueue_mode(
+        &self,
+        src: u64,
+        dst: u64,
+        bytes: usize,
+        add_mode: u32,
+        stream: u64,
+    ) -> Result<bool> {
         let kernel = self.kernel.load(Ordering::Relaxed);
         if kernel == 0 || !self.cfg.eligible(bytes) {
             return Ok(false);
@@ -63,7 +97,7 @@ impl OneShot {
             self.dev + recv_off(self.cfg.max, 0, 0) as u64,
             self.cfg.max as u64,
             bytes as u32,
-            add as u32,
+            add_mode,
             ctrl + FLAGS as u64,
             stripes(bytes, self.shape.rails[1], self.cfg.stripe_min).len() as u32,
             self.state,
@@ -158,13 +192,14 @@ impl OneShot {
         let ranks = self.shape.ranks;
         // The kernel's `root`: < ranks a broadcast, == ranks the sum,
         // ranks + 1 a gather `stride` bytes apart, and so on.
-        let (root, stride) = match land {
-            Land::Sum => (ranks, 0),
-            Land::Root(root) => (root, 0),
-            Land::Gather(stride) => (ranks + 1, stride),
-            Land::ReduceScatter(stride) => (ranks + 2, stride),
-            Land::AllToAll(_) => (ranks + 3, 0),
-            Land::Fused(stride, _) => (ranks + 4, stride),
+        let (root, stride, add_mode) = match land {
+            Land::Sum => (ranks, 0, add as u32),
+            Land::SumMixed(bf16_bytes) => (ranks, 0, bf16_bytes),
+            Land::Root(root) => (root, 0, add as u32),
+            Land::Gather(stride) => (ranks + 1, stride, add as u32),
+            Land::ReduceScatter(stride) => (ranks + 2, stride, add as u32),
+            Land::AllToAll(_) => (ranks + 3, 0, add as u32),
+            Land::Fused(stride, _) => (ranks + 4, stride, add as u32),
         };
         let mut a2a = match land {
             Land::AllToAll(a2a) => a2a,
@@ -236,7 +271,7 @@ impl OneShot {
             recv,
             slot_stride,
             bytes as u32,
-            add as u32,
+            add_mode,
             ctrl + FLAGS as u64,
             rails,
             self.state,

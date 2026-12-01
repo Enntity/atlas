@@ -181,8 +181,8 @@ fn owners_share_one_width() {
     // Every extra row costs more with more owners: four unsure owners are
     // no wider than one.
     assert!(width(&[unsure; 4]) <= width(&[unsure]));
-    // 8 owners x 4 rows is the widest batch the 32-row budget admits.
-    assert_eq!(width(&[sure; 8]), 3);
+    // 8 owners x 8 rows (7 drafts) fits the 64-row verify budget.
+    assert_eq!(width(&[sure; 8]), 7);
 }
 
 #[test]
@@ -290,7 +290,7 @@ fn rows_are_priced_at_todays_step_cost() {
         assert!(step_ms(n + 1, 3) > step_ms(n, 3));
         assert!(step_ms(n + 1, 4) - step_ms(n + 1, 3) >= step_ms(n, 4) - step_ms(n, 3));
     }
-    assert!(step_ms(8, 4).is_finite() && step_ms(8, 5).is_infinite());
+    assert!(step_ms(8, 8).is_finite() && step_ms(8, 9).is_infinite());
 }
 
 /// Four prose streams whose drafter is unsure past its first drafts: the

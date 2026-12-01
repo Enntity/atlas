@@ -37,7 +37,7 @@ impl Glm5KdaLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<bool> {
-        if tokens <= 32
+        if tokens <= crate::layer::glm_long_owner::MAX_ROWS as u32
             && !crate::layers::glm_packed_scope::active()
             && crate::layers::qwen3_attention::hc_post_pre_prefill_fused(
                 site,

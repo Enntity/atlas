@@ -74,4 +74,11 @@ impl StreamCtx {
     pub(super) fn streams_tool_calls(&self) -> bool {
         self.state.tool_guard.stream && self.req_stream_tool_arguments
     }
+
+    /// Poolside v1 string arguments go out as they are written. Rewriting
+    /// paths against a working directory changes argument text at the end of
+    /// a call, so those requests stay held, as under retry.
+    pub(super) fn streams_poolside_strings(&self) -> bool {
+        self.streams_tool_calls() && !self.tool_retry_enabled && self.cwd_for_normalize.is_none()
+    }
 }

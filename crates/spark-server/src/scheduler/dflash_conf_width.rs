@@ -219,7 +219,9 @@ pub(super) fn step_ms(owners: usize, rows: usize) -> f32 {
 /// `dflash_width::lone_two_on_row_line`.
 fn pair_step_ms(owners: usize, rows: usize, row_line: bool) -> f32 {
     let owners = owners.max(1);
-    if owners * rows > spark_model::layer::glm_long_owner::ROW_BUDGET {
+    if rows > spark_model::layer::glm_long_owner::MAX_OWNER_ROWS
+        || owners * rows > spark_model::layer::glm_long_owner::ROW_BUDGET
+    {
         return f32::INFINITY;
     }
     if owners == 1 && rows == 2 && !row_line {

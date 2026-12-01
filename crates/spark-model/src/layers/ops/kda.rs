@@ -179,8 +179,8 @@ pub fn kda_recurrent_verify_snap_owners(
     stream: u64,
 ) -> Result<()> {
     anyhow::ensure!(
-        (1..=4).contains(&states.len()) && inters.len() == states.len(),
-        "KDA owner-batched verify takes 1..=4 owners"
+        (1..=8).contains(&states.len()) && inters.len() == states.len(),
+        "KDA owner-batched verify takes 1..=8 owners"
     );
     let mut l = KernelLaunch::new(gpu, kernel)
         .grid([heads, states.len() as u32, 1])
@@ -192,7 +192,7 @@ pub fn kda_recurrent_verify_snap_owners(
         .arg_ptr(dt_bias)
         .arg_ptr(output);
     for list in [states, inters] {
-        for o in 0..4 {
+        for o in 0..8 {
             l = l.arg_ptr(list.get(o).copied().unwrap_or(DevicePtr::NULL));
         }
     }

@@ -28,7 +28,9 @@ impl CommBackend for NcclBackend {
             if self.try_rdma_all_reduce(ptr, bytes, self.legacy_stream)? {
                 return Ok(());
             }
-            return self.all_reduce_2rank(ptr, bytes, self.legacy_stream);
+            if self.recv_buffer != 0 {
+                return self.all_reduce_2rank(ptr, bytes, self.legacy_stream);
+            }
         }
         if self.try_chain_all_reduce(ptr, bytes, self.legacy_stream)? {
             return Ok(());
@@ -63,15 +65,17 @@ impl CommBackend for NcclBackend {
             if self.try_rdma_all_reduce(ptr, bytes, compute_stream)? {
                 return Ok(());
             }
-            // Use event-based async with 2-rank send/recv path.
-            nccl::record_event(self.compute_done_event, compute_stream)?;
-            nccl::stream_wait_event(self.comm_stream, self.compute_done_event)?;
+            if self.recv_buffer != 0 {
+                // Use event-based async with 2-rank send/recv path.
+                nccl::record_event(self.compute_done_event, compute_stream)?;
+                nccl::stream_wait_event(self.comm_stream, self.compute_done_event)?;
 
-            self.all_reduce_2rank(ptr, bytes, self.comm_stream)?;
+                self.all_reduce_2rank(ptr, bytes, self.comm_stream)?;
 
-            nccl::record_event(self.comm_done_event, self.comm_stream)?;
-            nccl::stream_wait_event(compute_stream, self.comm_done_event)?;
-            return Ok(());
+                nccl::record_event(self.comm_done_event, self.comm_stream)?;
+                nccl::stream_wait_event(compute_stream, self.comm_done_event)?;
+                return Ok(());
+            }
         }
         if self.try_chain_all_reduce(ptr, bytes, compute_stream)? {
             return Ok(());
@@ -199,6 +203,9 @@ impl CommBackend for NcclBackend {
     }
 
     fn broadcast_async(&self, ptr: u64, bytes: usize, root: usize, stream: u64) -> Result<bool> {
+        if self.try_rdma_broadcast(ptr, bytes, root, stream)? {
+            return Ok(true);
+        }
         self.try_chain_broadcast_parts(ptr, bytes, root, stream)
     }
 
@@ -259,6 +266,11 @@ impl CommBackend for NcclBackend {
     fn all_reduce_capturable(&self, ptr: u64, bytes: usize, stream: u64) -> Result<bool> {
         Ok(self.try_oneshot(ptr, ptr, bytes, true, stream)?
             || self.try_chain_sum(ptr, bytes, stream)?)
+    }
+
+    fn all_reduce_mixed_async(&self, ptr: u64, bf16: usize, total: usize, stream: u64) -> Result<bool> {
+        Ok(self.try_oneshot_mixed(ptr, bf16, total, stream)?
+            || self.try_chain_sum_mixed(ptr, bf16, total, stream)?)
     }
 
     fn peer_exchange_capturable(

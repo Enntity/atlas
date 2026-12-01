@@ -25,6 +25,7 @@ impl atlas_core::scope::ModelResource<dyn GpuBackend> for BufferArena {
             sizes: _,
             max_batch_tokens: _,
             conv_wide_rows: _,
+            mla_wide_rows: _,
             dirty_rows: _,
             // Layout, not an allocation — derived from `--max-batch-size`.
             decode_meta: _,

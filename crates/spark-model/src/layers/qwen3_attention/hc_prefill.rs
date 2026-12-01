@@ -289,14 +289,16 @@ pub(super) fn seam_forms(
     // A packed prefill: the prefill seam whenever it is on, never the decode
     // one, so the form does not depend on the pass's row count.
     let packed = crate::layers::glm_packed_scope::active();
+    let max_decode = crate::layer::glm_long_owner::MAX_ROWS as u32;
     let prefill = prefill_on && with_post && (tokens >= 512 || packed);
-    let decode = decode_on && !packed && (1..=32).contains(&tokens);
+    let decode = decode_on && !packed && (1..=max_decode).contains(&tokens);
+    let min_scratch = (tokens as usize * 25 * 4).max(64 * (if decode { tokens as usize } else { 32 }) * 25 * 4);
     let shaped = hc_mult == 4
         && ctx.config.hidden_size == 4096
         && ctx.config.model_type == "glm5_next"
         && (ops::hc_bf16_for(&ctx.config.model_type)
             || fused_prefill("glm5_next", 4096, 4, tokens))
-        && ctx.buffers.sizes().gate_logits_f32 >= (tokens as usize * 25 * 4).max(64 * 32 * 25 * 4);
+        && ctx.buffers.sizes().gate_logits_f32 >= min_scratch;
     (prefill && shaped, decode && shaped)
 }
 
@@ -411,7 +413,7 @@ impl Qwen3AttentionLayer {
         let streams = ctx.buffers.hc_streams();
         let h = ctx.config.hidden_size as u32;
         let hc_mult = hc.hc_mult as u32;
-        if tokens <= 32
+        if tokens <= crate::layer::glm_long_owner::MAX_ROWS as u32
             && !crate::layers::glm_packed_scope::active()
             && hc_post_pre_prefill_fused(
                 site,

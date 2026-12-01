@@ -2,6 +2,13 @@
 //! Checked, allocation-free storage plan for Atlas GLM sparse CUDA dispatch.
 
 pub(crate) const MAX_CONTEXT: usize = crate::speculative::glm_repair_policy::MAX_LONG_CONTEXT;
+/// Bytes per 16-token block of Atlas's paged `fp8_g128` latent cache (`16 * 528`).
+pub(crate) const FP8G128_BLOCK_BYTES: usize = 16 * 528;
+/// Direct `fp8_g128` native sparse attention uses no `packed_kv` buffer and
+/// scales past 1M tokens (bounded below `i32::MAX / 16` physical slots).
+pub(crate) const MAX_FP8G128_CONTEXT: usize = 1 << 24;
+/// Single-pass padded top-k width (`33 * BI=64`), covering all 2051 selected slots.
+pub(crate) const FP8G128_TOPK: usize = 2112;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Span {
@@ -52,6 +59,26 @@ pub(crate) fn admit(
     seq_start
         .checked_add(rows)
         .filter(|&end| end <= MAX_CONTEXT)
+}
+
+pub(crate) fn admit_fp8g128(
+    rows: usize,
+    seq_start: usize,
+    graph_capture: bool,
+    stream_capturing: bool,
+    capture_verify_intermediates: bool,
+) -> Option<usize> {
+    if graph_capture
+        || stream_capturing
+        || capture_verify_intermediates
+        || !(2048..=MAX_ROWS).contains(&rows)
+        || seq_start < 2048
+    {
+        return None;
+    }
+    seq_start
+        .checked_add(rows)
+        .filter(|&end| end <= MAX_FP8G128_CONTEXT)
 }
 
 fn mul(a: usize, b: usize) -> Result<usize, &'static str> {
@@ -190,6 +217,144 @@ impl Plan {
                     .map_err(|_| "native sparse block count overflow")?,
                 block_table_count: u32::try_from(block_table_count)
                     .map_err(|_| "native sparse table count overflow")?,
+                heads: heads as u32,
+            },
+        })
+    }
+}
+
+/// Metadata layout for single-pass direct `fp8_g128` native sparse attention:
+/// `[0]` padded physical IDs (`rows * 2112 * 4`), `[1]` lengths (`rows * 4`),
+/// `[2]` scratch LSE (`rows * heads * 4`).
+pub(crate) struct Fp8Metadata {
+    pub offsets: [usize; 3],
+    pub bytes: usize,
+}
+
+impl Fp8Metadata {
+    pub fn new(rows: usize, heads: usize) -> Result<Self, &'static str> {
+        let sizes = [
+            mul(rows, FP8G128_TOPK * 4)?,
+            mul(rows, 4)?,
+            mul(rows, heads * 4)?,
+        ];
+        let mut offsets = [0; 3];
+        let mut end = 0usize;
+        for (i, bytes) in sizes.into_iter().enumerate() {
+            offsets[i] = end
+                .checked_add(255)
+                .ok_or("native sparse fp8 alignment overflow")?
+                & !255;
+            end = offsets[i]
+                .checked_add(bytes)
+                .ok_or("native sparse fp8 metadata overflow")?;
+        }
+        Ok(Self {
+            offsets,
+            bytes: end,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Fp8Operands {
+    pub q: u64,
+    pub kv: u64,
+    pub selected: u64,
+    pub table: u64,
+    pub qpad: u64,
+    pub metadata: u64,
+    pub out: u64,
+    pub metadata_bytes: u64,
+    pub stream: u64,
+    pub rows: u32,
+    pub seq_start: u32,
+    pub physical_blocks: u32,
+    pub block_table_count: u32,
+    pub heads: u32,
+}
+
+pub(crate) struct Fp8Plan {
+    pub operands: Fp8Operands,
+}
+
+impl Fp8Plan {
+    pub fn new(
+        rows: usize,
+        seq_start: usize,
+        physical_blocks: usize,
+        block_table_count: usize,
+        heads: usize,
+        storage: [Span; 7],
+        stream: u64,
+    ) -> Result<Self, &'static str> {
+        let seq_end = admit_fp8g128(rows, seq_start, false, false, false)
+            .ok_or("native sparse fp8 unqualified prefill shape")?;
+        if !matches!(heads, 16 | 32) {
+            return Err("native sparse fp8 requires 16 or 32 local heads");
+        }
+        if !(1..=MAX_FP8G128_CONTEXT).contains(&physical_blocks)
+            || block_table_count < seq_end.div_ceil(16)
+        {
+            return Err("native sparse fp8 missing physical cache or logical block table");
+        }
+        let output = mul(rows, heads * 512 * 2)?;
+        let metadata = Fp8Metadata::new(rows, heads)?;
+        let required = [
+            output,
+            mul(physical_blocks, FP8G128_BLOCK_BYTES)?,
+            mul(rows, 2051 * 4)?,
+            mul(block_table_count, 4)?,
+            mul(rows, heads * 576 * 2)?,
+            metadata.bytes,
+            output,
+        ];
+        let alignment = [2u64, 16, 4, 4, 256, 256, 256];
+        let mut ends = [0u64; 7];
+        for i in 0..7 {
+            let s = storage[i];
+            if s.ptr == 0 || !s.ptr.is_multiple_of(alignment[i]) || s.bytes < required[i] {
+                return Err("native sparse fp8 null, misaligned, or undersized operand");
+            }
+            ends[i] = s
+                .ptr
+                .checked_add(
+                    u64::try_from(s.bytes).map_err(|_| "native sparse fp8 capacity overflow")?,
+                )
+                .ok_or("native sparse fp8 pointer overflow")?;
+            for j in 0..i {
+                if ends[i] > storage[j].ptr && ends[j] > s.ptr {
+                    return Err("native sparse fp8 overlapping live operands or scratch owners");
+                }
+            }
+        }
+        for offset in metadata.offsets {
+            let ptr = storage[5]
+                .ptr
+                .checked_add(offset as u64)
+                .ok_or("native sparse fp8 metadata pointer overflow")?;
+            if !ptr.is_multiple_of(256) || ptr >= ends[5] {
+                return Err("native sparse fp8 invalid metadata subspan");
+            }
+        }
+        Ok(Self {
+            operands: Fp8Operands {
+                q: storage[0].ptr,
+                kv: storage[1].ptr,
+                selected: storage[2].ptr,
+                table: storage[3].ptr,
+                qpad: storage[4].ptr,
+                metadata: storage[5].ptr,
+                out: storage[6].ptr,
+                metadata_bytes: metadata.bytes as u64,
+                stream,
+                rows: u32::try_from(rows).map_err(|_| "native sparse fp8 row count overflow")?,
+                seq_start: u32::try_from(seq_start)
+                    .map_err(|_| "native sparse fp8 position overflow")?,
+                physical_blocks: u32::try_from(physical_blocks)
+                    .map_err(|_| "native sparse fp8 block count overflow")?,
+                block_table_count: u32::try_from(block_table_count)
+                    .map_err(|_| "native sparse fp8 table count overflow")?,
                 heads: heads as u32,
             },
         })

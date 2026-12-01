@@ -33,6 +33,18 @@ impl Operations for NcclBroadcast<'_> {
         )? {
             return Ok(());
         }
+        // On a 2-rank RDMA pair, every broadcast within capacity rides direct
+        // RDMA WRITEs (including idle receives, matching `try_chain_broadcast`
+        // so root's `broadcast` and worker's `receive_idle_command_word` always
+        // meet on the same transport, waiting without timeout).
+        if self.backend.try_rdma_broadcast(
+            self.ptr,
+            self.bytes,
+            self.root,
+            self.backend.legacy_stream,
+        )? {
+            return Ok(());
+        }
         let comm = *self.backend.comm.lock();
         self.comm = Some(comm);
         // SAFETY: Same owned buffer, communicator and legacy stream contract as

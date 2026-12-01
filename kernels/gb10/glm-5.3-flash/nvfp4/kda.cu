@@ -242,6 +242,7 @@ __device__ __forceinline__ void kda_verify_owners_impl(
     const float* __restrict__ dt_bias,
     __nv_bfloat16* __restrict__ output,
     float* state0, float* state1, float* state2, float* state3,
+    float* state4, float* state5, float* state6, float* state7,
     float* const* inters,
     unsigned long long inter_stride,
     unsigned int tokens,
@@ -252,8 +253,8 @@ __device__ __forceinline__ void kda_verify_owners_impl(
     const unsigned int head = blockIdx.x;
     const unsigned int owner = blockIdx.y;
     const unsigned int vrow = threadIdx.x;
-    if (head >= heads || owner >= 4 || dim != 128 || blockDim.x != 128) return;
-    float* const states[4] = {state0, state1, state2, state3};
+    if (head >= heads || owner >= 8 || dim != 128 || blockDim.x != 128) return;
+    float* const states[8] = {state0, state1, state2, state3, state4, state5, state6, state7};
     const unsigned long long row0 = (unsigned long long)owner * tokens;
     qkv += row0 * 3 * heads * 128;
     raw_gate += row0 * heads * 128;
@@ -377,16 +378,19 @@ __device__ __forceinline__ void kda_verify_owners_impl(
     const __nv_bfloat16* __restrict__ raw_beta, const float* __restrict__ a_log, \
     const float* __restrict__ dt_bias, __nv_bfloat16* __restrict__ output, \
     float* state0, float* state1, float* state2, float* state3, \
+    float* state4, float* state5, float* state6, float* state7, \
     float* inter0, float* inter1, float* inter2, float* inter3, \
+    float* inter4, float* inter5, float* inter6, float* inter7, \
     unsigned long long inter_stride, unsigned int tokens, unsigned int heads, \
     unsigned int dim, float lower_bound
 
 extern "C" __global__ void __launch_bounds__(128) kda_recurrent_bf16_verify_snap_owners(
     KDA_VERIFY_OWNERS_ARGS
 ) {
-    float* const inters[4] = {inter0, inter1, inter2, inter3};
+    float* const inters[8] = {inter0, inter1, inter2, inter3, inter4, inter5, inter6, inter7};
     kda_verify_owners_impl<false>(qkv, raw_gate, raw_beta, a_log, dt_bias, output,
-        state0, state1, state2, state3, inters, inter_stride, tokens, heads, dim, lower_bound);
+        state0, state1, state2, state3, state4, state5, state6, state7,
+        inters, inter_stride, tokens, heads, dim, lower_bound);
 }
 
 // Records variant: `inter*` are each owner's record rows (`inter_stride`
@@ -398,9 +402,10 @@ extern "C" __global__ void __launch_bounds__(128) kda_recurrent_bf16_verify_rec_
     KDA_VERIFY_OWNERS_ARGS
 ) {
     atlas_pdl_enter();
-    float* const inters[4] = {inter0, inter1, inter2, inter3};
+    float* const inters[8] = {inter0, inter1, inter2, inter3, inter4, inter5, inter6, inter7};
     kda_verify_owners_impl<true>(qkv, raw_gate, raw_beta, a_log, dt_bias, output,
-        state0, state1, state2, state3, inters, inter_stride, tokens, heads, dim, lower_bound);
+        state0, state1, state2, state3, state4, state5, state6, state7,
+        inters, inter_stride, tokens, heads, dim, lower_bound);
 }
 
 // Advance each head's live state over the first `rows` records written by

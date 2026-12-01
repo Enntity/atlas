@@ -227,6 +227,71 @@ extern "C" __global__ void moe_batched_blend(
     }
 }
 
+// Batched blend from an FP32 reduced shared-expert output (`shared_out`
+// summed across TP ranks in FP32): round the summed FP32 shared output to BF16
+// once before blending, reproducing the unsplit shared-expert rounding chain.
+// Grid: (num_tokens, 1, 1)  Block: (256, 1, 1)
+extern "C" __global__ void moe_batched_blend_f32(
+    __nv_bfloat16* __restrict__ output,          // [num_tokens, hidden_size] (in/out)
+    const float* __restrict__ shared_out,        // [num_tokens, hidden_size] FP32
+    const __nv_bfloat16* __restrict__ normed,    // [num_tokens, hidden_size]
+    const __nv_bfloat16* __restrict__ gate_weight, // [hidden_size] shared expert gate
+    unsigned int hidden_size,
+    unsigned int num_tokens
+) {
+    atlas_pdl_enter();
+    __shared__ float s_dot_partial[8];
+
+    unsigned int token = blockIdx.x;
+    if (token >= num_tokens) return;
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp_id = tid / 32;
+    unsigned int lane = tid % 32;
+
+    const __nv_bfloat16* my_normed = normed + token * hidden_size;
+    const float* my_shared = shared_out + token * hidden_size;
+    __nv_bfloat16* my_output = output + token * hidden_size;
+
+    float local_dot = 0.0f;
+    if (gate_weight != 0) {
+        for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
+            float n = __bfloat162float(my_normed[i]);
+            float g = __bfloat162float(gate_weight[i]);
+            local_dot += n * g;
+        }
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_dot += __shfl_down_sync(0xFFFFFFFF, local_dot, offset);
+    }
+    if (lane == 0) s_dot_partial[warp_id] = local_dot;
+    __syncthreads();
+
+    float gate_scalar;
+    if (tid == 0) {
+        if (gate_weight == 0) {
+            gate_scalar = 1.0f;
+        } else {
+            float total = 0.0f;
+            for (unsigned int w = 0; w < blockDim.x / 32; w++) {
+                total += s_dot_partial[w];
+            }
+            gate_scalar = 1.0f / (1.0f + __expf(-total));
+        }
+        s_dot_partial[0] = gate_scalar;
+    }
+    __syncthreads();
+    gate_scalar = s_dot_partial[0];
+
+    for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
+        float o = __bfloat162float(my_output[i]);
+        float s = __bfloat162float(__float2bfloat16(my_shared[i]));
+        my_output[i] = __float2bfloat16(o + gate_scalar * s);
+    }
+}
+
 // Sort tokens by expert assignment: counting sort producing sorted indices,
 // expert prefix sum offsets, and a reverse map for unpermute.
 //

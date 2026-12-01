@@ -106,7 +106,7 @@ fn the_head_sends_the_same_word_stream_on_either_path() {
         messages.extend(v2.then(|| vec![3]));
         messages.push(vec![0xffff_fff0]);
         for message in messages {
-            expected.extend([Event::Sync(STREAM), Event::HostSend(message)]);
+            expected.push(Event::HostSend(message));
         }
         expected.extend([
             Event::H2d(
@@ -147,15 +147,13 @@ fn the_worker_reads_what_the_head_sent_on_either_path() {
             let small = sent.len() - (MAX + 1) - 5; // words outside the two token payloads
             if host {
                 // Two idle words, their follow-ons and the verify tokens are
-                // host receives, each followed by the stream drain.
+                // host receives, with no per-word GPU stream drains.
                 assert_eq!(count(|e| matches!(e, Event::HostRecv(1))), small);
                 assert_eq!(count(|e| matches!(e, Event::HostRecv(5))), 1);
                 assert_eq!(count(|e| matches!(e, Event::Idle(_))), 0);
                 assert_eq!(count(|e| matches!(e, Event::Timed(..))), 1);
                 assert_eq!(count(|e| matches!(e, Event::D2h(..))), 1);
-                for pair in events.chunks(2).take(small + 1) {
-                    assert!(matches!(pair, [Event::HostRecv(_), Event::Sync(STREAM)]));
-                }
+                assert_eq!(count(|e| matches!(e, Event::Sync(STREAM))), 1);
             } else {
                 assert_eq!(count(|e| matches!(e, Event::HostRecv(_))), 0);
                 assert_eq!(count(|e| matches!(e, Event::Idle(_))), 2);
@@ -176,9 +174,8 @@ fn the_worker_entry_takes_its_idle_word_from_the_channel() {
         };
         let f = fixture(1, v2, true, &words);
         assert!(!Model::ep_worker_step(&f.model, &mut []).unwrap());
-        let expected: Vec<Event> = (0..words.len())
-            .flat_map(|_| [Event::HostRecv(1), Event::Sync(STREAM)])
-            .collect();
+        let mut expected: Vec<Event> = (0..words.len()).map(|_| Event::HostRecv(1)).collect();
+        expected.push(Event::Sync(STREAM));
         assert_eq!(f.events(), expected, "v2={v2}");
     }
 }
@@ -215,10 +212,7 @@ fn a_channel_error_ends_the_command_before_the_next_word() {
         .ep_broadcast_seq_and_cmd(3, 0xffff_fff5, true)
         .unwrap_err();
     assert!(error.to_string().contains("injected Host"), "{error}");
-    assert_eq!(
-        head.events(),
-        [Event::Sync(STREAM), Event::HostSend(vec![3])]
-    );
+    assert_eq!(head.events(), [Event::HostSend(vec![3])]);
 
     let worker = fixture(1, true, true, &[19, u32::MAX]);
     *worker.record.failure.lock() = Some(Failure::Host);

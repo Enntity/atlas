@@ -12,7 +12,7 @@ use crate::layer::ForwardContext;
 mod dispatch;
 #[path = "glm_sparse_native_plan.rs"]
 mod plan;
-use plan::{Plan, Span};
+use plan::{Fp8Plan, Plan, Span};
 
 fn validate_geometry(c: &ModelConfig) -> Result<()> {
     ensure!(
@@ -105,6 +105,26 @@ pub fn glm_sparse_native_admits(
         .is_some())
 }
 
+/// Whether direct `fp8_g128` SM120 native sparse attention admits this piece
+/// (no 32K cap; scales through 1M+ context without `bf16_view` or `prep_kv`).
+pub fn glm_sparse_native_fp8g128_admits(
+    ctx: &ForwardContext<'_>,
+    rows: u32,
+    seq_start: usize,
+    capture_verify_intermediates: bool,
+    stream: u64,
+) -> Result<bool> {
+    Ok(dispatch::enabled()?
+        && plan::admit_fp8g128(
+            rows as usize,
+            seq_start,
+            ctx.graph_capture,
+            ctx.gpu.stream_is_capturing(stream),
+            capture_verify_intermediates,
+        )
+        .is_some())
+}
+
 fn qualified_context(seq: usize) -> usize {
     seq.min(plan::MAX_CONTEXT)
 }
@@ -148,9 +168,78 @@ pub fn preload_glm_sparse_native(
 ) -> Result<()> {
     if dispatch::enabled()? {
         dispatch::resolve(gpu, heads as u32)?;
-        tracing::info!("Atlas GLM sparse kernels resolved before KV sizing");
+        let fp8_ok = dispatch::resolve_fp8g128(gpu, heads as u32).is_ok();
+        tracing::info!(
+            direct_fp8g128 = fp8_ok,
+            "Atlas GLM sparse kernels resolved before KV sizing"
+        );
     }
     Ok(())
+}
+
+/// Direct `fp8_g128` SM120 native sparse attention (single-pass TOPK=2112,
+/// 2K..1M+ context, zero `bf16_view`, zero `prep_kv`, zero `merge`).
+#[allow(clippy::too_many_arguments)]
+pub fn try_glm_sparse_native_fp8g128(
+    ctx: &ForwardContext<'_>,
+    a: &GlmSparsePrefillTc<'_>,
+    seq_start: usize,
+    physical_blocks: usize,
+    block_table_count: usize,
+    cache_block_bytes: usize,
+    capture_verify_intermediates: bool,
+    stream: u64,
+) -> Result<bool> {
+    if !glm_sparse_native_fp8g128_admits(ctx, a.rows, seq_start, capture_verify_intermediates, stream)? {
+        return Ok(false);
+    }
+    validate_geometry(ctx.config)?;
+    ensure!(
+        a.dtype == KvCacheDtype::Fp8G128
+            && a.identical_kv_latent
+            && a.heads as usize == ctx.config.num_attention_heads
+            && a.head_dim == 512
+            && a.index_width == 2051
+            && a.block_size == 16
+            && a.scale == 0.0625
+            && cache_block_bytes == plan::FP8G128_BLOCK_BYTES,
+        "native sparse fp8 invocation does not match the qualified cache/selection geometry"
+    );
+    let b = ctx.buffers;
+    let s = b.sizes();
+    ensure!(
+        a.query == b.ssm_deinterleaved()
+            && a.indices == b.expert_down_out()
+            && a.output == b.attn_output(),
+        "native sparse fp8 requires audited prefill arena owners"
+    );
+    let span = |ptr: DevicePtr, bytes: usize| Span { ptr: ptr.0, bytes };
+    let cache_bytes = physical_blocks
+        .checked_mul(cache_block_bytes)
+        .ok_or_else(|| anyhow::anyhow!("native sparse fp8 physical cache size overflow"))?;
+    let table_bytes = block_table_count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("native sparse fp8 block table size overflow"))?;
+    let plan = Fp8Plan::new(
+        a.rows as usize,
+        seq_start,
+        physical_blocks,
+        block_table_count,
+        a.heads as usize,
+        [
+            span(a.query, s.ssm_deinterleaved),
+            span(a.k_cache, cache_bytes),
+            span(a.indices, s.expert_down_out),
+            span(a.block_table, table_bytes),
+            span(b.ssm_conv_out_f32(), s.ssm_conv_out_f32),
+            span(b.qkv_output(), s.qkv_output),
+            span(a.output, s.attn_output),
+        ],
+        stream,
+    )
+    .map_err(anyhow::Error::msg)?;
+    dispatch::execute_fp8g128(&plan, ctx.gpu)?;
+    Ok(true)
 }
 
 /// Called only after the continued-prefill BF16 KV writer. K3 verification uses

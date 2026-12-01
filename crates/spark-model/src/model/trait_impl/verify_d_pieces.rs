@@ -149,6 +149,43 @@ impl TransformerModel {
     }
 
     /// Phase 3 of the K=γ verify: read the K argmax ids back and advance `seq`.
+    /// Device address where verify argmax IDs are written (`k` u32s). Uses the
+    /// UMA host-mapped 64-u32 buffer when available so rank 0 avoids the 1-3 ms
+    /// pageable `copy_d2h` stall on GB10; falls back to `buffers.scratch()`.
+    pub(in crate::model) fn verify_argmax_out(&self, k: usize) -> spark_runtime::gpu::DevicePtr {
+        if !self.verify_argmax_host.is_null() && k <= 64 {
+            self.verify_argmax_dev
+        } else {
+            self.buffers.scratch()
+        }
+    }
+
+    /// Read `k` verify argmax u32 IDs after `stream` finishes.
+    pub(in crate::model) fn read_verify_argmax(&self, k: usize, stream: u64) -> Result<Vec<u32>> {
+        if !self.verify_argmax_host.is_null() && k <= 64 {
+            self.gpu.synchronize(stream)?;
+            // SAFETY: `verify_argmax_host` is a 256-byte (64 u32) host-pinned
+            // UMA buffer aliased by `verify_argmax_dev`; `synchronize(stream)`
+            // above completes all GPU writes before this host read.
+            let bytes = unsafe { std::slice::from_raw_parts(self.verify_argmax_host, k * 4) };
+            return Ok(bytes
+                .chunks_exact(4)
+                .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                .collect());
+        }
+        let out_ptr = self.verify_argmax_out(k);
+        let mut buf = vec![0u8; k * 4];
+        self.gpu.copy_d2h(out_ptr, &mut buf)?;
+        Ok(buf
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+            .collect())
+    }
+
+    /// Phase 3 of `decode_verify_graphed_kgamma`: read argmax IDs and advance
+    /// sequence token metadata. On non-zero EP worker ranks, skips host
+    /// readback completely (the worker discards argmax IDs and receives the
+    /// verdict from rank 0).
     pub(super) fn kgamma_finish(
         &self,
         tokens: &[u32],
@@ -157,24 +194,17 @@ impl TransformerModel {
         stream: u64,
     ) -> Result<Vec<u32>> {
         let k = tokens.len();
-        let out_ptr = self.buffers.scratch();
-        let mut buf = vec![0u8; k * 4];
-        self.gpu.copy_d2h(out_ptr, &mut buf)?;
-        let mut out = Vec::with_capacity(k);
-        for t in 0..k {
-            let off = t * 4;
-            out.push(u32::from_le_bytes([
-                buf[off],
-                buf[off + 1],
-                buf[off + 2],
-                buf[off + 3],
-            ]));
-        }
-
-        // The diagnostic compares against an unmasked head; masked rows differ.
-        if allow.is_none() {
-            self.check_glm_k5_bf16_head(k, &out, stream)?;
-        }
+        let is_worker = self.comm.as_ref().is_some_and(|c| c.rank() != 0);
+        let out = if is_worker {
+            Vec::new()
+        } else {
+            let ids = self.read_verify_argmax(k, stream)?;
+            // The diagnostic compares against an unmasked head; masked rows differ.
+            if allow.is_none() {
+                self.check_glm_k5_bf16_head(k, &ids, stream)?;
+            }
+            ids
+        };
 
         // See decode_verify_graphed for rationale on `seq_len += k` fix.
         for &t in tokens {

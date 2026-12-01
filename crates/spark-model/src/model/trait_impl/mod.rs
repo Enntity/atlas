@@ -95,6 +95,10 @@ impl Model for TransformerModel {
         self.lightning_dspark_identity.policy()
     }
 
+    fn supports_cached_ep_prompt(&self) -> bool {
+        self.comm.is_some()
+    }
+
     fn teardown(&mut self) -> Result<()> {
         self.release_pools()
     }
@@ -439,6 +443,10 @@ impl Model for TransformerModel {
             return len;
         }
         spark_runtime::prefill_grid::cuts().align_chunk(offset, len, total)
+    }
+
+    fn prefill_tail_cut(&self, seq: &SequenceState, tokens: &[u32]) -> Option<usize> {
+        self.tail_split_cut(seq, tokens)
     }
 
     fn normalize_after_chunk(&self, seq: &SequenceState, chunk_end: usize) -> bool {

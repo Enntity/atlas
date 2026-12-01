@@ -42,9 +42,9 @@ fn the_pair_step_costs_track_its_measured_steps() {
     }
     assert_eq!(live_row_ms(3), 4.2);
     assert_eq!(live_row_ms(8), live_row_ms(4));
-    // Never past the 32-row verify budget.
+    // Never past the per-owner block or the 64-row verify budget.
     assert!(uniform_step_ms(4, 8).is_finite() && uniform_step_ms(4, 9).is_infinite());
-    assert!(uniform_step_ms(8, 4).is_finite() && uniform_step_ms(8, 5).is_infinite());
+    assert!(uniform_step_ms(8, 8).is_finite() && uniform_step_ms(8, 9).is_infinite());
 }
 
 #[test]

@@ -5,7 +5,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 
 use spark_runtime::kernel_args::KernelLaunch;
 
-use super::plan::{Metadata, Plan};
+use super::plan::{Fp8Metadata, Fp8Plan, Metadata, Plan};
 
 const FLAG: &str = "ATLAS_GLM_SPARSE_NATIVE";
 /// Attention entries by local head count: `(entry, block shared bytes)`.
@@ -17,6 +17,24 @@ pub(super) fn attention_entry(heads: u32) -> Result<(&'static str, u32)> {
         16 => Ok(("glm_sparse_native_attention_sg16", 84368)),
         _ => bail!("native sparse requires 16 or 32 local heads, got {heads}"),
     }
+}
+
+/// Direct `fp8_g128` attention entries by local head count (single-pass TOPK=2112).
+pub(super) fn attention_entry_fp8g128(heads: u32) -> Result<(&'static str, u32)> {
+    match heads {
+        32 => Ok(("glm_sparse_native_attention_fp8g128", 91920)),
+        16 => Ok(("glm_sparse_native_attention_sg16_fp8g128", 84368)),
+        _ => bail!("native sparse fp8 requires 16 or 32 local heads, got {heads}"),
+    }
+}
+
+fn symbols_fp8g128(heads: u32) -> Result<[(&'static str, &'static str); 3]> {
+    let (entry, _) = attention_entry_fp8g128(heads)?;
+    Ok([
+        ("glm_sparse_native_prep", "glm_sparse_native_prep_q"),
+        ("glm_sparse_native_split", "glm_sparse_native_split_paged"),
+        (entry, entry),
+    ])
 }
 
 fn symbols(heads: u32) -> Result<[(&'static str, &'static str); 5]> {
@@ -61,6 +79,60 @@ pub(super) fn resolve(gpu: &dyn GpuBackend, heads: u32) -> Result<[KernelHandle;
         );
     }
     Ok(handles)
+}
+
+pub(super) fn resolve_fp8g128(gpu: &dyn GpuBackend, heads: u32) -> Result<[KernelHandle; 3]> {
+    let mut handles = [KernelHandle(0); 3];
+    for (handle, (module, symbol)) in handles.iter_mut().zip(symbols_fp8g128(heads)?) {
+        *handle = gpu.kernel(module, symbol)?;
+        ensure!(
+            handle.0 != 0,
+            "Atlas GLM sparse fp8 kernel is unavailable: {symbol}"
+        );
+    }
+    Ok(handles)
+}
+
+pub(super) fn execute_fp8g128(plan: &Fp8Plan, gpu: &dyn GpuBackend) -> Result<()> {
+    let a = &plan.operands;
+    let [q, split_paged, attention] = resolve_fp8g128(gpu, a.heads)?;
+    let (_, attention_smem) = attention_entry_fp8g128(a.heads)?;
+    let metadata =
+        Fp8Metadata::new(a.rows as usize, a.heads as usize).map_err(anyhow::Error::msg)?;
+    let m = metadata
+        .offsets
+        .map(|offset| DevicePtr(a.metadata + offset as u64));
+    let rows = a.rows;
+    KernelLaunch::new(gpu, q)
+        .grid([(rows * a.heads * 576).div_ceil(256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(DevicePtr(a.q))
+        .arg_ptr(DevicePtr(a.qpad))
+        .arg_u32(rows)
+        .arg_u32(a.heads)
+        .launch(a.stream)?;
+    KernelLaunch::new(gpu, split_paged)
+        .grid([rows, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(DevicePtr(a.selected))
+        .arg_ptr(DevicePtr(a.table))
+        .arg_ptr(m[0])
+        .arg_ptr(m[1])
+        .arg_u32(rows)
+        .arg_u32(a.seq_start)
+        .launch(a.stream)?;
+    KernelLaunch::new(gpu, attention)
+        .grid([rows, 1, 1])
+        .block([384, 1, 1])
+        .shared_mem(attention_smem)
+        .arg_ptr(DevicePtr(a.qpad))
+        .arg_ptr(DevicePtr(a.kv))
+        .arg_ptr(m[0])
+        .arg_ptr(DevicePtr(a.out))
+        .arg_ptr(m[2])
+        .arg_ptr(m[1])
+        .arg_u32(rows)
+        .launch(a.stream)
 }
 
 pub(super) fn execute(plan: &Plan, gpu: &dyn GpuBackend) -> Result<()> {

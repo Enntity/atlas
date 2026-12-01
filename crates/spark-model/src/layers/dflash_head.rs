@@ -70,6 +70,9 @@ pub struct DflashKernels {
     /// Batched twin (grid.x = n_seqs) — KernelHandle(0) on older PTX;
     /// the batched tail falls back to the per-seq loop then.
     pub dflash2_candidate_selector_batched: KernelHandle,
+    /// Batched confidence twin (grid.x = n_seqs, DF2_SEL_CONF) — KernelHandle(0)
+    /// when absent.
+    pub dflash2_candidate_selector_batched_conf: KernelHandle,
     /// NVFP4 GEMM for the final logits when the shared lm_head is NVFP4
     /// (e.g. Holo): a BF16 `dense_gemm` on NVFP4-packed bytes reads garbage
     /// (and ~4× OOB → CUDA-700). `.0 == 0` when the target lm_head is BF16.
@@ -721,6 +724,10 @@ pub struct BlockDiffusionDraftHead {
     /// Total capacity of `batch_grammar_masks_host_pinned` in bytes.
     pub batch_grammar_masks_pinned_bytes: usize,
     pub batch_tokens: DevicePtr,
+    /// Host-mapped UMA alias of `batch_tokens` (null when `batch_tokens` is a
+    /// plain device allocation) so readback after `synchronize(stream)` avoids
+    /// the GB10 pageable `copy_d2h` stall.
+    pub batch_tokens_host: std::sync::atomic::AtomicPtr<u8>,
     pub batch_markov_prev: DevicePtr,
     pub batch_markov_embed: DevicePtr,
     pub batch_markov_bias: DevicePtr,
@@ -730,6 +737,8 @@ pub struct BlockDiffusionDraftHead {
     /// DFlash2 selector scratch for the batched tail's per-sequence launches.
     /// NULL when the head has no candidate selector.
     pub batch_dflash2_selector_scratch: DevicePtr,
+    /// Last `gamma` layout written into `batch_dflash2_selector_scratch` (0 = clean).
+    pub batch_selector_gamma: std::sync::atomic::AtomicU32,
     /// The buffers of the last single-sequence DFlash2 selector launch
     /// (`tree_lattice`): what an exact tree verify builds its tree from.
     pub last_select: parking_lot::Mutex<Option<tree_lattice::LastSelect>>,

@@ -320,6 +320,9 @@ impl TransformerModel {
                 "commit_accepted_prefix: num_accepted == 0 (k={k}) with KDA records"
             );
             let stream = self.secondary_stream;
+            self.gpu
+                .record_event(self.verify_done_event, self.gpu.default_stream())?;
+            self.gpu.stream_wait_event(stream, self.verify_done_event)?;
             self.commit_kda_records_with_leaf(seq, num_accepted, k, stream)?;
             self.gpu.record_event(self.secondary_event, stream)?;
             return Ok(());

@@ -101,6 +101,7 @@ pub fn prefill_attention_paged_batched_sink(
     head_dim: u32,
     cache_block_size: u32,
     sliding_window: u32,
+    causal: bool,
     inv_sqrt_d: f32,
     sinks: DevicePtr,
     stream: u64,
@@ -125,7 +126,7 @@ pub fn prefill_attention_paged_batched_sink(
         .arg_u32(head_dim)
         .arg_u32(cache_block_size)
         .arg_u32(sliding_window)
-        .arg_u32(1)
+        .arg_u32(u32::from(causal))
         .arg_f32(inv_sqrt_d)
         .arg_ptr(sinks)
         .launch(stream)

@@ -108,14 +108,22 @@ impl BufferArena {
             .load(Ordering::Relaxed)
             .saturating_add(floor_rows);
         let (capacity, embedded) = (self.max_batch_tokens, self.hidden_states);
-        // The conv scratch may hold fewer rows than the arena at the width
-        // its passes reach (`BufferSizes::conv_wide_rows`).
+        // The conv and piece-trimmed MLA scratches may hold fewer rows than
+        // the arena at the width their widest passes reach.
         let (conv, conv_rows) = (self.ssm_conv_out_f32, self.conv_wide_rows);
+        let [attn_rows, deint_rows, qkvz_rows] = self.mla_wide_rows;
+        let (attn, deint, qkvz) = (self.attn_output, self.ssm_deinterleaved, self.ssm_qkvz);
         self.zeroed().into_iter().map(move |(name, ptr, bytes)| {
             let prefix = if ptr == embedded {
                 bytes
             } else if ptr == conv {
                 dirty_prefix(bytes, rows, conv_rows, min_bytes)
+            } else if ptr == attn {
+                dirty_prefix(bytes, rows, attn_rows, min_bytes)
+            } else if ptr == deint {
+                dirty_prefix(bytes, rows, deint_rows, min_bytes)
+            } else if ptr == qkvz {
+                dirty_prefix(bytes, rows, qkvz_rows, min_bytes)
             } else {
                 dirty_prefix(bytes, rows, capacity, min_bytes)
             };

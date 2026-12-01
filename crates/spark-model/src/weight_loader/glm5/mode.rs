@@ -62,11 +62,9 @@ const STRICT_NATIVE_FLAGS: &[(&str, &str)] = &[
     ("ATLAS_GLM_FP4L_DECODE_A16", "1"),
 ];
 
-/// Splitting the shared expert rounds each partial BF16 output before the
-/// routed/shared blend; Spark's matched arithmetic needs the full output.
-/// Its shared expert format comes from the profile.
+/// Spark's target decode policy (NVFP4 KDA/routed). Its shared expert format
+/// and FP32-partial shared TP split come from the profile.
 const SPARK_FLAGS: &[(&str, &str)] = &[
-    ("ATLAS_GLM_SHARED_TP_SPLIT", "0"),
     ("ATLAS_GLM_FP4L_KDA_MXFP8_DECODE", "0"),
     ("ATLAS_GLM_FP4L_DECODE_A16", "0"),
 ];
@@ -101,6 +99,13 @@ impl ServingMode {
                 ensure!(
                     lookup("ATLAS_NO_DFLASH_DRAFTER_NVFP4").is_none(),
                     "Spark mode requires its reviewed NVFP4 drafter policy"
+                );
+                ensure!(
+                    matches!(
+                        lookup("ATLAS_GLM_SHARED_TP_SPLIT").as_deref(),
+                        Some("0" | "1")
+                    ),
+                    "Spark mode requires ATLAS_GLM_SHARED_TP_SPLIT=0 or 1"
                 );
                 &[NATIVE_FLAGS, SPARK_FLAGS]
             }

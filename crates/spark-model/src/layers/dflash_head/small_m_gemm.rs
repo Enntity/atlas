@@ -109,6 +109,11 @@ impl BlockDiffusionDraftHead {
     ) -> Result<()> {
         ensure_bf16_present(w, m, n, k)?;
         let kernels = &self.kernels;
+        // Wide batched propose (M >= 32): cuBLASLt beats dense_gemm_bf16_pipelined
+        // and avoids multi-wave GEMV loops on generic DFlash.
+        if m >= DRAFTER_CUBLAS_MIN_M && !self.startup.native_batch_authoritative {
+            return ops::bf16_gemm(src, w.weight.0, dst, m, n, k, stream);
+        }
         // FP8 mirror (ATLAS_DFLASH_DRAFTER_FP8_M32): the weight stream halves.
         if let Some(w8) = self.fp8_m32_for(w, m, k) {
             return ops::fp8_gemv_m32(gpu, kernels.fp8_gemv_m32, src, w8, dst, [m, n, k], stream);

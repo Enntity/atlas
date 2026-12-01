@@ -150,6 +150,16 @@ impl TransformerModel {
         Ok(false)
     }
 
+    /// Worker rank (> 0) whose unused BF16 `lm_head` was freed before KV sizing:
+    /// full-vocab logits are never sampled on worker ranks, while split-head
+    /// verify reads this rank's MXFP8 shard directly.
+    pub(in crate::model) fn worker_bf16_lm_head_freed(&self) -> bool {
+        self.lm_head_weight.weight.is_null()
+            && self.lm_head_nvfp4.is_none()
+            && self.lm_head_fp8.is_none()
+            && self.comm.as_ref().is_some_and(|c| c.rank() != 0)
+    }
+
     /// LM head for K tokens: hidden[K, H] → logits[K, V].
     pub(super) fn lm_head_batched(
         &self,
@@ -158,6 +168,9 @@ impl TransformerModel {
         logits_dst: DevicePtr,
         stream: u64,
     ) -> Result<DevicePtr> {
+        if self.worker_bf16_lm_head_freed() {
+            return Ok(logits_dst);
+        }
         let h = self.config.hidden_size as u32;
         let v = self.config.vocab_size as u32;
         // Caller picks the destination so co-dispatched prefill streams can each
@@ -402,6 +415,9 @@ impl TransformerModel {
         } else {
             (self.buffers.logits(), false)
         };
+        if self.worker_bf16_lm_head_freed() {
+            return Ok(logits);
+        }
         if let Some(ref fp8) = self.lm_head_fp8 {
             // FP8 E4M3 LM head (`--lm-head-dtype fp8`). `w8a16_gemv` has no
             // FP32-output variant — it writes to whichever buffer is passed.

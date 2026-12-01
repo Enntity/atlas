@@ -28,18 +28,14 @@ pub const MAX_OWNERS: usize = 8;
 /// the buffers hold at most every owner's whole DFlash block (8x8). Stage, metadata, EOS-ban
 /// (one u64 mask) and split-head buffers are sized to it.
 pub const MAX_ROWS: usize = 64;
-/// The rows one owner batch may verify (8x4, 6x5, 4x8), on the pair and
-/// the TP4 chain alike: the pair's width costs were measured within it. On
-/// the chain eight owners at five to seven rows measured no faster in steady
-/// state than at four (169..180 against 181 tok/s, 2026-10-18): the step
-/// costs its ~2 ms an owner-row there too, and the deeper drafts accept too
-/// little to pay for it. Dead rows ([`DEAD_ROW`]) do not change that: past
-/// 32 rows the step jumps ~17 ms and a live row costs ~1.6 ms (eight owners,
-/// 2026-10-18). Past 32 rows the verify is also not batch-invariant: eight
-/// greedy streams give other tokens than at 32 (job 24-moe-exact,
-/// 2026-10-18). Only the head reads it (it picks the widths; a worker takes
-/// any width the buffers hold, up to [`MAX_ROWS`]).
-pub const ROW_BUDGET: usize = 32;
+/// The rows one owner batch may verify (up to 8x8 = 64), on the pair and
+/// the TP4 chain alike. Historically capped at 32 because shared-expert
+/// canonical dispatch checked `tc_kernel(n)` (which returned 0 past 32 rows,
+/// breaking batch invariance), `m64s` ran empty MMA slabs unconditionally,
+/// W4A16 GEMVs double-swept weights, and `route_fuse` stopped at 32. With all
+/// four fixed, 33..=64-row owner batches stay canonical, single-pass, and
+/// fused. Only the head reads it (a worker takes any width up to [`MAX_ROWS`]).
+pub const ROW_BUDGET: usize = MAX_ROWS;
 
 /// Marks a dead verify row's token: on the TP4 chain the head may verify
 /// each owner of a batch on a prefix of the batch's width, its other rows

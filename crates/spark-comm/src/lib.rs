@@ -104,6 +104,21 @@ pub trait CommBackend: Send + Sync {
         self.all_reduce(ptr, bytes)
     }
 
+    /// Stream-ordered, graph-capturable mixed BF16+FP32 in-place all-reduce
+    /// over a single contiguous buffer: BF16 sum on `[0..bf16_bytes)` and FP32
+    /// sum on `[bf16_bytes..total_bytes)` (both 16-byte aligned,
+    /// `16 <= bf16_bytes <= total_bytes`). Returns `Ok(false)` (nothing
+    /// enqueued) when no one-shot channel supports this size.
+    fn all_reduce_mixed_async(
+        &self,
+        _ptr: u64,
+        _bf16_bytes: usize,
+        _total_bytes: usize,
+        _compute_stream: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Asynchronously exchange one BF16 payload with the other rank.
     ///
     /// Unlike an all-reduce, `recv_ptr` receives the peer's unmodified payload.

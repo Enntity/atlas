@@ -245,3 +245,32 @@ fn preloading_resolves_without_allocation_or_launch() {
     assert!(gpu.launches.lock().unwrap().is_empty());
     assert_eq!(gpu.inner.alloc_count(), 0);
 }
+
+#[test]
+fn direct_fp8g128_launches_three_single_pass_kernels_on_tp2_and_tp4() {
+    assert_eq!(
+        dispatch::attention_entry_fp8g128(32).unwrap(),
+        ("glm_sparse_native_attention_fp8g128", 91920)
+    );
+    assert_eq!(
+        dispatch::attention_entry_fp8g128(16).unwrap(),
+        ("glm_sparse_native_attention_sg16_fp8g128", 84368)
+    );
+    assert!(dispatch::attention_entry_fp8g128(8).is_err());
+    for heads in [32usize, 16] {
+        let gpu = MockGpuBackend::new();
+        let spans = std::array::from_fn(|i| Span {
+            ptr: (i as u64 + 1) * 0x100000000,
+            bytes: 1 << 30,
+        });
+        let plan = Fp8Plan::new(4096, 524_288, 65_536, 65_536, heads, spans, 19).unwrap();
+        dispatch::execute_fp8g128(&plan, &gpu).unwrap();
+        let launches = gpu.launches_snapshot();
+        assert_eq!(launches.len(), 3);
+        assert_eq!(launches[0].grid, [(4096 * heads as u32 * 576).div_ceil(256), 1, 1]);
+        assert_eq!(launches[1].grid, [4096, 1, 1]);
+        assert_eq!(launches[2].grid, [4096, 1, 1]);
+        assert_eq!(launches[2].block, [384, 1, 1]);
+        assert_eq!(launches[2].args, 7);
+    }
+}

@@ -28,8 +28,8 @@ use super::types::TransformerModel;
 
 /// Flag on the generic-verify width word: per-row masks follow the tokens.
 pub const MASKED_VERIFY: u32 = 1 << 16;
-/// Widest masked verify (the worker's generic-verify width bound).
-const MAX_ROWS: usize = 32;
+/// Widest masked verify (matches the owner-batched verify buffer bound).
+const MAX_ROWS: usize = crate::layer::glm_long_owner::MAX_ROWS;
 // A masked owner batch (`glm_long_verify`) stages a mask for every row of the
 // batch, so the buffer must hold the widest batch the head may admit.
 const _: () = assert!(MAX_ROWS >= crate::layer::glm_long_owner::ROW_BUDGET);

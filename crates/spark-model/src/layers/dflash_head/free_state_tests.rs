@@ -150,11 +150,13 @@ pub(super) fn zero_head() -> BlockDiffusionDraftHead {
         batch_ctx_rows: 0,
         drafter_cublas: false,
         batch_tokens: DevicePtr(0),
+        batch_tokens_host: Default::default(),
         batch_markov_prev: DevicePtr(0),
         batch_markov_embed: DevicePtr(0),
         batch_markov_bias: DevicePtr(0),
         batch_dflash2_projected: DevicePtr(0),
         batch_dflash2_selector_scratch: DevicePtr(0),
+        batch_selector_gamma: Default::default(),
         last_select: parking_lot::Mutex::new(None),
         batch_conv_delta: DevicePtr(0),
         batch_conv_out: DevicePtr(0),
@@ -228,6 +230,7 @@ pub(super) fn zero_kernels() -> DflashKernels {
         mxfp8_gemv: [zero; 3],
         dflash2_conv: None,
         dflash2_candidate_selector_batched: KernelHandle(0),
+        dflash2_candidate_selector_batched_conf: KernelHandle(0),
         dflash2_candidate_selector: None,
     }
 }

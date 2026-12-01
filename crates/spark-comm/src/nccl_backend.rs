@@ -196,38 +196,6 @@ impl NcclBackend {
         let compute_done_event = nccl::create_event()?;
         let comm_done_event = nccl::create_event()?;
 
-        // Allocate persistent recv buffer for 2-rank send/recv all-reduce,
-        // sized to the caller's configured maximum transfer.
-        let mut recv_buffer: u64 = 0;
-        if world_size == 2 {
-            if recv_capacity == 0 {
-                anyhow::bail!(
-                    "world_size == 2 requires a non-zero receive-buffer capacity; \
-                     compute it with required_recv_bytes(max_batch_tokens, hidden_size, \
-                     ALL_REDUCE_DTYPE_BYTES)"
-                );
-            }
-            let status = unsafe { cuMemAlloc_v2(&mut recv_buffer, recv_capacity) };
-            if status != 0 {
-                anyhow::bail!(
-                    "cuMemAlloc_v2 for recv_buffer ({recv_capacity} bytes) failed: status {status}"
-                );
-            }
-            // Register recv buffer with NCCL for IB memory caching.
-            let mut handle: *mut c_void = ptr::null_mut();
-            let result = unsafe {
-                nccl::ncclCommRegister(comm, recv_buffer as *mut c_void, recv_capacity, &mut handle)
-            };
-            if result != NcclResult::Success {
-                tracing::warn!("ncclCommRegister for recv_buffer failed (non-fatal): {result:?}");
-            } else {
-                tracing::info!(
-                    "Registered recv_buffer ({} KB) with NCCL",
-                    recv_capacity / 1024
-                );
-            }
-        }
-
         #[cfg(atlas_rdma_verbs)]
         let rdma = Self::connect_rdma(
             rank,
@@ -239,6 +207,53 @@ impl NcclBackend {
         )?;
         #[cfg(atlas_rdma_verbs)]
         let chain = Self::connect_chain(rank, world_size, &peers, master_port)?;
+        #[cfg(atlas_rdma_verbs)]
+        let rdma_active = rdma.is_some();
+        #[cfg(not(atlas_rdma_verbs))]
+        let rdma_active = false;
+
+        // Allocate persistent recv buffer for NCCL 2-rank send/recv all-reduce
+        // only when RDMA verbs is not active (RDMA owns its own registered MR
+        // and never touches `recv_buffer`; skipping avoids a dead 64 MiB/rank
+        // allocation on RDMA pairs).
+        let mut recv_buffer: u64 = 0;
+        if world_size == 2 {
+            if recv_capacity == 0 {
+                anyhow::bail!(
+                    "world_size == 2 requires a non-zero receive-buffer capacity; \
+                     compute it with required_recv_bytes(max_batch_tokens, hidden_size, \
+                     ALL_REDUCE_DTYPE_BYTES)"
+                );
+            }
+            if !rdma_active {
+                let status = unsafe { cuMemAlloc_v2(&mut recv_buffer, recv_capacity) };
+                if status != 0 {
+                    anyhow::bail!(
+                        "cuMemAlloc_v2 for recv_buffer ({recv_capacity} bytes) failed: status {status}"
+                    );
+                }
+                // Register recv buffer with NCCL for IB memory caching.
+                let mut handle: *mut c_void = ptr::null_mut();
+                let result = unsafe {
+                    nccl::ncclCommRegister(
+                        comm,
+                        recv_buffer as *mut c_void,
+                        recv_capacity,
+                        &mut handle,
+                    )
+                };
+                if result != NcclResult::Success {
+                    tracing::warn!(
+                        "ncclCommRegister for recv_buffer failed (non-fatal): {result:?}"
+                    );
+                } else {
+                    tracing::info!(
+                        "Registered recv_buffer ({} KB) with NCCL",
+                        recv_capacity / 1024
+                    );
+                }
+            }
+        }
 
         Ok(Self {
             comm: Mutex::new(comm),

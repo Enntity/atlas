@@ -1944,11 +1944,18 @@ __device__ __forceinline__ void w4a16_tc_mma(
 // activations (L1/L2-resident, every CTA reads them) are loaded at use.
 // On GB10 this beats the 64-wide-K tc16/tc32 at their own widths (cold
 // 4096 x 4096: 53 vs 70 us at 16 rows, 66 vs 80 at 32).
-template <int NT>
+__device__ __forceinline__ void w4a16_store_out(__nv_bfloat16* p, float v) {
+    *p = __float2bfloat16(v);
+}
+__device__ __forceinline__ void w4a16_store_out(float* p, float v) {
+    *p = v;
+}
+
+template <int NT, typename OutT = __nv_bfloat16>
 __device__ __forceinline__ void w4a16_tc8_sweep(
     const __nv_bfloat16* __restrict__ A, const unsigned char* w0p, const unsigned char* w1p,
     const unsigned char* s0p, const unsigned char* s1p, const unsigned int* s_pair,
-    float (*s_red)[WARP_SIZE][4], __nv_bfloat16* __restrict__ C, float scale2,
+    float (*s_red)[WARP_SIZE][4], OutT* __restrict__ C, float scale2,
     unsigned int r0, unsigned int r1, unsigned int M, unsigned int N, unsigned int K,
     bool v0, bool v1
 ) {
@@ -1997,7 +2004,7 @@ __device__ __forceinline__ void w4a16_tc8_sweep(
                 for (int w = 0; w < W4A16_TC_WARPS; w++) v += s_red[w][lane][i];
                 const unsigned int n = (i < 2) ? r0 : r1;
                 const unsigned int m = 8u * t + 2u * c + (i & 1u);
-                if (n < N && m < M) C[(unsigned long long)m * N + n] = __float2bfloat16(v * scale2);
+                if (n < N && m < M) w4a16_store_out(&C[(unsigned long long)m * N + n], v * scale2);
             }
         }
     }
@@ -2005,12 +2012,13 @@ __device__ __forceinline__ void w4a16_tc8_sweep(
 
 // `ld_half` / `ld_groups`: bytes between weight rows and between scale rows
 // (K/2 and K/16 for a whole weight; larger for a K-slice of a wider one).
+template <typename OutT = __nv_bfloat16>
 __device__ __forceinline__ void w4a16_gemv_tc8_impl(
     const __nv_bfloat16* __restrict__ A,
     const unsigned char* __restrict__ B_packed,
     const unsigned char* __restrict__ B_scale,
     const float scale2,
-    __nv_bfloat16* __restrict__ C,
+    OutT* __restrict__ C,
     unsigned int M,
     unsigned int N,
     unsigned int K,
@@ -2072,7 +2080,7 @@ __device__ __forceinline__ void w4a16_gemv_tc8_impl(
         // columns (activation rows) 2c and 2c+1.
         const unsigned int n = (i < 2) ? r0 : r1;
         const unsigned int m = 2u * c + (i & 1u);
-        if (n < N && m < M) C[(unsigned long long)m * N + n] = __float2bfloat16(v * scale2);
+        if (n < N && m < M) w4a16_store_out(&C[(unsigned long long)m * N + n], v * scale2);
     }
 }
 
@@ -2096,6 +2104,94 @@ w4a16_gemv_tc8_ld(
 ) {
     atlas_pdl_enter();
     w4a16_gemv_tc8_impl(A, B_packed, B_scale, scale2, C, M, N, K, ld_half, ld_groups, blockIdx.x);
+}
+
+// Wide canonical sweep for 33..=64 rows (`NT = 5..8`): a separate entry point
+// so its `acc[8][4]` registers never raise the register footprint of the
+// 1..=32-row `w4a16_gemv_tc8` entry. Each 8-row tile runs the exact arithmetic
+// of `w4a16_gemv_tc8`, reading weights once instead of twice.
+template <typename OutT = __nv_bfloat16>
+__device__ __forceinline__ void w4a16_gemv_tc8_wide_impl(
+    const __nv_bfloat16* __restrict__ A,
+    const unsigned char* __restrict__ B_packed,
+    const unsigned char* __restrict__ B_scale,
+    const float scale2,
+    OutT* __restrict__ C,
+    unsigned int M,
+    unsigned int N,
+    unsigned int K,
+    unsigned long long ld_half,
+    unsigned long long ld_groups,
+    unsigned int cta
+) {
+    __shared__ unsigned int s_pair[256];
+    __shared__ float s_red[W4A16_TC_WARPS][WARP_SIZE][4];
+    for (unsigned int i = threadIdx.x; i < 256; i += blockDim.x) {
+        const __nv_bfloat162 v = __floats2bfloat162_rn(E2M1_LUT[i & 0xF], E2M1_LUT[i >> 4]);
+        s_pair[i] = *reinterpret_cast<const unsigned int*>(&v);
+    }
+    __syncthreads();
+
+    const unsigned int lane = threadIdx.x % WARP_SIZE;
+    const unsigned int g = lane >> 2;
+    const unsigned int r0 = cta * 16u + g, r1 = r0 + 8u;
+    const bool v0 = r0 < N, v1 = r1 < N;
+    const unsigned char* w0p = B_packed + (unsigned long long)(v0 ? r0 : 0u) * ld_half;
+    const unsigned char* w1p = B_packed + (unsigned long long)(v1 ? r1 : 0u) * ld_half;
+    const unsigned char* s0p = B_scale + (unsigned long long)(v0 ? r0 : 0u) * ld_groups;
+    const unsigned char* s1p = B_scale + (unsigned long long)(v1 ? r1 : 0u) * ld_groups;
+
+    switch ((M + 7u) / 8u) {
+        case 5: w4a16_tc8_sweep<5>(A, w0p, w1p, s0p, s1p, s_pair, s_red, C, scale2, r0, r1, M, N, K, v0, v1); break;
+        case 6: w4a16_tc8_sweep<6>(A, w0p, w1p, s0p, s1p, s_pair, s_red, C, scale2, r0, r1, M, N, K, v0, v1); break;
+        case 7: w4a16_tc8_sweep<7>(A, w0p, w1p, s0p, s1p, s_pair, s_red, C, scale2, r0, r1, M, N, K, v0, v1); break;
+        default: w4a16_tc8_sweep<8>(A, w0p, w1p, s0p, s1p, s_pair, s_red, C, scale2, r0, r1, M, N, K, v0, v1); break;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(W4A16_TC_WARPS * WARP_SIZE)
+w4a16_gemv_tc8_wide(
+    const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ B_packed,
+    const unsigned char* __restrict__ B_scale, const float scale2,
+    __nv_bfloat16* __restrict__ C, unsigned int M, unsigned int N, unsigned int K
+) {
+    atlas_pdl_enter();
+    w4a16_gemv_tc8_wide_impl(A, B_packed, B_scale, scale2, C, M, N, K, K / 2u, K / GROUP_SIZE, blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(W4A16_TC_WARPS * WARP_SIZE)
+w4a16_gemv_tc8_ld_wide(
+    const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ B_packed,
+    const unsigned char* __restrict__ B_scale, const float scale2,
+    __nv_bfloat16* __restrict__ C, unsigned int M, unsigned int N, unsigned int K,
+    unsigned int ld_half, unsigned int ld_groups
+) {
+    atlas_pdl_enter();
+    w4a16_gemv_tc8_wide_impl(A, B_packed, B_scale, scale2, C, M, N, K, ld_half, ld_groups, blockIdx.x);
+}
+
+// FP32-partial K-slice twins for ATLAS_GLM_SHARED_TP_SPLIT=1: write unrounded
+// FP32 down partials so ranks sum in FP32 and round to BF16 once in blend.
+extern "C" __global__ void __launch_bounds__(W4A16_TC_WARPS * WARP_SIZE)
+w4a16_gemv_tc8_ld_f32(
+    const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ B_packed,
+    const unsigned char* __restrict__ B_scale, const float scale2,
+    float* __restrict__ C, unsigned int M, unsigned int N, unsigned int K,
+    unsigned int ld_half, unsigned int ld_groups
+) {
+    atlas_pdl_enter();
+    w4a16_gemv_tc8_impl<float>(A, B_packed, B_scale, scale2, C, M, N, K, ld_half, ld_groups, blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(W4A16_TC_WARPS * WARP_SIZE)
+w4a16_gemv_tc8_ld_wide_f32(
+    const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ B_packed,
+    const unsigned char* __restrict__ B_scale, const float scale2,
+    float* __restrict__ C, unsigned int M, unsigned int N, unsigned int K,
+    unsigned int ld_half, unsigned int ld_groups
+) {
+    atlas_pdl_enter();
+    w4a16_gemv_tc8_wide_impl<float>(A, B_packed, B_scale, scale2, C, M, N, K, ld_half, ld_groups, blockIdx.x);
 }
 
 // `w4a16_gemv_tc8_ld` whose first `touch_ctas` CTAs pull the first

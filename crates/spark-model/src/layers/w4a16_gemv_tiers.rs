@@ -116,6 +116,10 @@ pub(crate) fn tc_requested() -> bool {
 
 static TC: std::sync::OnceLock<[KernelHandle; 3]> = std::sync::OnceLock::new();
 const TC_ROWS: [u32; 3] = [8, 16, 32];
+static TC64: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
+static TC64_LD: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
+static TC_LD_F32: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
+static TC64_LD_F32: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
 
 /// The function name of the tensor-core tier of `rows` (8, 16 or 32) rows,
 /// `suffix` naming a twin (`""`, `"_ld"`, `"_touch"`, `"_pair_touch"`).
@@ -142,6 +146,9 @@ pub(super) fn canonical_target(gpu: &dyn GpuBackend) -> bool {
 
 /// The narrowest resolved tensor-core tier covering `m` rows, or a zero handle.
 pub fn tc_kernel(m: u32) -> KernelHandle {
+    if (33..=64).contains(&m) {
+        return TC64.get().copied().unwrap_or(KernelHandle(0));
+    }
     let Some(handles) = TC.get() else {
         return KernelHandle(0);
     };
@@ -158,6 +165,9 @@ static TC_LD: std::sync::OnceLock<[KernelHandle; 3]> = std::sync::OnceLock::new(
 /// The narrowest resolved strided tensor-core tier covering `m` rows, or a
 /// zero handle.
 pub fn tc_ld_kernel(m: u32) -> KernelHandle {
+    if (33..=64).contains(&m) {
+        return TC64_LD.get().copied().unwrap_or(KernelHandle(0));
+    }
     let Some(handles) = TC_LD.get() else {
         return KernelHandle(0);
     };
@@ -168,13 +178,39 @@ pub fn tc_ld_kernel(m: u32) -> KernelHandle {
         .map_or(KernelHandle(0), |(_, &h)| h)
 }
 
+/// Whether `kernel` is a wide 33..=64-row strided canonical tier.
+pub fn is_tc_ld_wide(kernel: KernelHandle) -> bool {
+    kernel.0 != 0
+        && (TC64_LD.get().is_some_and(|h| h.0 == kernel.0)
+            || TC64_LD_F32.get().is_some_and(|h| h.0 == kernel.0))
+}
+
+/// FP32-output strided canonical tensor-core tier for `m` (1..=64) rows, or
+/// zero when unavailable (`w4a16_gemv_tc8_ld_f32` / `w4a16_gemv_tc8_ld_wide_f32`).
+pub fn tc_ld_f32_kernel(m: u32) -> KernelHandle {
+    if (33..=64).contains(&m) {
+        TC64_LD_F32.get().copied().unwrap_or(KernelHandle(0))
+    } else if (1..=32).contains(&m) {
+        TC_LD_F32.get().copied().unwrap_or(KernelHandle(0))
+    } else {
+        KernelHandle(0)
+    }
+}
+
 /// Row capacity of `kernel` when it is a tensor-core tier: the widest tier
-/// it serves (all three under `ATLAS_GLM_CANONICAL_VERIFY`).
+/// it serves (all three under `ATLAS_GLM_CANONICAL_VERIFY`, or 64 for the
+/// wide canonical entry).
 pub fn tc_rows(kernel: KernelHandle) -> Option<u32> {
+    if kernel.0 == 0 {
+        return None;
+    }
+    if TC64.get().is_some_and(|h| h.0 == kernel.0) {
+        return Some(64);
+    }
     let handles = TC.get()?;
-    (kernel.0 != 0)
-        .then(|| handles.iter().rposition(|h| h.0 == kernel.0))
-        .flatten()
+    handles
+        .iter()
+        .rposition(|h| h.0 == kernel.0)
         .map(|i| TC_ROWS[i])
 }
 
@@ -229,6 +265,16 @@ impl W4a16BatchmTiers {
                     super::try_kernel(gpu, "w4a16_gemv", &tc_name(rows, "_ld", canonical_target))
                 })
             });
+            if canonical_target {
+                TC64.get_or_init(|| super::try_kernel(gpu, "w4a16_gemv", "w4a16_gemv_tc8_wide"));
+                TC64_LD
+                    .get_or_init(|| super::try_kernel(gpu, "w4a16_gemv", "w4a16_gemv_tc8_ld_wide"));
+                TC_LD_F32
+                    .get_or_init(|| super::try_kernel(gpu, "w4a16_gemv", "w4a16_gemv_tc8_ld_f32"));
+                TC64_LD_F32.get_or_init(|| {
+                    super::try_kernel(gpu, "w4a16_gemv", "w4a16_gemv_tc8_ld_wide_f32")
+                });
+            }
         }
         Self { handles }
     }

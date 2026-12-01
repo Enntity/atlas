@@ -303,10 +303,16 @@ fn load_drafter(
     // ATLAS_GLM_DRAFT_TP the worker reads half of each propose, from the
     // same weights.
     let worker_shares = spark_model::layers::dflash_head::rank_split::requested()?.is_some();
-    if args.rank != 0 && !worker_shares {
+    let strict_serial = spark_model::weight_loader::glm5_mode::strict_serial();
+    if strict_serial || (args.rank != 0 && !worker_shares) {
         tracing::info!(
-            "DFlash: rank {} keeps the drafter config only; the head proposes",
-            args.rank
+            "DFlash: rank {} keeps the drafter config only ({})",
+            args.rank,
+            if strict_serial {
+                "strict serial mode never dispatches speculation"
+            } else {
+                "the head proposes"
+            }
         );
         return Ok((spark_runtime::weights::WeightStore::empty(), drafter_config));
     }

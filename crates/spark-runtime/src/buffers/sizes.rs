@@ -521,9 +521,16 @@ impl BufferSizes {
             let env = |name| std::env::var_os(name).is_some();
             let q4k = !hybrid || env("ATLAS_FFN_MMQ");
             let requant = !hybrid || q4k || env("ATLAS_INT8_PREFILL") || env("ATLAS_FP4_PREFILL");
+            // GLM-5 FP4-Local serves its 3 dense layers (L0-L2) as MXFP8/BF16,
+            // never NVFP4 MMQ — skip the 58 MiB block_fp4_mmq scratch unless
+            // Q4_K MMQ is explicitly requested.
+            let glm_dense_mxfp8 = config.model_type == "glm5_next"
+                && std::env::var("ATLAS_GLM_FP4L_DENSE_MXFP8").as_deref() == Ok("1");
             (
                 if q4k {
                     m * kpad * 4 + (1 << 20) // q8_1_mmq: m*kpad*4 + 1MB (matches q8_1_scratch_bytes)
+                } else if glm_dense_mxfp8 {
+                    0
                 } else {
                     m * (kpad / 256) * 144 + (1 << 20) // block_fp4_mmq
                 },
@@ -542,22 +549,47 @@ impl BufferSizes {
             && config.linear_num_value_heads > 0
             && config.qk_rope_head_dim == 0
             && config.o_lora_rank == 0;
+        let glm5_arena = kda_conv_bf16 && config.kv_lora_rank > 0;
+        let glm_piece = m.min(GLM_ATTENTION_PIECE_ROWS);
+        let kda_p = config.linear_num_value_heads * config.linear_value_head_dim;
 
         Self {
             hidden_states: m * h * residual_elem,
             residual: m * h * residual_elem,
             norm_output: m * max_dim * bf16,
-            qkv_output: m * qkv_dim * bf16,
-            attn_output: (m * config.num_attention_heads * config.head_dim * bf16)
-                .max(m * mamba2_d_inner * bf16)
-                // MLA absorbed: attention output is [M, nq, mla_cache_dim=kv_lora+rope]
-                .max(if config.kv_lora_rank > 0 {
-                    m * config.num_attention_heads
-                        * (config.kv_lora_rank + config.qk_rope_head_dim)
-                        * bf16
-                } else {
-                    0
-                }),
+            qkv_output: if glm5_arena {
+                // GLM-5 has no GQA (nq + 2*nkv)*hd projection: KDA projects
+                // q|k|v|beta|f_a|g_a = 3*p + heads + 2*dim, MLA projects
+                // q_full/v_extracted = nq*hd, and native sparse attention
+                // borrows qkv_output for per-piece metadata.
+                let kda_proj = config.ssm_qkv_size()
+                    + config.linear_num_value_heads
+                    + 2 * config.linear_value_head_dim;
+                let sparse_meta = glm_piece * (2 * 2048 * 4 + 3 * 4 + 3 * q_heads * 4) + 2048;
+                (m * kda_proj * bf16)
+                    .max(m * q_heads * hd * bf16)
+                    .max(sparse_meta)
+            } else {
+                m * qkv_dim * bf16
+            },
+            attn_output: if glm5_arena {
+                // GLM-5 paged MLA runs attention in pieces <= GLM_ATTENTION_PIECE_ROWS;
+                // KDA core output is [m, p] and MoE shared down is [m, h].
+                (glm_piece * config.num_attention_heads * config.kv_lora_rank * bf16)
+                    .max(m * h * bf16)
+                    .max(m * kda_p * bf16)
+            } else {
+                (m * config.num_attention_heads * config.head_dim * bf16)
+                    .max(m * mamba2_d_inner * bf16)
+                    // MLA absorbed: attention output is [M, nq, mla_cache_dim=kv_lora+rope]
+                    .max(if config.kv_lora_rank > 0 {
+                        m * config.num_attention_heads
+                            * (config.kv_lora_rank + config.qk_rope_head_dim)
+                            * bf16
+                    } else {
+                        0
+                    })
+            },
             gate_logits: if config.num_experts > 0 {
                 // LongCat zero-experts: the router scores (routed + zero)
                 // logits even though only `num_experts` expert FFNs exist.
@@ -591,11 +623,22 @@ impl BufferSizes {
             //   ssm_deinterleaved: Q contiguous copy [M, nq*hd]
             //                      Mamba-2 conv1d output [M, d_xBC]
             // Use max across all uses with minimum 256 to avoid 0-byte alloc.
-            ssm_qkvz: (m * config.ssm_qkvz_size() * bf16)
-                .max(m * config.mamba2_in_proj_size() * bf16)
-                .max(m * 2 * kv_heads * hd * bf16)
-                .max(m * config.shared_expert_intermediate_size * bf16) // MoE shared up scratch
-                .max(256),
+            ssm_qkvz: if glm5_arena {
+                // GLM-5 KDA packs q|k|v (3*p, no GDN z); shared expert uses up/gu
+                // (2*shared_inter), MTP EH concat uses 2*h, and native sparse
+                // attention borrows ssm_qkvz for per-piece tail_out.
+                (m * config.ssm_qkv_size() * bf16)
+                    .max(m * 2 * config.shared_expert_intermediate_size * bf16)
+                    .max(m * 2 * h * bf16)
+                    .max(glm_piece * q_heads * config.kv_lora_rank * bf16)
+                    .max(256)
+            } else {
+                (m * config.ssm_qkvz_size() * bf16)
+                    .max(m * config.mamba2_in_proj_size() * bf16)
+                    .max(m * 2 * kv_heads * hd * bf16)
+                    .max(m * config.shared_expert_intermediate_size * bf16) // MoE shared up scratch
+                    .max(256)
+            },
             ssm_ba: (m * config.ssm_ba_size() * bf16)
                 .max(m * config.moe_latent_size * bf16) // LatentMoE latent buffer
                 // MLA reuses ssm_ba for two separate buffers:
@@ -609,16 +652,26 @@ impl BufferSizes {
                     0
                 })
                 .max(256),
-            ssm_deinterleaved: (m * config.ssm_qkvz_size() * bf16)
-                .max(m * config.mamba2_d_xbc() * bf16)
-                .max(m * q_heads * hd * bf16)
-                // MLA absorbed: Q_absorbed buffer is [M, nq, mla_cache_dim=kv_lora+rope]
-                .max(if config.kv_lora_rank > 0 {
-                    m * q_heads * (config.kv_lora_rank + config.qk_rope_head_dim) * bf16
-                } else {
-                    0
-                })
-                .max(256),
+            ssm_deinterleaved: if glm5_arena {
+                // GLM-5 MLA absorbed Q runs per piece (<= GLM_ATTENTION_PIECE_ROWS);
+                // KDA stores g1|g2 ([m, 2*p] BF16) and MoE shared gate uses [m, shared_inter].
+                (glm_piece * q_heads * config.kv_lora_rank * bf16)
+                    .max(m * 2 * kda_p * bf16)
+                    .max(m * config.shared_expert_intermediate_size * bf16)
+                    .max(m * h * bf16)
+                    .max(256)
+            } else {
+                (m * config.ssm_qkvz_size() * bf16)
+                    .max(m * config.mamba2_d_xbc() * bf16)
+                    .max(m * q_heads * hd * bf16)
+                    // MLA absorbed: Q_absorbed buffer is [M, nq, mla_cache_dim=kv_lora+rope]
+                    .max(if config.kv_lora_rank > 0 {
+                        m * q_heads * (config.kv_lora_rank + config.qk_rope_head_dim) * bf16
+                    } else {
+                        0
+                    })
+                    .max(256)
+            },
             ssm_gates: (m * config.linear_num_value_heads * 2 * 4).max(256),
             // FP32 conv output for SSM recurrent path precision (4 bytes/element).
             // Uses ssm_qkvz_size as upper bound (includes Q+K+V+Z).
@@ -771,6 +824,26 @@ impl BufferSizes {
     /// for a pass of `n` rows is what it zeroed before the trim.
     pub(super) fn conv_wide_rows(&self, config: &ModelConfig, m: usize) -> usize {
         m.min(self.ssm_conv_out_f32 / (config.ssm_qkvz_size() * 4).max(1))
+    }
+
+    /// Rows each piece-trimmed MLA scratch buffer (`attn_output`,
+    /// `ssm_deinterleaved`, `ssm_qkvz`) holds at an MLA absorbed row width
+    /// (`nq * (kv_lora + rope) * 2`), so `zero_dirty` never under-zeroes a
+    /// buffer sized for `GLM_ATTENTION_PIECE_ROWS` when a pass writes a whole
+    /// attention piece. Returns `[m; 3]` for non-MLA models.
+    pub(super) fn mla_wide_rows(&self, config: &ModelConfig, m: usize) -> [usize; 3] {
+        if config.kv_lora_rank == 0 {
+            return [m, m, m];
+        }
+        let mla_row = (config.num_attention_heads
+            * (config.kv_lora_rank + config.qk_rope_head_dim)
+            * 2)
+        .max(1);
+        [
+            m.min(self.attn_output / mla_row).max(1),
+            m.min(self.ssm_deinterleaved / mla_row).max(1),
+            m.min(self.ssm_qkvz / mla_row).max(1),
+        ]
     }
 
     /// Total bytes across all buffers: the lendable members as their one

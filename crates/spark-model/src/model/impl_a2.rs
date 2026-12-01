@@ -467,6 +467,9 @@ impl TransformerModel {
 
         // Shutdown applies to the whole worker — seq_id is ignored.
         if cmd == 0xFFFFFFFF {
+            if self.ep_cmd_words_on_host(1) {
+                self.gpu.synchronize(self.gpu.default_stream())?;
+            }
             return Ok(false);
         }
         // ATLAS_QWEN4EXP_GDN_COMMIT_FUSE: only the batched verify takes a
@@ -513,6 +516,7 @@ impl TransformerModel {
         // `claim_slot()` from a free-list pop in matched order. Defensive
         // bail if they ever diverge so we fail fast rather than corrupt KV.
         if cmd == 0xFFFFFFF1 {
+            self.gpu.synchronize(self.gpu.default_stream())?;
             if let Some(mut old) = slots[slot_idx].take() {
                 self.free_sequence(&mut old)?;
             }
@@ -551,26 +555,43 @@ impl TransformerModel {
 
         match cmd {
             super::vision_transport::EP_CMD_VISION_STATE => {
+                self.gpu.synchronize(stream)?;
                 self.ep_worker_recv_vision_state(seq)?
             }
             super::glm_long_verify::EP_CMD_GLM_LONG_TAIL => self.glm_long_receive_tail(seq)?,
             0xFFFFFFF6 => self.ep_worker_set_native_fence(seq)?,
-            crate::traits::EP_CMD_PC_PLANT => self.pc_plant_receive(seq)?,
+            crate::traits::EP_CMD_PC_PLANT => {
+                self.gpu.synchronize(stream)?;
+                self.pc_plant_receive(seq)?
+            }
             // The head's layer count for this sequence's next chunk command.
             crate::traits::EP_CMD_PREFILL_SLICE => {
                 let layers = self.ep_broadcast_u32(0)? as usize;
                 super::trait_impl::prefill_b::pass_slice::worker_set(layers);
             }
             super::trait_impl::finish_leaf::EP_CMD_CACHE_SEQUENCE => {
+                self.gpu.synchronize(stream)?;
                 self.finish_leaf_cache_command(seq)
             }
-            0xFFFFFFF0 => {
-                // Prefill chunk: receive chunk_len, chunk_start, full prompt length,
-                // then ALL prompt tokens via bulk broadcast (single NCCL op).
+            0xFFFFFFF0 | crate::traits::EP_CMD_PREFILL_CACHED => {
+                // Prefill chunk: receive chunk_len, chunk_start, full prompt length;
+                // on `0xFFFFFFF0` also receive all prompt tokens and cache them on
+                // `seq`, while `EP_CMD_PREFILL_CACHED` reuses `seq.ep_prompt_tokens`
+                // with zero token payload across continuation chunks, retries, and
+                // layer-yield slices.
                 let chunk_len = self.ep_broadcast_u32(0)? as usize;
                 let chunk_start = self.ep_broadcast_u32(0)? as usize;
                 let full_len = self.ep_broadcast_u32(0)? as usize;
-                let full_tokens = self.ep_broadcast_tokens(&vec![0u32; full_len])?;
+                let full_tokens = if cmd == crate::traits::EP_CMD_PREFILL_CACHED {
+                    anyhow::ensure!(
+                        seq.ep_prompt_tokens.len() == full_len,
+                        "EP_CMD_PREFILL_CACHED prompt length mismatch: cached {} != expected {full_len}",
+                        seq.ep_prompt_tokens.len()
+                    );
+                    std::mem::take(&mut seq.ep_prompt_tokens)
+                } else {
+                    self.ep_broadcast_tokens(&vec![0u32; full_len])?
+                };
                 // Compute is_last from chunk bounds — must match rank 0's
                 // value so Marconi skip branches are identical (bug #33).
                 let is_last = chunk_start + chunk_len >= full_len;
@@ -586,7 +607,15 @@ impl TransformerModel {
                     is_last,
                     stream,
                     layers,
-                )?;
+                );
+                let keep_cached = match &step {
+                    Ok(crate::traits::ChunkStep::Done(_)) => !is_last,
+                    Ok(crate::traits::ChunkStep::Paused { .. }) | Err(_) => true,
+                };
+                if keep_cached {
+                    seq.ep_prompt_tokens = full_tokens;
+                }
+                let step = step?;
                 if matches!(step, crate::traits::ChunkStep::Paused { .. }) {
                     return Ok(true);
                 }

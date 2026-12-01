@@ -97,6 +97,14 @@ pub fn w4a16(
         (1..=MAX_ROWS).contains(&m),
         "canonical W4A16 GEMV: no tensor-core tier for {m} rows"
     );
+    // 33..=64 rows: one weight sweep through `w4a16_gemv_tc8_wide` when the
+    // target provides it (exact 8-row tile arithmetic, half the weight reads).
+    if m > LAUNCH_ROWS {
+        let wide = super::w4a16_gemv_tiers::tc_kernel(m);
+        if wide.0 != 0 {
+            return ops::w4a16_gemv_batchm(gpu, wide, input, weight, output, m, n, k, stream);
+        }
+    }
     for (first, m) in launches(m) {
         let tier = super::w4a16_gemv_tiers::tc_kernel(m);
         ensure!(

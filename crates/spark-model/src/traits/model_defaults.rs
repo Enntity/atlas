@@ -8,6 +8,11 @@ use anyhow::Result;
 use super::Model;
 use crate::traits::SequenceState;
 
+/// Head → worker: prefill continuation chunk reusing the prompt tokens cached
+/// on the addressed sequence from its initial `0xFFFFFFF0` chunk (followed by
+/// `chunk_len`, `chunk_start`, `full_len`; zero token payload).
+pub const EP_CMD_PREFILL_CACHED: u32 = 0xFFFF_FFE4;
+
 /// Head → worker: plant a prefix checkpoint in the addressed sequence's
 /// prefill (`ATLAS_GLM_PC_INFLIGHT`). Followed by one word, the position.
 pub const EP_CMD_PC_PLANT: u32 = 0xFFFF_FFED;

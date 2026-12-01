@@ -6,9 +6,9 @@ use spark_runtime::gpu::mock::MockGpuBackend;
 const S: u64 = 7;
 
 /// The real communicator: logs what actually ran. `.1` is the rank count
-/// past the pair (0: the TP2 pair).
+/// past the pair (0: the TP2 pair); `.2` is the capturable one-shot max bytes.
 #[derive(Default)]
-struct Log(Mutex<Vec<String>>, usize);
+struct Log(Mutex<Vec<String>>, usize, usize);
 
 impl Log {
     fn take(&self) -> Vec<String> {
@@ -37,6 +37,36 @@ impl CommBackend for Log {
             return Ok(false);
         }
         self.push(format!("cap {ptr} {bytes} {stream}"))?;
+        Ok(true)
+    }
+    fn peer_exchange_capturable(
+        &self,
+        send: u64,
+        recv: u64,
+        bytes: usize,
+        stream: u64,
+    ) -> Result<bool> {
+        if self.2 == 0 || bytes > self.2 {
+            return Ok(false);
+        }
+        self.push(format!("capx {send} {recv} {bytes} {stream}"))?;
+        Ok(true)
+    }
+    fn capturable_all_reduce_max_bytes(&self) -> usize {
+        self.2
+    }
+    fn exchange_async(
+        &self,
+        send: u64,
+        dst: u64,
+        bytes: usize,
+        add: bool,
+        stream: u64,
+    ) -> Result<bool> {
+        if self.2 == 0 || add || bytes > self.2 {
+            return Ok(false);
+        }
+        self.push(format!("ex {send} {dst} {bytes} {stream}"))?;
         Ok(true)
     }
     fn all_gather(&self, _: u64, _: u64, _: usize) -> Result<()> {
@@ -274,11 +304,11 @@ fn gathers_split_and_replay_and_unserved_ones_decline() {
 }
 
 #[test]
-fn the_glm_verify_captures_collectives_on_the_chain_only() {
-    for (world, captured) in [(0, false), (4, true)] {
+fn the_glm_verify_captures_collectives_on_the_chain_or_oneshot_pair() {
+    for (world, oneshot_max, captured) in [(0, 0, false), (4, 0, true), (0, 128, true)] {
         let (gpu, comm, pieces) = (
             MockGpuBackend::new(),
-            Log(Mutex::default(), world),
+            Log(Mutex::default(), world, oneshot_max),
             VerifyPieces::default(),
         );
         for _ in 0..2 {
@@ -286,15 +316,41 @@ fn the_glm_verify_captures_collectives_on_the_chain_only() {
             comm.take();
         }
         // The capture pass's replay: the one-shot went into the graph on
-        // the chain and splits on the pair.
-        let replay = ["px 1 2 64 7", "ar 4 32"];
+        // the chain (all-reduce) and on the oneshot pair (all-reduce + peer
+        // exchange); a pair without one-shot splits everything.
+        let replay: &[&str] = match (world, oneshot_max) {
+            (4, 0) => &["px 1 2 64 7", "ar 4 32"],
+            (0, 128) => &["ar 4 32"],
+            _ => &EAGER,
+        };
         pieces.run((0, 5, 0), &gpu, &comm, S, layer).unwrap();
-        if captured {
-            assert_eq!(comm.take(), replay, "world {world}");
-        } else {
-            assert_eq!(comm.take(), EAGER, "world {world}");
-        }
+        assert_eq!(
+            comm.take(),
+            replay,
+            "world {world} oneshot_max {oneshot_max} captured {captured}"
+        );
     }
+}
+
+#[test]
+fn oneshot_pair_captures_copy_exchange_inside_the_graph() {
+    let (gpu, comm, pieces) = (
+        MockGpuBackend::new(),
+        Log(Mutex::default(), 0, 128),
+        VerifyPieces::default(),
+    );
+    let body = |c: &dyn CommBackend| -> Result<()> {
+        ensure!(c.exchange_async(1, 2, 64, false, S)?);
+        c.all_reduce_async(3, 128, S)
+    };
+    pieces.run((0, 4, 0), &gpu, &comm, S, body).unwrap();
+    assert_eq!(comm.take(), ["ex 1 2 64 7", "ara 3 128 7"]);
+    // Second call captures both collectives into one graph.
+    pieces.run((0, 4, 0), &gpu, &comm, S, body).unwrap();
+    assert_eq!(comm.take(), ["capx 1 2 64 7", "cap 3 128 7"]);
+    // Third call replays the single graph with zero eager collectives.
+    pieces.run((0, 4, 0), &gpu, &comm, S, body).unwrap();
+    assert!(comm.take().is_empty());
 }
 
 #[test]

@@ -43,6 +43,12 @@ pub(crate) fn requested() -> bool {
     *ON.get_or_init(|| std::env::var("ATLAS_GLM_VERIFY_GRAPH").as_deref() == Ok("1"))
 }
 
+/// Rank-local diagnostics that sync or read back inside a KDA run.
+pub(crate) fn diagnostics_sync() -> bool {
+    tracing::level_filters::LevelFilter::current() >= tracing::Level::DEBUG
+        || std::env::var("ATLAS_DFLASH_CAPTURE_TRACE").as_deref() == Ok("1")
+}
+
 /// A stream-ordered collective, replayed eagerly between two graphs with the
 /// arguments it was captured with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +60,12 @@ pub(crate) enum CommOp {
     AllReduceAsync {
         ptr: u64,
         bytes: usize,
+        stream: u64,
+    },
+    AllReduceMixedAsync {
+        ptr: u64,
+        bf16_bytes: usize,
+        total_bytes: usize,
         stream: u64,
     },
     PeerExchangeAsync {
@@ -76,6 +88,18 @@ impl CommOp {
             Self::AllReduce { ptr, bytes } => comm.all_reduce(ptr, bytes),
             Self::AllReduceAsync { ptr, bytes, stream } => {
                 comm.all_reduce_async(ptr, bytes, stream)
+            }
+            Self::AllReduceMixedAsync {
+                ptr,
+                bf16_bytes,
+                total_bytes,
+                stream,
+            } => {
+                ensure!(
+                    comm.all_reduce_mixed_async(ptr, bf16_bytes, total_bytes, stream)?,
+                    "piecewise graph replay: the mixed all-reduce it recorded was refused"
+                );
+                Ok(())
             }
             Self::PeerExchangeAsync {
                 send,
@@ -221,6 +245,41 @@ fn cached<K>(map: &HashMap<K, Entry>) -> usize {
 /// `(slot, verify rows, first layer of the run)`.
 pub(crate) type PieceKey = (usize, usize, usize);
 
+/// Multi-owner verify key: `(padded owner slots, owner count, rows/owner, dead_rows, first layer)`.
+pub(crate) type LongPieceKey = ([u16; 8], u8, u8, bool, u8);
+
+/// Multi-owner GLM DFlash verify piecewise graph cache.
+pub(crate) type LongVerifyPieces = Pieces<LongPieceKey>;
+
+impl Default for LongVerifyPieces {
+    fn default() -> Self {
+        let budget = std::env::var("ATLAS_GLM_VERIFY_GRAPH_MAX_GRAPHS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(600);
+        Self::new("long-verify", "(slots, n, rows, dead, layer)", budget, false)
+    }
+}
+
+impl LongVerifyPieces {
+    pub(crate) fn run(
+        &self,
+        key: LongPieceKey,
+        gpu: &dyn GpuBackend,
+        comm: &dyn CommBackend,
+        stream: u64,
+        mut body: impl FnMut(&dyn CommBackend) -> Result<()>,
+    ) -> Result<()> {
+        let collectives = self.capture_collectives
+            || comm.world_size() > 2
+            || comm.capturable_all_reduce_max_bytes() > 0;
+        self.run_capturing(key, gpu, Some(comm), stream, collectives, |c| match c {
+            Some(c) => body(c),
+            None => bail!("piecewise long-verify graph: the communicator went missing"),
+        })
+    }
+}
+
 enum Entry {
     /// Seen once, eagerly: one-time lazy setup has run before any capture.
     Warm,
@@ -265,7 +324,8 @@ impl VerifyPieces {
     }
 
     /// [`Pieces::run_with`] with the TP communicator the GLM verify always
-    /// has, capturing its collectives beyond two ranks (the chain).
+    /// has, capturing its collectives on the chain or on a TP2 pair with a
+    /// graph-capturable RDMA one-shot channel.
     pub(crate) fn run(
         &self,
         key: PieceKey,
@@ -274,7 +334,9 @@ impl VerifyPieces {
         stream: u64,
         mut body: impl FnMut(&dyn CommBackend) -> Result<()>,
     ) -> Result<()> {
-        let collectives = self.capture_collectives || comm.world_size() > 2;
+        let collectives = self.capture_collectives
+            || comm.world_size() > 2
+            || comm.capturable_all_reduce_max_bytes() > 0;
         self.run_capturing(key, gpu, Some(comm), stream, collectives, |c| match c {
             Some(c) => body(c),
             None => bail!("piecewise verify graph: the communicator went missing"),

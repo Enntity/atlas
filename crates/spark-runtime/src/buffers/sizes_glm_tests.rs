@@ -56,6 +56,7 @@ fn env_is_default() -> bool {
         "ATLAS_FP4_PREFILL",
         "ATLAS_GGUF_NATIVE_Q2",
         "ATLAS_GGUF_NATIVE_Q2_MMQ",
+        "ATLAS_GLM_FP4L_DENSE_MXFP8",
     ]
     .iter()
     .all(|name| std::env::var_os(name).is_none())
@@ -108,11 +109,11 @@ fn glm_pair_arena_bytes_a_row_and_in_all() {
 }
 
 /// Bytes a row, without the metadata scratch (76 more).
-const PER_ROW: usize = 390_740;
-/// 3189.6 MiB.
-const ARENA_8196: usize = 3_344_557_008;
-/// 6176.6 MiB.
-const ARENA_16384: usize = 6_476_628_096;
+const PER_ROW: usize = 309_396;
+/// 2682.0 MiB (507.6 MiB below the previous 3189.6 MiB arena, before dense MXFP8 drops ffn_act_q8).
+const ARENA_8196: usize = 2_812_277_712;
+/// 5033.7 MiB (1142.9 MiB below the previous 6176.6 MiB arena).
+const ARENA_16384: usize = 5_278_236_800;
 
 /// Each trim is tied to the property that makes the bytes dead; without it
 /// the member keeps the size it always had.
@@ -252,4 +253,26 @@ fn glm_pair_arena_allocates_its_sizes_and_lends_its_tail() {
     let mut host = vec![0xFFu8; tail];
     gpu.copy_d2h(lent, &mut host).unwrap();
     assert!(host.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn glm_piece_trimmed_scratches_track_mla_wide_rows_and_tp4_sparse_meta() {
+    if !env_is_default() {
+        return;
+    }
+    let tp2 = glm_pair();
+    let s2 = sized(&tp2, 8196);
+    assert_eq!(s2.mla_wide_rows(&tp2, 8196), [4100, 4100, 6147]);
+    // TP4 halves head counts: 4100-row arena must still hold native sparse metadata.
+    let mut tp4 = glm_pair();
+    tp4.num_attention_heads = 16;
+    tp4.num_key_value_heads = 16;
+    tp4.linear_num_key_heads = 16;
+    tp4.linear_num_value_heads = 16;
+    tp4.tp_world_size = 4;
+    tp4.ep_world_size = 4;
+    let s4 = sized(&tp4, 4100);
+    let min_meta = 4100 * (2 * 2048 * 4 + 3 * 4 + 3 * 16 * 4) + 2048;
+    assert!(s4.qkv_output >= min_meta);
+    assert_eq!(s4.mla_wide_rows(&tp4, 4100), [4100, 4100, 4100]);
 }

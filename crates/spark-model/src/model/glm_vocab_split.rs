@@ -47,6 +47,12 @@ pub(super) fn enabled() -> bool {
 /// This rank's shard as MXFP8 (first vocab row, weight), when prepared.
 static SHARD_MX: OnceLock<(usize, crate::weight_map::Mxfp8Weight)> = OnceLock::new();
 
+/// Whether this rank's MXFP8 LM-head shard has been prepared (so split-head
+/// verify never needs the full BF16 `lm_head` weight).
+pub(crate) fn has_mxfp8_shard() -> bool {
+    SHARD_MX.get().is_some()
+}
+
 /// This rank's part of the GLM head as MXFP8 before KV sizing
 /// (`ATLAS_GLM_LM_HEAD_MXFP8=1`, ~0.33 GB on the pair, ~0.16 GB on the
 /// chain); the split verify head then streams that part for up to 32 rows at
@@ -138,6 +144,10 @@ impl TransformerModel {
             ),
             (self.lm_head_fp8.is_some(), "lm_head_fp8"),
             (self.lm_head_nvfp4.is_some(), "lm_head_nvfp4"),
+            (
+                self.lm_head_weight.weight.is_null() && !has_mxfp8_shard(),
+                "no_head",
+            ),
             (self.overlays.is_some(), "overlays"),
             (self.logit_softcap_kernel.0 != 0, "softcap"),
             (self.dense_gemv_batchm_kernel.0 == 0, "batchm_kernel"),
@@ -206,9 +216,6 @@ impl TransformerModel {
         let shard = shard_of(vocab, ranks)?;
         let start = rank * shard;
         let logits = self.buffers.logits();
-        let shard_weight = DenseWeight {
-            weight: self.lm_head_weight.weight.offset(start * h * 2),
-        };
         // Up to 8 rows per batch-M pass; wider owner-batched verifies read the
         // shard once per 32 rows on the tensor cores.
         static TC: OnceLock<(KernelHandle, KernelHandle)> = OnceLock::new();
@@ -236,7 +243,8 @@ impl TransformerModel {
             });
             (*w, k)
         });
-        if let Some((w, k)) = mx.filter(|(_, k)| k.iter().all(|k| k.0 != 0)) {
+        let mx = mx.filter(|(_, k)| k.iter().all(|k| k.0 != 0));
+        if let Some((w, k)) = mx {
             for first in (0..rows).step_by(32) {
                 let m = (rows - first).min(32);
                 ops::mxfp8_gemv(
@@ -253,40 +261,48 @@ impl TransformerModel {
                     stream,
                 )?;
             }
-        }
-        for first in (0..rows).step_by(max_m).filter(|_| mx.is_none()) {
-            let m = (rows - first).min(max_m);
-            let (input, output) = (
-                normed.offset(first * h * 2),
-                logits.offset((first * vocab + start) * 2),
+        } else {
+            ensure!(
+                !self.lm_head_weight.weight.is_null(),
+                "GLM vocab split: BF16 lm_head unavailable and MXFP8 shard did not run"
             );
-            if m > ops::DENSE_GEMV_BATCHM_MAX_M as usize {
-                let kernel = if m <= 16 { tc16 } else { tc32 };
-                ops::dense_gemv_bf16_tc(
-                    self.gpu.as_ref(),
-                    kernel,
-                    input,
-                    &shard_weight,
-                    output,
-                    m as u32,
-                    shard as u32,
-                    h as u32,
-                    vocab as u32,
-                    stream,
-                )?;
-            } else {
-                ops::dense_gemv_batchm(
-                    self.gpu.as_ref(),
-                    self.dense_gemv_batchm_kernel,
-                    input,
-                    &shard_weight,
-                    output,
-                    m as u32,
-                    shard as u32,
-                    h as u32,
-                    vocab as u32,
-                    stream,
-                )?;
+            let shard_weight = DenseWeight {
+                weight: self.lm_head_weight.weight.offset(start * h * 2),
+            };
+            for first in (0..rows).step_by(max_m) {
+                let m = (rows - first).min(max_m);
+                let (input, output) = (
+                    normed.offset(first * h * 2),
+                    logits.offset((first * vocab + start) * 2),
+                );
+                if m > ops::DENSE_GEMV_BATCHM_MAX_M as usize {
+                    let kernel = if m <= 16 { tc16 } else { tc32 };
+                    ops::dense_gemv_bf16_tc(
+                        self.gpu.as_ref(),
+                        kernel,
+                        input,
+                        &shard_weight,
+                        output,
+                        m as u32,
+                        shard as u32,
+                        h as u32,
+                        vocab as u32,
+                        stream,
+                    )?;
+                } else {
+                    ops::dense_gemv_batchm(
+                        self.gpu.as_ref(),
+                        self.dense_gemv_batchm_kernel,
+                        input,
+                        &shard_weight,
+                        output,
+                        m as u32,
+                        shard as u32,
+                        h as u32,
+                        vocab as u32,
+                        stream,
+                    )?;
+                }
             }
         }
         // Rank r's pairs at `pairs + r * PAIRS_BYTES`, on every rank once shared.

@@ -55,19 +55,20 @@ impl MoeLayer {
         let shared_gate_out = ctx.buffers.ssm_deinterleaved();
         let shared_up_out = ctx.buffers.ssm_qkvz();
         let shared_down_out = ctx.buffers.attn_output();
-        // ATLAS_GLM_CANONICAL_VERIFY: the tensor-core tier of `n` rows for
-        // every verify width (the family the 9..32-row branch below runs).
+        // ATLAS_GLM_CANONICAL_VERIFY: the canonical tensor-core family for
+        // every verify width 1..=MAX_ROWS (including 33..=64 rows via the wide
+        // single-pass sweep or 32-row canonical launches, never falling through
+        // to non-canonical prefill GEMM).
         let canonical = ctx.config.model_type == "glm5_next"
             && n <= crate::layers::canonical_verify::MAX_ROWS
             && crate::layers::canonical_verify::enabled()
-            && crate::layers::w4a16_gemv_tiers::tc_kernel(n).0 != 0
+            && crate::layers::w4a16_gemv_tiers::tc_kernel(n.min(32)).0 != 0
             && self.experts_scale_kind == crate::weight_map::WeightQuantFormat::Nvfp4
             && !self.weights.shared_expert.gate_proj.is_null()
             && !self.weights.shared_expert.up_proj.is_null()
             && !self.weights.shared_expert.down_proj.is_null();
         if canonical {
-            self.run_shared_tc(
-                crate::layers::w4a16_gemv_tiers::tc_kernel(n),
+            self.run_shared_canonical(
                 input,
                 shared_gate_out,
                 shared_up_out,

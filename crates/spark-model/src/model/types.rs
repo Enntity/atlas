@@ -414,6 +414,9 @@ pub struct TransformerModel {
     /// Piecewise-captured KDA runs of the GLM DFlash verify
     /// (`ATLAS_GLM_VERIFY_GRAPH=1`); see `model::verify_pieces`.
     pub(super) verify_pieces: super::verify_pieces::VerifyPieces,
+    /// Piecewise-captured KDA runs of multi-owner GLM DFlash verify
+    /// (`ATLAS_GLM_VERIFY_GRAPH=1`); see `model::glm_long_verify::pieces`.
+    pub(super) glm_long_pieces: super::verify_pieces::LongVerifyPieces,
     /// Piecewise-captured GDN runs of the qwen4_exp decode and verify
     /// (`ATLAS_QWEN4EXP_DECODE_GRAPH=1`); see `model::decode_pieces`.
     pub(super) decode_pieces: super::verify_pieces::Pieces<super::decode_pieces::DecodePieceKey>,
@@ -426,6 +429,14 @@ pub struct TransformerModel {
     pub(super) secondary_stream: u64,
     /// CUDA event for GPU-side inter-stream synchronization (avoids CPU-blocking sync).
     pub(super) secondary_event: u64,
+    /// CUDA event ordering default-stream verify writes before secondary-stream
+    /// KDA record commits (`commit_kda_records_with_leaf`), avoiding host syncs.
+    pub(super) verify_done_event: u64,
+    /// Zero-copy UMA host-mapped verify argmax buffer (64 u32s = 256 B) to avoid
+    /// the 1-3 ms pageable `copy_d2h` stall on GB10; NULL host pointer falls back
+    /// to `buffers.scratch()` + `copy_d2h`.
+    pub(super) verify_argmax_dev: DevicePtr,
+    pub(super) verify_argmax_host: *mut u8,
     /// `ATLAS_QWEN4EXP_GDN_COMMIT_FUSE`: commits left for the next verify.
     pub(super) gdn_fuse: super::trait_impl::gdn_commit_fuse::GdnFuse,
     /// CUDA event ordering SSM-snapshot SAVES (on the default stream) before a

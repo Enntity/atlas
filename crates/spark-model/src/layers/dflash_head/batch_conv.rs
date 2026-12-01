@@ -44,36 +44,47 @@ impl BlockDiffusionDraftHead {
             self.conv_delta_gemm(ctx.gpu, conv, src, w, dst, m, n, k, stream)
         };
         let total_rows = batch_size * self.gamma as u32;
-        let joint = matches!(
-            super::small_m_gemm::small_m_arm(
-                self.kernels.small_m_gemv,
-                self.kernels.dense_gemv_batchm.0 != 0,
-                self.kernels.dense_gemv_tc16.0 != 0 && self.kernels.dense_gemv_tc32.0 != 0,
-                total_rows,
-                hidden,
-            ),
-            super::small_m_gemm::SmallMArm::TensorCore
-                | super::small_m_gemm::SmallMArm::TensorCoreSplit
-        );
+        let joint = (total_rows >= super::small_m_gemm::DRAFTER_CUBLAS_MIN_M
+            && !self.startup.native_batch_authoritative)
+            || matches!(
+                super::small_m_gemm::small_m_arm(
+                    self.kernels.small_m_gemv,
+                    self.kernels.dense_gemv_batchm.0 != 0,
+                    self.kernels.dense_gemv_tc16.0 != 0 && self.kernels.dense_gemv_tc32.0 != 0,
+                    total_rows,
+                    hidden,
+                ),
+                super::small_m_gemm::SmallMArm::TensorCore
+                    | super::small_m_gemm::SmallMArm::TensorCoreSplit
+            );
         if joint {
             conv.project_deltas(&gemm, buf, self.batch_conv_delta, total_rows)?;
-        }
-        for sequence in 0..batch_size as usize {
-            let buf_seq = buf.offset(sequence * row_bytes);
-            let delta_seq = self.batch_conv_delta.offset(sequence * delta_row_bytes);
-            let out_seq = self.batch_conv_out.offset(sequence * row_bytes);
-            if !joint {
-                conv.project_deltas(&gemm, buf_seq, delta_seq, self.gamma as u32)?;
-            }
-            conv.apply_input(
+            conv.apply_input_batched(
                 ctx.gpu,
                 self.kernels.dflash2_conv,
-                buf_seq,
-                delta_seq,
-                out_seq,
+                buf,
+                self.batch_conv_delta,
+                self.batch_conv_out,
+                batch_size,
                 self.gamma as u32,
                 stream,
             )?;
+        } else {
+            for sequence in 0..batch_size as usize {
+                let buf_seq = buf.offset(sequence * row_bytes);
+                let delta_seq = self.batch_conv_delta.offset(sequence * delta_row_bytes);
+                let out_seq = self.batch_conv_out.offset(sequence * row_bytes);
+                conv.project_deltas(&gemm, buf_seq, delta_seq, self.gamma as u32)?;
+                conv.apply_input(
+                    ctx.gpu,
+                    self.kernels.dflash2_conv,
+                    buf_seq,
+                    delta_seq,
+                    out_seq,
+                    self.gamma as u32,
+                    stream,
+                )?;
+            }
         }
         // The slices are contiguous: one copy back for the whole batch.
         ctx.gpu.copy_d2d_async(
@@ -106,22 +117,17 @@ impl BlockDiffusionDraftHead {
             .checked_mul(conv.delta_row_elems())
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| anyhow::anyhow!("DFlash conv delta row bytes overflow"))?;
-        for sequence in 0..batch_size as usize {
-            let buf_seq = buf.offset(sequence * row_bytes);
-            let delta_seq = self
-                .batch_conv_delta
-                .offset(sequence * delta_row_bytes + conv.output_delta_offset());
-            let out_seq = self.batch_conv_out.offset(sequence * row_bytes);
-            conv.finish(
-                ctx.gpu,
-                self.kernels.dflash2_conv,
-                buf_seq,
-                delta_seq,
-                out_seq,
-                self.gamma as u32,
-                stream,
-            )?;
-        }
+        conv.finish_batched(
+            ctx.gpu,
+            self.kernels.dflash2_conv,
+            buf,
+            self.batch_conv_delta.offset(conv.output_delta_offset()),
+            self.batch_conv_out,
+            batch_size,
+            self.gamma as u32,
+            stream,
+        )?;
+        let _ = delta_row_bytes;
         ctx.gpu.copy_d2d_async(
             self.batch_conv_out,
             buf,

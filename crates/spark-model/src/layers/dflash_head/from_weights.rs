@@ -221,6 +221,23 @@ impl BlockDiffusionDraftHead {
             } else {
                 spark_runtime::gpu::KernelHandle(0)
             },
+            dflash2_candidate_selector_batched_conf: if selector_build.full_family
+                && startup.diagnostics.draft_conf
+                && (glm_series || target_model_type == "inkling2_loop")
+            {
+                let module = if glm_series {
+                    super::draft_conf::conf_module()
+                } else {
+                    "dflash2_selector_conf"
+                };
+                crate::layers::try_kernel(
+                    gpu,
+                    module,
+                    "dflash2_candidate_selector_batched_conf",
+                )
+            } else {
+                spark_runtime::gpu::KernelHandle(0)
+            },
             // Qwen3.6-DFlash uses yarn RoPE — confirmed in the drafter
             // `config.json:rope_scaling.rope_type="yarn"`. Atlas's yarn
             // kernel is `rope::rope_forward_yarn`.
@@ -577,7 +594,19 @@ impl BlockDiffusionDraftHead {
         let batch_ctx_in = gpu.alloc(batch_ctx_rows * batch_target_bytes / batch_capacity)?;
         let batch_ctx_fc = gpu.alloc(batch_ctx_rows * hidden_size * bf16)?;
         let batch_ctx_fused = gpu.alloc(batch_ctx_rows * num_layers * 2 * kv_dim * bf16)?;
-        let batch_tokens = gpu.alloc(batch_capacity * draft_record_bytes)?;
+        let batch_tokens_bytes = batch_capacity * draft_record_bytes;
+        let (batch_tokens, batch_tokens_host) = if let Ok(host) =
+            gpu.alloc_host_pinned(batch_tokens_bytes)
+            && let Ok(dev) = gpu.host_ptr_to_device(host)
+        {
+            // SAFETY: freshly allocated `batch_tokens_bytes` host-pinned slab.
+            unsafe { std::ptr::write_bytes(host, 0, batch_tokens_bytes) };
+            (dev, std::sync::atomic::AtomicPtr::new(host))
+        } else {
+            let dev = gpu.alloc(batch_tokens_bytes)?;
+            gpu.memset(dev, 0, batch_tokens_bytes)?;
+            (dev, std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+        };
         // `[capacity]` anchors, then `[capacity]` banned draft depths.
         let batch_markov_prev = gpu.alloc(batch_capacity * MARKOV_PREV_BYTES)?;
         let batch_markov_embed_bytes = batch_capacity
@@ -646,7 +675,6 @@ impl BlockDiffusionDraftHead {
         gpu.memset(batch_mlp_up, 0, batch_mlp_bytes)?;
         gpu.memset(batch_mlp_down, 0, batch_norm_bytes)?;
         gpu.memset(batch_logits, 0, batch_logits_bytes)?;
-        gpu.memset(batch_tokens, 0, batch_capacity * draft_record_bytes)?;
         gpu.memset(batch_markov_prev, 0, batch_capacity * MARKOV_PREV_BYTES)?;
         if weights.markov_rank > 0 {
             gpu.memset(batch_markov_embed, 0, batch_markov_embed_bytes)?;
@@ -1004,11 +1032,13 @@ impl BlockDiffusionDraftHead {
                 on
             },
             batch_tokens,
+            batch_tokens_host,
             batch_markov_prev,
             batch_markov_embed,
             batch_markov_bias,
             batch_dflash2_projected,
             batch_dflash2_selector_scratch,
+            batch_selector_gamma: std::sync::atomic::AtomicU32::new(0),
             last_select: parking_lot::Mutex::new(None),
             batch_conv_delta,
             batch_conv_out,

@@ -9,6 +9,28 @@ use std::time::Duration;
 /// prompt cannot starve behind a stream of shorter ones.
 const SRPT_MAX_WAIT: Duration = Duration::from_secs(30);
 
+/// Uncached prompt tokens still to compute for an in-progress prefill.
+/// When the first chunk has not run yet (`chunk_offset == 0`), queries the
+/// local prefix cache so a long warm prompt with a short uncached suffix is
+/// prioritized ahead of a shorter cold prompt under `ATLAS_PREFILL_SRPT=1`.
+pub(super) fn remaining_uncached(
+    model: &dyn spark_model::traits::Model,
+    p: &crate::scheduler::PrefillInProgress,
+    block_size: usize,
+) -> usize {
+    let cached = if p.chunk_offset == 0 {
+        model
+            .cached_prefix_blocks(&p.prompt_tokens, p.seq.adapter_slot)
+            .saturating_mul(block_size)
+            .min(p.prompt_tokens.len().saturating_sub(1))
+    } else {
+        p.seq.cached_prefix_tokens
+    };
+    p.prompt_tokens
+        .len()
+        .saturating_sub(p.chunk_offset.max(cached))
+}
+
 /// Index at which a prefill with `remaining` prompt tokens joins `queued`
 /// (each entry: tokens left, time since its request started).
 ///

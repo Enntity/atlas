@@ -367,14 +367,17 @@ pub(super) fn start_new_requests(
                         p.chunk_offset,
                         p.prompt_tokens.len(),
                     );
+                    let bs = model.kv_block_size().unwrap_or(16).max(1);
                     let queued: Vec<_> = prefilling
                         .iter()
                         .map(|q| {
-                            let left = q.prompt_tokens.len() - q.chunk_offset;
-                            (left, q.request_start.elapsed())
+                            (
+                                queue_order::remaining_uncached(model, q, bs),
+                                q.request_start.elapsed(),
+                            )
                         })
                         .collect();
-                    let left = p.prompt_tokens.len() - p.chunk_offset;
+                    let left = queue_order::remaining_uncached(model, &p, bs);
                     let at = queue_order::position(&queued, left, sched.levers.prefill_srpt);
                     if p.queued_first_chunk.is_some() {
                         tracing::info!(
