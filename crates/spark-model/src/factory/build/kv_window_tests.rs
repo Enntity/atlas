@@ -2,7 +2,10 @@
 
 //! Which configs take window-bounded KV, and the budget split.
 
-use super::{Exclusions, plan, primary_blocks};
+use super::{
+    Exclusions, MIN_PINS, parse_pin_override, plan, primary_blocks,
+    primary_blocks_with_pin_override,
+};
 use atlas_core::config::ModelConfig;
 use spark_runtime::kv_cache::{KvCacheConfig, KvCacheDtype, WindowPlan};
 
@@ -120,4 +123,62 @@ fn every_concurrent_request_can_keep_a_snapshot_window() {
     let blocks = primary_blocks(&mut p, &kv, budget, 0, 64).unwrap();
     assert_eq!(p.pins, 64);
     assert_eq!(primary_blocks(&mut p, &kv, budget, 0, 64).unwrap(), blocks);
+}
+
+#[test]
+fn parse_pin_override_clamps_small_values_and_rejects_invalid_ones() {
+    assert_eq!(parse_pin_override(None), None);
+    assert_eq!(parse_pin_override(Some("")), None);
+    assert_eq!(parse_pin_override(Some("   ")), None);
+    assert_eq!(parse_pin_override(Some("0")), None);
+    assert_eq!(parse_pin_override(Some("-4")), None);
+    assert_eq!(parse_pin_override(Some("abc")), None);
+    assert_eq!(parse_pin_override(Some("3")), Some(MIN_PINS));
+    assert_eq!(parse_pin_override(Some("64")), Some(64));
+    assert_eq!(parse_pin_override(Some(" 96 ")), Some(96));
+}
+
+#[test]
+fn pin_override_decouples_snapshot_pins_from_live_seqs() {
+    let (config, kv) = inkling();
+    let budget: usize = 70 << 30;
+
+    // Swarm-style: more warm snapshot pins (96) than live decode slots (48).
+    let mut swarm = plan(&config, &kv, NONE, 48, 8192).unwrap();
+    let base_swarm = swarm.blocks;
+    let swarm_blocks =
+        primary_blocks_with_pin_override(&mut swarm, &kv, budget, 0, 48, Some(96)).unwrap();
+    assert_eq!(swarm.pins, 96);
+    assert_eq!(
+        swarm.blocks,
+        base_swarm + 96 * WindowPlan::span_blocks(1024, 16, 0)
+    );
+    assert_eq!(
+        primary_blocks_with_pin_override(&mut swarm, &kv, budget, 0, 48, Some(96)).unwrap(),
+        swarm_blocks
+    );
+
+    // Fan-out-style: fewer snapshot pins (64) than live decode slots (128),
+    // reclaiming the freed local window budget for primary global KV blocks.
+    let mut default_128 = plan(&config, &kv, NONE, 128, 8192).unwrap();
+    let default_blocks =
+        primary_blocks_with_pin_override(&mut default_128, &kv, budget, 0, 128, None).unwrap();
+    assert_eq!(default_128.pins, 128);
+
+    let mut trimmed_128 = plan(&config, &kv, NONE, 128, 8192).unwrap();
+    let trimmed_blocks =
+        primary_blocks_with_pin_override(&mut trimmed_128, &kv, budget, 0, 128, Some(64)).unwrap();
+    assert_eq!(trimmed_128.pins, 64);
+    assert!(trimmed_blocks > default_blocks);
+    assert_eq!(
+        primary_blocks_with_pin_override(&mut trimmed_128, &kv, budget, 0, 128, Some(64)).unwrap(),
+        trimmed_blocks
+    );
+}
+
+#[test]
+fn pin_override_that_overflows_budget_refuses() {
+    let (config, kv) = inkling();
+    let mut p = plan(&config, &kv, NONE, 8, 8192).unwrap();
+    assert!(primary_blocks_with_pin_override(&mut p, &kv, 4 << 30, 0, 8, Some(512)).is_err());
 }

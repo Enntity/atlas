@@ -80,9 +80,9 @@ pub(super) fn plan(
 }
 
 /// Pin `plan`'s share of `budget` bytes (a window for each of `seqs`
-/// concurrent requests at least), then the primary blocks the rest buys
-/// beside its window pools, with `aux_per_token` bytes riding on each
-/// primary token.
+/// concurrent requests at least, unless `ATLAS_KV_WINDOW_PINS` explicitly sets
+/// the pin count), then the primary blocks the rest buys beside its window
+/// pools, with `aux_per_token` bytes riding on each primary token.
 pub(super) fn primary_blocks(
     plan: &mut WindowPlan,
     kv: &KvCacheConfig,
@@ -90,10 +90,44 @@ pub(super) fn primary_blocks(
     aux_per_token: usize,
     seqs: usize,
 ) -> Result<usize> {
+    primary_blocks_with_pin_override(plan, kv, budget, aux_per_token, seqs, env_pin_override())
+}
+
+fn env_pin_override() -> Option<usize> {
+    parse_pin_override(std::env::var("ATLAS_KV_WINDOW_PINS").ok().as_deref())
+}
+
+fn parse_pin_override(raw: Option<&str>) -> Option<usize> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.parse::<usize>() {
+        Ok(n) if n > 0 => Some(n.max(MIN_PINS)),
+        _ => {
+            tracing::warn!(
+                "ignoring invalid ATLAS_KV_WINDOW_PINS={raw:?} (expected a positive integer)"
+            );
+            None
+        }
+    }
+}
+
+fn primary_blocks_with_pin_override(
+    plan: &mut WindowPlan,
+    kv: &KvCacheConfig,
+    budget: usize,
+    aux_per_token: usize,
+    seqs: usize,
+    pin_override: Option<usize>,
+) -> Result<usize> {
     let pin_blocks = WindowPlan::span_blocks(plan.window, kv.block_size, 0);
     let pin_bytes = pin_blocks * plan.local_block_bytes(kv);
     plan.blocks -= plan.pins * pin_blocks;
-    plan.pins = (budget / PIN_SHARE / pin_bytes).max(seqs).max(MIN_PINS);
+    plan.pins = match pin_override {
+        Some(n) => n.max(MIN_PINS),
+        None => (budget / PIN_SHARE / pin_bytes).max(seqs).max(MIN_PINS),
+    };
     plan.blocks += plan.pins * pin_blocks;
     let window_bytes = plan.blocks * plan.local_block_bytes(kv);
     ensure!(
