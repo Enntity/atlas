@@ -1,43 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Quantized drafter twins on the tensor-core GEMV tiers.
+//! Quantized drafter twins on the tensor-core / skinny-MMA GEMV tiers.
 //!
-//! main's drafter NVFP4 twins serve only blocks of up to four rows through
-//! the scalar `w4a16_gemv_batch4`, so a γ=8 DFlash2 drafter (GLM-5.3) read
-//! its BF16 projections every proposal. These levers serve every row block
-//! from smaller twins instead. All of them change drafts only — the target
-//! verifies every token — so they can move acceptance, never output:
-//!
-//! - `ATLAS_DFLASH_NVFP4_TC=1`: the layer projections' NVFP4 twins on the
-//!   tensor-core `w4a16_gemv_tc{8,16,32}` tiers (`ATLAS_W4A16_TC=1` resolves
-//!   them), in 32-row pieces for batched proposals.
-//! - `ATLAS_DFLASH_MXFP8=1`: MXFP8 twins (E4M3 + one E8M0 scale per 32
-//!   values, lossless into BF16 MMA operands) of q/o/gate/up/down on
-//!   `mxfp8_gemv_tc{8,16,32}`. With `ATLAS_DFLASH_NVFP4_TC=1` the NVFP4 tiers
-//!   serve the layers instead and no MXFP8 layer twin is built.
-//! - `ATLAS_DFLASH_NVFP4_HEAD=1` / `ATLAS_DFLASH_MXFP8_HEAD=1`: a drafter-owned
-//!   NVFP4 (else MXFP8) twin of the shared BF16 lm_head — the drafter's
-//!   largest read (154880 x 4096 on GLM-5.3). The verifier keeps its head.
-//! - `ATLAS_DFLASH_CTX_NVFP4=1`: NVFP4 twins of `fc` and the fused K/V
-//!   weight for context precomputes of up to 32 rows (decode steps); wider
-//!   precomputes (prompt catch-up) keep BF16.
-//! - `ATLAS_DFLASH_CONV_TWIN=nvfp4|mxfp8`: a twin of each DFlash2 conv's
-//!   `kernel_projection` (`[2 * taps * groups, H]`, 1024 x 4096 on GLM-5.3,
-//!   two per layer). Main reads them in BF16 on every proposal, about 84 MB
-//!   a C1 propose on the rank that runs the convs; `nvfp4` reads 24 MB
-//!   (tensor-core tiers, any row count), `mxfp8` 44 MB (up to 32 rows).
-//!
-//! Two upload levers change no value at all:
-//! `ATLAS_DFLASH_CTX_ASYNC_POS=1` uploads the precompute's RoPE positions in
-//! stream order instead of after a drain of the stream (`precompute_ctx_kv`
-//! step 4). Without it the host waits for the `fc` and K/V projections and
-//! then launches the ~17 small ops of the append's tail one by one while the
-//! GPU idles (a ~0.4 ms gap a C1 propose in the 2026-10-03 nsys profiles).
-//! `ATLAS_DFLASH_ASYNC_UPLOADS=1` does the same for the block forward's
-//! positions, query tokens and attention arguments (`forward_block`): each
-//! drained the stream behind the context append, ~0.3 ms of host wait and
-//! ~0.03 ms of idle GPU a C1 prose propose (RC2 nsys, 2026-10-12). Pageable
-//! sources are staged by the driver when the call returns.
+//! All levers below change drafts only — the target verifies every token:
+//! - `ATLAS_DFLASH_NVFP4_TC=1`: NVFP4 layer twins on `w4a16_gemv_tc*` or `ATLAS_SKINNY_MMA`.
+//! - `ATLAS_DFLASH_MXFP8=1`: MXFP8 layer twins on `mxfp8_gemv_tc{8,16,32}`.
+//! - `ATLAS_DFLASH_NVFP4_HEAD=1` / `ATLAS_DFLASH_MXFP8_HEAD=1`: drafter twin of BF16 `lm_head`.
+//! - `ATLAS_DFLASH_CTX_NVFP4=1`: NVFP4 twins of `fc` and `fused_kv` (≤32 rows).
+//! - `ATLAS_DFLASH_CONV_TWIN=nvfp4|mxfp8`: twin of each DFlash2 conv's `kernel_projection`.
+//! - `ATLAS_DFLASH_CTX_ASYNC_POS=1` / `ATLAS_DFLASH_ASYNC_UPLOADS=1`: stream-ordered uploads.
 //!
 //! Row blocks the tiers cannot take fall back to the BF16 weights.
 
@@ -128,12 +99,13 @@ fn env_on(name: &str) -> bool {
     std::env::var(name).as_deref() == Ok("1")
 }
 
-/// Shared install/dispatch eligibility: every 32-row piece must have a tier.
+/// Shared install/dispatch eligibility: skinny-MMA or tensor-core 32-row pieces.
 pub(super) fn nvfp4_tc_supported(m: u32) -> bool {
     m > 0
-        && (0..m)
-            .step_by(32)
-            .all(|r0| crate::layers::w4a16_gemv_tiers::tc_kernel((m - r0).min(32)).0 != 0)
+        && (ops::skinny_mma::active().is_some()
+            || (0..m)
+                .step_by(32)
+                .all(|r0| crate::layers::w4a16_gemv_tiers::tc_kernel((m - r0).min(32)).0 != 0))
 }
 
 impl BlockDiffusionDraftHead {
@@ -200,10 +172,12 @@ impl BlockDiffusionDraftHead {
 
     /// A twin of every conv's `kernel_projection` (`ATLAS_DFLASH_CONV_TWIN`).
     fn install_conv_twins(&mut self, gpu: &dyn GpuBackend, kind: ConvTwinKind) -> Result<()> {
-        if kind == ConvTwinKind::Nvfp4 && crate::layers::w4a16_gemv_tiers::tc_kernel(8).0 == 0 {
+        if kind == ConvTwinKind::Nvfp4
+            && crate::layers::w4a16_gemv_tiers::tc_kernel(8).0 == 0
+            && ops::skinny_mma::active().is_none()
+        {
             tracing::warn!(
-                "ATLAS_DFLASH_CONV_TWIN=nvfp4 without the tensor-core w4a16 tiers \
-                 (ATLAS_W4A16_TC=1): the convs keep reading BF16"
+                "ATLAS_DFLASH_CONV_TWIN=nvfp4 without tensor-core/skinny tiers: convs keep BF16"
             );
         }
         for i in 0..self.layers.len() {
@@ -461,8 +435,9 @@ impl BlockDiffusionDraftHead {
         let tier = crate::layers::w4a16_gemv_tiers::tc_kernel;
         let step = if tier(64).0 != 0 { 64 } else { 32 };
         let pieces = || (0..m).step_by(step as usize).map(move |r0| (r0, (m - r0).min(step)));
-        if !nvfp4_tc_supported(m) {
-            return Ok(false);
+        let tc_ok = m > 0 && pieces().all(|(_, rows)| tier(rows).0 != 0);
+        if !tc_ok {
+            return self.nvfp4_skinny_rows(gpu, w, input, out, m, n, k, stream);
         }
         for (r0, rows) in pieces() {
             ops::w4a16_gemv_batchm(

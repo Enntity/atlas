@@ -44,8 +44,12 @@ impl BlockDiffusionDraftHead {
             self.conv_delta_gemm(ctx.gpu, conv, src, w, dst, m, n, k, stream)
         };
         let total_rows = batch_size * self.gamma as u32;
+        let skinny_nvfp4 = matches!(conv.twin, Some(super::conv::ConvTwin::Nvfp4(_)))
+            && total_rows <= 64
+            && super::twins::nvfp4_tc_supported(total_rows);
         let joint = (total_rows >= super::small_m_gemm::DRAFTER_CUBLAS_MIN_M
             && !self.startup.native_batch_authoritative)
+            || skinny_nvfp4
             || matches!(
                 super::small_m_gemm::small_m_arm(
                     self.kernels.small_m_gemv,
