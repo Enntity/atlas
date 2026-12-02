@@ -294,6 +294,20 @@ impl BlockDiffusionDraftHead {
         self.drafter_dense_gemm(gpu, src, w_bf16, dst, m, n_out, k_in, stream)
     }
 
+    /// Maximum row count served by `nvfp4_skinny_rows` (`ATLAS_DFLASH_SKINNY_MAX_M`,
+    /// default 64). Lowering to 16 routes wide batched proposes (`C4`/`C8`, 32–64 rows)
+    /// to cuBLASLt BF16 Tensor Cores instead of `skinny_w4a16_x8`.
+    pub(super) fn nvfp4_skinny_max_m() -> u32 {
+        static MAX_M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MAX_M.get_or_init(|| {
+            std::env::var("ATLAS_DFLASH_SKINNY_MAX_M")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&v| (1..=64).contains(&v))
+                .unwrap_or(64)
+        })
+    }
+
     /// Fallback NVFP4 tensor-core dispatch via `ATLAS_SKINNY_MMA` (`skinny_w4a16`)
     /// on targets without `w4a16_gemv_tc*` (e.g. Qwen3.8-27B and Inkling 2 Mini on GB10).
     #[allow(clippy::too_many_arguments)]
@@ -310,10 +324,10 @@ impl BlockDiffusionDraftHead {
     ) -> Result<bool> {
         let hook = self.kernels.w4a16_gemv_batch16;
         let max_r = ops::skinny_mma::MAX_ROWS;
-        // Above 64 rows, let cuBLASLt BF16 GEMM take over instead of wide skinny passes.
+        // Above `nvfp4_skinny_max_m()` rows, let cuBLASLt BF16 GEMM take over instead of wide skinny passes.
         if hook.0 == 0
             || m == 0
-            || m > 64
+            || m > Self::nvfp4_skinny_max_m()
             || !ops::skinny_mma::serves_rows(ops::skinny_mma::Family::W4a16, m.min(max_r), k)
         {
             return Ok(false);

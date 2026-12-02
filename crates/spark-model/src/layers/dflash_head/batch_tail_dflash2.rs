@@ -187,6 +187,7 @@ impl BlockDiffusionDraftHead {
         }
         if self.kernels.dflash2_candidate_selector_batched.0 != 0
             && !self.startup.diagnostics.draft_conf
+            && gamma as usize == self.gamma
             && (!has_end_ban || !ops::DFLASH2_SELECTOR_BANS_END_TOKENS)
         {
             return ops::dflash2_candidate_selector_batched(

@@ -1023,8 +1023,7 @@ pub fn build_model(
         if let Some(ref mut head) = dflash_head {
             head.clear_lm_head_shared();
         }
-        let freed_gib =
-            (config.vocab_size * config.hidden_size * 2) as f64 / (1u64 << 30) as f64;
+        let freed_gib = (config.vocab_size * config.hidden_size * 2) as f64 / (1u64 << 30) as f64;
         tracing::info!(
             rank = config.ep_rank,
             "Freed unused worker BF16 lm_head ({freed_gib:.2} GiB) before KV sizing"
@@ -1560,6 +1559,9 @@ pub fn build_model(
 
     // A worker rank carries the drafter config only; the head proposes.
     if let Some(mut head) = dflash_head {
+        if let Some(twin) = model.lm_head_nvfp4_t_ref() {
+            head.set_lm_head_nvfp4_t(twin, model.gpu_backend());
+        }
         // ATLAS_GLM_DRAFT_TP: on the TP2 pair or the TP4 chain every
         // rank holds the drafter and computes its share of a propose;
         // a worker's copy serves its share and proposes nothing.

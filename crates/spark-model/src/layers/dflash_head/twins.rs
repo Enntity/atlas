@@ -76,6 +76,15 @@ pub struct DflashTwins {
     /// MXFP8 twin of the shared BF16 lm_head (`ATLAS_DFLASH_MXFP8_HEAD=1`,
     /// superseded by the NVFP4 head), up to 32 rows.
     pub lm_head_mx: Option<Mxfp8Weight>,
+    /// CUTLASS SM120 SFB + static `input_scale` for a target NVFP4 `lm_head`
+    /// (`ATLAS_DFLASH_HEAD_CUTLASS_W4A4=1`), used on wide batched proposes (`m >= 32`)
+    /// when `vocab_size` is a multiple of 128.
+    pub lm_head_cutlass: Option<(spark_runtime::cutlass::Nvfp4WeightSfb, f32)>,
+    /// Read-only view of the target's padded transposed NVFP4 `lm_head` twin
+    /// plus its `w4a16_gemm_t` kernel (`ATLAS_DFLASH_HEAD_TGEMM=1`), used on
+    /// wide batched proposes (`m >= 32`) for any vocab (including unaligned
+    /// vocabs like 248077 padded to 248192). Zero extra GPU memory.
+    pub lm_head_nvfp4_t: Option<(QuantizedWeight, u32, spark_runtime::gpu::KernelHandle)>,
     /// NVFP4 twins of `[fc, fused_kv_weight]` (`ATLAS_DFLASH_CTX_NVFP4=1`).
     pub ctx_q4: Option<[QuantizedWeight; 2]>,
     /// `ATLAS_DFLASH_CTX_ASYNC_POS=1`: the context precompute's position
@@ -300,10 +309,75 @@ impl BlockDiffusionDraftHead {
         self.drafter_dense_gemm(gpu, input, w, out, m, n, k, stream)
     }
 
-    /// Drafter-owned twin of a BF16 shared lm_head. A target NVFP4 head
-    /// (`lm_head_nvfp4`) already drafts from packed weights, so it gets none.
+    /// Share the target's already-resident padded transposed NVFP4 `lm_head`
+    /// twin with this drafter (and any `--draft-model-alt` head) when
+    /// `ATLAS_DFLASH_HEAD_TGEMM=1`, enabling fast tile-GEMM logits on wide
+    /// batched proposes (`m >= 32`) with zero extra VRAM.
+    pub fn set_lm_head_nvfp4_t(&mut self, twin: (QuantizedWeight, u32), gpu: &dyn GpuBackend) {
+        if let Some(alt) = self.alt.as_deref_mut() {
+            alt.set_lm_head_nvfp4_t(twin, gpu);
+        }
+        if !env_on("ATLAS_DFLASH_HEAD_TGEMM") || self.lm_head_nvfp4.is_none() {
+            return;
+        }
+        let k = crate::layers::tgemm_kernel(gpu);
+        if k.0 != 0 {
+            self.twins.lm_head_nvfp4_t = Some((twin.0, twin.1, k));
+            tracing::info!(
+                "DFlash LM head: shared target padded NVFP4 twin active for wide batched propose (vocab={}, ldb={})",
+                self.vocab_size,
+                twin.1
+            );
+        }
+    }
+
+    /// Drafter-owned twin of a BF16 shared lm_head, or load-time CUTLASS SFB
+    /// for a target NVFP4 head (`ATLAS_DFLASH_HEAD_CUTLASS_W4A4=1`).
     fn install_head_twin(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
-        if self.lm_head_nvfp4.is_some() || self.lm_head_shared.0 == 0 {
+        if let Some(nvfp4) = self.lm_head_nvfp4.as_ref() {
+            if env_on("ATLAS_DFLASH_HEAD_CUTLASS_W4A4")
+                && self.vocab_size.is_multiple_of(128)
+                && !nvfp4.input_scale.is_null()
+            {
+                let mut bytes = [0u8; 4];
+                gpu.copy_d2h(nvfp4.input_scale, &mut bytes)?;
+                let in_scale = f32::from_le_bytes(bytes);
+                if in_scale.is_finite() && in_scale > 0.0 {
+                    use spark_runtime::cutlass::{Nvfp4WeightSfb, nvfp4_sf_bytes, pack_weight_sfb};
+                    let (n, k) = (self.vocab_size, self.hidden_size);
+                    let sfb = gpu.alloc(nvfp4_sf_bytes(n, k))?;
+                    let stream = gpu.default_stream();
+                    match pack_weight_sfb(
+                        nvfp4.weight_scale.0,
+                        sfb.0,
+                        n as u32,
+                        k as u32,
+                        true,
+                        stream,
+                    ) {
+                        Ok(()) => {
+                            gpu.synchronize(stream)?;
+                            self.twins.lm_head_cutlass = Some((
+                                Nvfp4WeightSfb {
+                                    packed: nvfp4.weight.0,
+                                    sfb: sfb.0,
+                                },
+                                in_scale,
+                            ));
+                            tracing::info!(
+                                "DFlash LM head: CUTLASS SM120 W4A4 SFB packed for wide batched propose (vocab={n}, h={k})"
+                            );
+                        }
+                        Err(e) => {
+                            gpu.free(sfb)?;
+                            tracing::warn!("DFlash LM head CUTLASS SFB pack skipped: {e:#}");
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if self.lm_head_shared.0 == 0 {
             return Ok(());
         }
         let head = DenseWeight {

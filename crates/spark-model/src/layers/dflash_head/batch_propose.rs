@@ -22,11 +22,19 @@ impl BlockDiffusionDraftHead {
     /// an Err to the scheduler.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn propose_batch_staged_dispatch(
-        &self, last_tokens: &[u32], target_hiddens: &[DevicePtr], positions: &[usize],
-        num_drafts: usize, states: &mut [&mut dyn crate::speculative::ProposerState],
-        expected_owners: &[SequenceGeneration], native_authoritative: bool, generic_auth: bool,
-        parity_oracle: Option<Vec<Vec<u32>>>, parity_hidden_oracle: Option<Vec<u8>>,
-        ctx: &crate::layer::ForwardContext, stream: u64,
+        &self,
+        last_tokens: &[u32],
+        target_hiddens: &[DevicePtr],
+        positions: &[usize],
+        num_drafts: usize,
+        states: &mut [&mut dyn crate::speculative::ProposerState],
+        expected_owners: &[SequenceGeneration],
+        native_authoritative: bool,
+        generic_auth: bool,
+        parity_oracle: Option<Vec<Vec<u32>>>,
+        parity_hidden_oracle: Option<Vec<u8>>,
+        ctx: &crate::layer::ForwardContext,
+        stream: u64,
         grammar_bitmasks: Option<&[Option<Vec<i32>>]>,
         batch_split: Option<(&super::rank_split::RankSplit, &dyn spark_comm::CommBackend)>,
     ) -> Result<Option<Vec<Vec<u32>>>> {
@@ -145,11 +153,15 @@ impl BlockDiffusionDraftHead {
             .iter()
             .flat_map(|token| token.to_le_bytes())
             .collect();
-        ctx.gpu.copy_h2d_async(&query_bytes, self.batch_query_ids_dev, stream)?;
-        ctx.gpu.copy_h2d_async(&position_bytes, self.batch_position_ids, stream)?;
-        ctx.gpu.copy_h2d_async(&last_token_bytes, self.batch_markov_prev, stream)?;
+        ctx.gpu
+            .copy_h2d_async_retained(&query_bytes, self.batch_query_ids_dev, stream)?;
+        ctx.gpu
+            .copy_h2d_async_retained(&position_bytes, self.batch_position_ids, stream)?;
+        ctx.gpu
+            .copy_h2d_async_retained(&last_token_bytes, self.batch_markov_prev, stream)?;
         let ban_depth_bytes: Vec<u8> = ban_depths.iter().flat_map(|d| d.to_le_bytes()).collect();
-        ctx.gpu.copy_h2d_async(&ban_depth_bytes, self.batch_ban_depth(), stream)?;
+        ctx.gpu
+            .copy_h2d_async_retained(&ban_depth_bytes, self.batch_ban_depth(), stream)?;
         let ptr_bytes: Vec<u8> = block_table_ptrs
             .iter()
             .flat_map(|pointer| pointer.to_le_bytes())
@@ -188,13 +200,21 @@ impl BlockDiffusionDraftHead {
             attention_args.extend_from_slice(&q_offset.to_le_bytes());
             attention_args.extend_from_slice(&q_rope_pos.to_le_bytes());
         }
-        ctx.gpu.copy_h2d_async(&ptr_bytes, self.batch_block_table_ptrs, stream)?;
-        ctx.gpu.copy_h2d_async(&cu_bytes, self.batch_cu_seqlens, stream)?;
-        ctx.gpu.copy_h2d_async(&kv_bytes, self.batch_kv_lens, stream)?;
-        ctx.gpu.copy_h2d_async(&attention_args, self.batch_attention_args, stream)?;
+        ctx.gpu
+            .copy_h2d_async_retained(&ptr_bytes, self.batch_block_table_ptrs, stream)?;
+        ctx.gpu
+            .copy_h2d_async_retained(&cu_bytes, self.batch_cu_seqlens, stream)?;
+        ctx.gpu
+            .copy_h2d_async_retained(&kv_bytes, self.batch_kv_lens, stream)?;
+        ctx.gpu
+            .copy_h2d_async_retained(&attention_args, self.batch_attention_args, stream)?;
         if batch_slots_ready {
-            let slot_bytes: Vec<u8> = batch_slot_mapping.iter().flat_map(|s| s.to_le_bytes()).collect();
-            ctx.gpu.copy_h2d_async(&slot_bytes, self.batch_slot_mapping, stream)?;
+            let slot_bytes: Vec<u8> = batch_slot_mapping
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect();
+            ctx.gpu
+                .copy_h2d_async_retained(&slot_bytes, self.batch_slot_mapping, stream)?;
         }
         crate::layers::ops::batched_embed(
             ctx.gpu,
@@ -470,8 +490,16 @@ impl BlockDiffusionDraftHead {
             let mut serial = Vec::with_capacity(n);
             for i in 0..n {
                 serial.push(self.propose_drafts(
-                    last_tokens[i], target_hiddens[i], positions[i], num_drafts,
-                    states[i], Some(expected_owners[i]), ctx, stream, None, None,
+                    last_tokens[i],
+                    target_hiddens[i],
+                    positions[i],
+                    num_drafts,
+                    states[i],
+                    Some(expected_owners[i]),
+                    ctx,
+                    stream,
+                    None,
+                    None,
                     Some(target_hiddens[i]),
                 )?);
             }
@@ -481,8 +509,14 @@ impl BlockDiffusionDraftHead {
             anyhow::bail!("DFlash batched propose: generic authoritative requires one lane");
         }
         self.propose_on_lanes(
-            last_tokens, target_hiddens, positions, num_drafts, states,
-            expected_owners, ctx, grammar_bitmasks,
+            last_tokens,
+            target_hiddens,
+            positions,
+            num_drafts,
+            states,
+            expected_owners,
+            ctx,
+            grammar_bitmasks,
         )
         .map(Some)
     }
