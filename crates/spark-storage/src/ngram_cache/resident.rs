@@ -101,7 +101,7 @@ pub fn load_segments_to_device(
             file.read_exact_at(buf, base + done).with_context(|| {
                 format!("resident n-gram load: shard {i} {} +{done}", path.display())
             })?;
-            gpu.copy_h2d_async(
+            gpu.copy_h2d_async_retained(
                 buf,
                 dst.offset((i as u64 * bytes_per_shard + done) as usize),
                 stream,

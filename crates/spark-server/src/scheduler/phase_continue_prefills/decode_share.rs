@@ -64,11 +64,12 @@ fn parse_max_chunk(raw: Option<&str>) -> Option<usize> {
 }
 
 /// `ATLAS_DECODE_SHARE_MAX_CHUNK=N` (default off): while sequences are
-/// actively decoding, cap each continued prefill chunk to `N` tokens so a
-/// deep long-context prefill (e.g. 254K with 16K solo chunks) does not stall
-/// active decoders for tens of seconds between bursts. Solo prefill
-/// (`decoding == false`) keeps the full `--max-prefill-tokens` chunk size.
-pub(super) fn max_chunk_while_decoding(decoding: bool) -> Option<usize> {
+/// actively decoding, cap each prefill chunk (both chunk 1 of a text prompt
+/// and continued chunks) to `N` tokens so a deep long-context prefill (e.g.
+/// 254K with 16K solo chunks) does not stall active decoders for tens of
+/// seconds between bursts. Solo prefill (`decoding == false`) keeps the full
+/// `--max-prefill-tokens` chunk size.
+pub(in crate::scheduler) fn max_chunk_while_decoding(decoding: bool) -> Option<usize> {
     if !decoding {
         return None;
     }

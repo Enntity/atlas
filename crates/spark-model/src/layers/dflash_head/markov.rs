@@ -216,11 +216,13 @@ impl BlockDiffusionDraftHead {
             .load(std::sync::atomic::Ordering::Relaxed);
         anyhow::ensure!(!ptr.is_null(), "markov_prev_host_pinned is null");
         // SAFETY: `ptr` is the page-locked MARKOV_PREV_BYTES allocation made
-        // in `from_weights`, reached only through this scratch on its stream.
+        // in `from_weights`, reached only through this scratch on its stream;
+        // `forward_block` synchronises `stream` (or records `draft_tokens_event`
+        // awaited before lane reuse) before the next call writes here.
         unsafe {
             std::ptr::write_unaligned(ptr as *mut [u32; 2], [last_token, ban_depth]);
         }
         let host = unsafe { std::slice::from_raw_parts(ptr, super::MARKOV_PREV_BYTES) };
-        gpu.copy_h2d_async(host, scratch.markov_prev_dev, stream)
+        gpu.copy_h2d_async_retained(host, scratch.markov_prev_dev, stream)
     }
 }
