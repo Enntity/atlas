@@ -267,9 +267,29 @@ pub(super) fn continue_in_progress_prefills(
     // mHC highway models run every batched path per-stream against shared
     // scratch the highway replaces — serialize instead (#753 item B v1).
     let hc_serial = model.hc_mult() > 0;
+    // When any prefill holds a queued first chunk (`ATLAS_PREFILL_QUEUE_FIRST_CHUNK`)
+    // or `ATLAS_PREFILL_SRPT=1` is active without `--prefill-varlen-batch`, stay
+    // on the single-stream SRPT path below instead of lockstep round-robin
+    // `run_batched_prefill_step` (which advances every 16K stream in lockstep
+    // and multiplies Stream 0's TTFT by N while starving decode). Keep equal-length
+    // chunk-0 co-dispatch (`ATLAS_PREFILL_CODISPATCH=1`) eligible when nothing
+    // has been queued or started yet.
+    let any_queued_first = prefilling.iter().any(|p| p.queued_first_chunk.is_some());
+    let varlen_batch = spark_model::layers::ops::prefill_varlen_enabled();
+    let srpt_prefer_single = sched.levers.prefill_srpt
+        && !varlen_batch
+        && !(prefilling.iter().all(|p| p.chunk_offset == 0)
+            && prefilling
+                .iter()
+                .all(|p| p.prompt_tokens.len() == prefilling[0].prompt_tokens.len())
+            && std::env::var("ATLAS_PREFILL_CODISPATCH")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false));
     let can_batch_prefill_only = !q12_dispatch_disabled
         && !any_collecting
         && !hc_serial
+        && !any_queued_first
+        && !srpt_prefer_single
         && prefilling.len() >= 2
         && active.is_empty()
         && !model.is_ep();
@@ -284,6 +304,8 @@ pub(super) fn continue_in_progress_prefills(
         && !q12_dispatch_disabled
         && !any_collecting
         && !hc_serial
+        && !any_queued_first
+        && !(sched.levers.prefill_srpt && !varlen_batch)
         && prefilling.len() >= 2
         && !active.is_empty()
         && !single_active_with_spec

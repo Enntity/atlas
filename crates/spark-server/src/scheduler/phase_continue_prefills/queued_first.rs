@@ -39,9 +39,14 @@ pub(super) fn run(
     sched: &crate::scheduler::sched_ctx::SchedCtx,
     completed_indices: &mut Vec<(usize, Option<u32>)>,
 ) -> bool {
-    let Some(chunk_len) = p.queued_first_chunk.take() else {
+    let Some(mut chunk_len) = p.queued_first_chunk.take() else {
         return false;
     };
+    if p.paused.is_none()
+        && let Some(cap) = super::decode_share::max_chunk_while_decoding(!active.is_empty())
+    {
+        chunk_len = chunk_len.min(cap);
+    }
     let total = p.prompt_tokens.len();
     let is_last = chunk_len >= total;
     if p.paused.is_none() {

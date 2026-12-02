@@ -80,7 +80,8 @@ pub(super) fn start_new_requests(
     let want_varlen_defer = chunked
         && !model.is_ep()
         && active.is_empty()
-        && (new_reqs.len() >= 2 || !prefilling.is_empty())
+        && (new_reqs.len() >= 2
+            || (!prefilling.is_empty() && !sched.levers.prefill_queue_first_chunk))
         && spark_model::layers::ops::prefill_varlen_enabled();
     // Always-mixed chunk-0 fuse: when decodes are active and ATLAS_HOLO_ALWAYS_MIXED
     // is on, DEFER a new request's chunk-0 (admit it to `prefilling` with
