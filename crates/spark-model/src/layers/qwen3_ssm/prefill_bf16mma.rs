@@ -49,6 +49,11 @@ impl Qwen3SsmLayer {
         if !ctx.levers.dense_prefill_bf16mma {
             return Ok(false);
         }
+        if (slot == QKVZ && ctx.dispatch.cutlass_nvfp4_qkvz)
+            || (slot == OUT_PROJ && ctx.dispatch.cutlass_nvfp4_ssm_out)
+        {
+            return Ok(false);
+        }
         let lowp = ops::LowpArgs {
             group: if slot == QKVZ {
                 ops::LowpMix::GDN_QKVZ

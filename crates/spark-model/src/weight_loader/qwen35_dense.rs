@@ -378,6 +378,52 @@ impl ModelWeightLoader for Qwen35DenseWeightLoader {
                 )?
             };
             let mut dffn = DenseFfnLayer::new(ffn_weights, gpu, &config.model_type)?;
+            // Opt-in CUTLASS SM120 native W4A4 dense-FFN prefill + wide verify
+            // (`ATLAS_DENSE_FFN_CUTLASS_W4A4=1`): uses the checkpoint's static
+            // calibrated ModelOpt `input_scale`s on `rows >= 32` while keeping
+            // single-sequence decode/verify (`<=16` rows) on the exact path.
+            if !preserve_ffn_bf16
+                && !ffn_q2
+                && !ffn_fp8
+                && ffn_bf16_snapshot.is_none()
+                && std::env::var("ATLAS_DENSE_FFN_CUTLASS_W4A4")
+                    .ok()
+                    .as_deref()
+                    == Some("1")
+            {
+                let read_scale = |ptr: spark_runtime::gpu::DevicePtr| -> Result<Option<f32>> {
+                    if ptr.is_null() {
+                        return Ok(None);
+                    }
+                    let mut b = [0u8; 4];
+                    gpu.copy_d2h(ptr, &mut b)?;
+                    let v = f32::from_le_bytes(b);
+                    Ok((v.is_finite() && v > 0.0).then_some(v))
+                };
+                if let (Some(gs), Some(us), Some(ds)) = (
+                    read_scale(dffn.weights.gate_proj.input_scale)?,
+                    read_scale(dffn.weights.up_proj.input_scale)?,
+                    read_scale(dffn.weights.down_proj.input_scale)?,
+                ) {
+                    let inter = if config.intermediate_size > 0 {
+                        config.intermediate_size
+                    } else {
+                        config.moe_intermediate_size
+                    };
+                    let scales = crate::layers::dense_ffn::W4a4InputScales {
+                        gate_up: gs.max(us),
+                        down: ds,
+                    };
+                    if dffn.enable_w4a4_prefill_cutlass(gpu, scales, f32::INFINITY, [h, inter])?
+                        && gpu.op_cache().once("log:dense_ffn_cutlass_w4a4")
+                    {
+                        tracing::info!(
+                            "Dense FFN: CUTLASS SM120 native W4A4 prefill/wide-verify ON \
+                             (ATLAS_DENSE_FFN_CUTLASS_W4A4=1, static checkpoint input_scale)"
+                        );
+                    }
+                }
+            }
             if ffn_q2 {
                 dffn.set_q2_weights(
                     packed_q2_from_store(store, &format!("{lp}.mlp.gate_proj"))?,

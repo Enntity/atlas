@@ -33,15 +33,23 @@ pub struct W4a4InputScales {
 /// and the tile GEMM is as fast.
 pub const CUTLASS_MIN_ROWS: usize = 64;
 
-/// The W4A4 rows configuration: scales plus the small-M GEMV for verify widths.
+/// Minimum rows for CUTLASS-only prefill mode (`enable_w4a4_prefill_cutlass`):
+/// CUTLASS SM120 NVFP4 pads SFA rows to 128 (`nvfp4_sf_bytes`), so prefill
+/// chunks (`rows >= 128`) win on CUTLASS while smaller wide-verify widths
+/// (`R = 32..64`) stay faster on the PTX W4A4/BF16MMA tile path.
+pub const CUTLASS_PREFILL_MIN_ROWS: usize = 128;
+
+/// The W4A4 rows configuration: scales plus optional small-M GEMV for verify widths.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct W4a4Rows {
     pub scales: W4a4InputScales,
-    pub gemv_m32: (KernelHandle, KernelHandle),
+    pub gemv_m32: Option<(KernelHandle, KernelHandle)>,
     /// SwiGLU clamp of the fused down-input quantization (`f32::INFINITY`: none).
     pub swiglu_limit: f32,
     /// Load-time SFBs of gate/up/down for the CUTLASS prefill GEMM.
     pub cutlass: Option<[spark_runtime::cutlass::Nvfp4WeightSfb; 3]>,
+    /// Minimum row count that routes to CUTLASS.
+    pub cutlass_min_rows: usize,
 }
 
 impl DenseFfnLayer {
@@ -75,11 +83,43 @@ impl DenseFfnLayer {
         let cutlass = self.pack_cutlass_sfbs(gpu, h, inter)?;
         self.w4a4_rows = Some(W4a4Rows {
             scales,
-            gemv_m32,
+            gemv_m32: Some(gemv_m32),
             swiglu_limit,
             cutlass,
+            cutlass_min_rows: CUTLASS_MIN_ROWS,
         });
         Ok(())
+    }
+
+    /// Serve prefill and wide-verify passes (`rows >= CUTLASS_PREFILL_MIN_ROWS`)
+    /// on CUTLASS SM120 native W4A4 Tensor Cores using the checkpoint's static
+    /// `input_scale`s (`ATLAS_DENSE_FFN_CUTLASS_W4A4=1`). Does not require
+    /// `w4a4_gemm_mfast` or `w4a4_gemv_m32`; narrower passes fall through to
+    /// the layer's normal dispatch (keeping single-sequence decode/verify exact).
+    pub fn enable_w4a4_prefill_cutlass(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        scales: W4a4InputScales,
+        swiglu_limit: f32,
+        [h, inter]: [usize; 2],
+    ) -> Result<bool> {
+        if !(scales.gate_up > 0.0 && scales.down > 0.0)
+            || self.activation != FfnActivation::SiLU
+            || self.lora.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(cutlass) = self.pack_cutlass_sfbs(gpu, h, inter)? else {
+            return Ok(false);
+        };
+        self.w4a4_rows = Some(W4a4Rows {
+            scales,
+            gemv_m32: None,
+            swiglu_limit,
+            cutlass: Some(cutlass),
+            cutlass_min_rows: CUTLASS_PREFILL_MIN_ROWS,
+        });
+        Ok(true)
     }
 
     /// Pack each projection's native `[N, K/16]` scales into a CUTLASS SFB, or
@@ -131,13 +171,18 @@ impl DenseFfnLayer {
         let Some(cfg) = self.w4a4_rows.filter(|_| rows >= 2) else {
             return Ok(false);
         };
-        if let Some(sfbs) = cfg.cutlass.filter(|_| rows >= CUTLASS_MIN_ROWS) {
+        if let Some(sfbs) = cfg.cutlass.filter(|_| {
+            rows >= cfg.cutlass_min_rows
+                && (cfg.cutlass_min_rows >= CUTLASS_MIN_ROWS
+                    || ctx.buffers.max_batch_tokens() >= 128)
+        }) {
             self.w4a4_rows_cutlass(input, rows, &cfg, sfbs, ctx, stream)?;
             return Ok(true);
         }
-        let W4a4Rows {
-            scales, gemv_m32, ..
-        } = cfg;
+        let Some(gemv_m32) = cfg.gemv_m32 else {
+            return Ok(false);
+        };
+        let scales = cfg.scales;
         let gpu: &dyn GpuBackend = ctx.gpu;
         let w = &self.weights;
         let (m, h, inter) = (rows as u32, ctx.config.hidden_size as u32, self.inter(ctx));
