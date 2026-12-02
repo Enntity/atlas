@@ -261,11 +261,13 @@ impl TransformerModel {
         // slots are baked into `graph_key`. Only `ATLAS_DFLASH_CAPTURE_TRACE=1`
         // (blocking per-layer D2H) vetoes capture, and drain-tail graph borrow
         // stays off for DFlash so ghost rows never touch unowned save regions.
+        let dflash_trace =
+            dflash_save_slots.is_some() && super::verify_e2::dflash_capture_trace_enabled();
         let graphs_on = super::verify_e2::verify_graphs_enabled()
             && !k4_diag
             && !layer_veto
             && !time_layers
-            && !(dflash_save_slots.is_some() && super::verify_e2::dflash_capture_trace_enabled());
+            && !dflash_trace;
         let graph_key = if graphs_on {
             self.verify_batched_graph_key(
                 &*seqs,
