@@ -212,17 +212,37 @@ pub(crate) fn lever_from(requested: bool, model_type: &str, c: Conflicts) -> Res
     Ok(true)
 }
 
+/// Opt-out of wide batched exactness (`ATLAS_EXACT_BATCH=0`): keeps
+/// single-sequence decode and verify (`1..=16` rows) bit-exact on
+/// `skinny_mma`, while allowing wide multi-sequence batches (`>16` rows,
+/// e.g. C4/C8 DFlash verify) to take fast tile / CUTLASS W4A4 GEMMs instead
+/// of `skinny_w4a16_x8`. Read once.
+pub(crate) fn batch_opt_out() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("ATLAS_EXACT_BATCH").ok().as_deref() == Some("0"))
+}
+
 /// Both switches the batch lever needs are set (`ATLAS_EXACT_VERIFY=1`,
-/// `ATLAS_SKINNY_MMA=1`): load-time sites that run before the model's levers
-/// exist (the head's wide BF16 tiers) ask this.
+/// `ATLAS_SKINNY_MMA=1`, and not `ATLAS_EXACT_BATCH=0`): load-time sites that
+/// run before the model's levers exist (the head's wide BF16 tiers) ask this.
 pub(crate) fn batch_requested() -> bool {
-    requested() && crate::layers::ops::skinny_mma::requested()
+    requested() && crate::layers::ops::skinny_mma::requested() && !batch_opt_out()
 }
 
 /// The model's batch lever (`ModelLevers::dense_batch_exact`): the dense
 /// exact verify with the skinny kernels active, whose rows are invariant to
 /// the launch's row count at any width the batch lever serves.
 pub(crate) fn batch_lever(levers: &ModelLevers) -> bool {
+    if batch_opt_out() {
+        if levers.dense_exact_verify() {
+            tracing::info!(
+                "exact batching OFF (ATLAS_EXACT_BATCH=0): single-sequence decode/verify \
+                 (1..={DFLASH_MAX_ROWS} rows) stays bit-exact on skinny_mma; wide batches \
+                 (>{DFLASH_MAX_ROWS} rows) use fast tile/CUTLASS GEMMs"
+            );
+        }
+        return false;
+    }
     batch_lever_from(
         levers.dense_exact_verify(),
         crate::layers::ops::skinny_mma::requested(),
