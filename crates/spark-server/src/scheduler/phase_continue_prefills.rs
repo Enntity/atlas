@@ -300,12 +300,13 @@ pub(super) fn continue_in_progress_prefills(
     // path does NOT keep decode flowing, so with 2+ concurrent prefills the
     // fused step never fired (burst-TBT A/B showed Mixed forward = 0 and no TBT
     // improvement). The non-head prefill streams advance on subsequent ticks.
+    let srpt_serial_mixed = sched.levers.prefill_srpt && !varlen_batch;
     let can_batch_mixed = !always_mixed
         && !q12_dispatch_disabled
         && !any_collecting
         && !hc_serial
         && !any_queued_first
-        && !(sched.levers.prefill_srpt && !varlen_batch)
+        && !srpt_serial_mixed
         && prefilling.len() >= 2
         && !active.is_empty()
         && !single_active_with_spec
