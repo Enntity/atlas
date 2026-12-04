@@ -45,11 +45,16 @@ pub(super) fn i64_host(store: &WeightStore, name: &str, gpu: &dyn GpuBackend) ->
         .collect())
 }
 
-/// A one-element BF16 or F32 tensor, read back to the host as f32.
+/// A one-element BF16 or FP32 tensor, read back to the host as f32.
 ///
-/// The FP8 n-gram table's dequant scale is stored as `shape: [1]` BF16 on
-/// Flash-Next or `shape: [1]` F32 on Qwen4-35B-A3B-NVFP4.
-pub(super) fn bf16_scalar(store: &WeightStore, name: &str, gpu: &dyn GpuBackend) -> Result<f32> {
+/// The FP8 n-gram table's dequant scale is stored this way — `shape: [1]`,
+/// dtype BF16 (Flash-Next) or FP32 (Qwen4-35B-A3B-NVFP4) — rather than as a
+/// per-row scale file.
+pub(super) fn bf16_or_f32_scalar(
+    store: &WeightStore,
+    name: &str,
+    gpu: &dyn GpuBackend,
+) -> Result<f32> {
     let t = store.get(name).with_context(|| format!("PLE: {name}"))?;
     anyhow::ensure!(
         t.num_elements() == 1,
@@ -70,8 +75,8 @@ pub(super) fn bf16_scalar(store: &WeightStore, name: &str, gpu: &dyn GpuBackend)
             f32::from_le_bytes(raw)
         }
         other => anyhow::bail!(
-            "PLE: {name} is {other:?} {:?}, expected BF16 or FP32",
-            t.shape
+            "PLE: {name} is {other:?} {:?}, expected BF16 or FP32 — refusing to read scalar scale off it",
+            t.shape,
         ),
     };
     anyhow::ensure!(
@@ -163,5 +168,43 @@ mod tests {
             err.contains("BF16") && err.contains("Int64") && err.contains(name),
             "unexpected message: {err}"
         );
+    }
+
+    #[test]
+    fn bf16_or_f32_scalar_reads_bf16_and_f32() {
+        let name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
+        let (store_bf16, gpu_bf16) = store(name, &[1], WeightDtype::BF16);
+        gpu_bf16
+            .copy_h2d(&0x3f80u16.to_le_bytes(), store_bf16.get(name).unwrap().ptr)
+            .unwrap();
+        assert_eq!(
+            bf16_or_f32_scalar(&store_bf16, name, &gpu_bf16).unwrap(),
+            1.0
+        );
+
+        let (store_f32, gpu_f32) = store(name, &[1], WeightDtype::FP32);
+        gpu_f32
+            .copy_h2d(&0.25f32.to_le_bytes(), store_f32.get(name).unwrap().ptr)
+            .unwrap();
+        assert_eq!(
+            bf16_or_f32_scalar(&store_f32, name, &gpu_f32).unwrap(),
+            0.25
+        );
+    }
+
+    #[test]
+    fn bf16_or_f32_scalar_rejects_other_dtypes_and_bad_shapes() {
+        let name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
+        let (store_i64, gpu_i64) = store(name, &[1], WeightDtype::Int64);
+        let err = bf16_or_f32_scalar(&store_i64, name, &gpu_i64)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Int64"), "unexpected message: {err}");
+
+        let (store_bad_shape, gpu_bad_shape) = store(name, &[2], WeightDtype::FP32);
+        let err = bf16_or_f32_scalar(&store_bad_shape, name, &gpu_bad_shape)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("2 elements"), "unexpected message: {err}");
     }
 }

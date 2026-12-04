@@ -563,12 +563,14 @@ impl TransformerModel {
             // qwen4_exp piecewise graphs (`model::decode_pieces`): over a
             // parallel communicator the whole-step graph above is off, so the
             // GDN runs (and on an all-inert step the attention layers too)
-            // replay per slot/row vector. DFlash's owner-slot captures stay
-            // eager, as for the whole-step graph.
-            let piece_key = if dflash_save_slots.is_none()
-                && self.decode_pieces_admitted(capture, &kv_cache, &ctx)
-            {
-                self.verify_batched_graph_key(&*seqs, ks, wy_tables_base.is_null(), None)
+            // replay per slot/row/save-slot vector.
+            let piece_key = if self.decode_pieces_admitted(capture, &kv_cache, &ctx) {
+                self.verify_batched_graph_key(
+                    &*seqs,
+                    ks,
+                    wy_tables_base.is_null(),
+                    dflash_save_slots.as_deref(),
+                )
             } else {
                 None
             };
@@ -589,6 +591,8 @@ impl TransformerModel {
                         wide,
                         key,
                         ks,
+                        &off,
+                        dflash_save_slots.as_deref(),
                         &row_owner,
                         seqs,
                         &mut kv_cache,

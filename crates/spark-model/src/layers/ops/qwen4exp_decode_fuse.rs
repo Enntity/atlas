@@ -220,10 +220,11 @@ pub(super) fn gdn_geometry_fits(
     d_conv: u32,
     ba_k: u32,
 ) -> bool {
+    let repeat_ok = nv == GDN_REPEAT * nk || (!cfg!(atlas_hip) && nv == 2 * nk);
     kd == GDN_D
         && vd == GDN_D
         && nk != 0
-        && nv == GDN_REPEAT * nk
+        && repeat_ok
         && d_conv == GDN_DCONV
         && ba_k.is_multiple_of(8)
 }

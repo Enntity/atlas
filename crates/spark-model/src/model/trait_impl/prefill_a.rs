@@ -417,6 +417,11 @@ impl TransformerModel {
         // ATLAS_LAYER_H_PREFILL: per-layer hidden sums, eager path only.
         let probe_hp = std::env::var("ATLAS_LAYER_H_PREFILL").as_deref() == Ok("1");
         for (i, layer) in self.layers.iter().enumerate() {
+            let _no_defer = self
+                .config
+                .dflash_capture_layers
+                .contains(&i)
+                .then(crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new);
             layer
                 .prefill(
                     hidden,

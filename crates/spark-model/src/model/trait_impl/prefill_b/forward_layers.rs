@@ -310,9 +310,9 @@ impl TransformerModel {
                 sp_scope = Some(crate::layers::glm_sp::enter(p.sp));
                 sp = Some(p.sp);
             }
-            let _no_defer = qsp
-                .filter(|p| p.active && i + 1 == p.first_layer)
-                .map(|_| crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new());
+            let _no_defer = (qsp.is_some_and(|p| p.active && i + 1 == p.first_layer)
+                || self.config.dflash_capture_layers.contains(&i))
+            .then(crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new);
             let det_out = sp.map_or((0, proc_count), |sp| (sp.row0, sp.rows));
             let t_pf = host_timing.then(std::time::Instant::now);
             let lt0 = if profile_now {

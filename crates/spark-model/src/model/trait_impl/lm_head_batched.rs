@@ -125,18 +125,37 @@ impl TransformerModel {
             return Ok(logits);
         }
         if let Some(ref fp8) = self.lm_head_fp8 {
-            for i in 0..padded_n {
-                ops::dense_gemv_fp8w(
-                    self.gpu.as_ref(),
-                    self.dense_gemv_fp8w_kernel,
-                    normed.offset(i * h * bf16),
-                    fp8,
-                    logits.offset(i * v * bf16),
-                    v as u32,
-                    h as u32,
-                    stream,
-                )?;
+            if !self.qwen4exp_wide_rows.try_fp8_m32(
+                self.gpu.as_ref(),
+                normed,
+                fp8,
+                logits,
+                (padded_n as u32, v as u32, h as u32),
+                stream,
+            )? {
+                for i in 0..padded_n {
+                    ops::dense_gemv_fp8w(
+                        self.gpu.as_ref(),
+                        self.dense_gemv_fp8w_kernel,
+                        normed.offset(i * h * bf16),
+                        fp8,
+                        logits.offset(i * v * bf16),
+                        v as u32,
+                        h as u32,
+                        stream,
+                    )?;
+                }
             }
+        } else if self.lm_head_nvfp4.is_none()
+            && self.qwen4exp_wide_rows.try_bf16_m32(
+                self.gpu.as_ref(),
+                normed,
+                &self.lm_head_weight,
+                logits,
+                (padded_n as u32, v as u32, h as u32, v as u32),
+                stream,
+            )?
+        {
         } else if let Some(ref nvfp4) = self.lm_head_nvfp4 {
             // The batch4/8/16 GEMV tiers are byte-identical to M independent
             // scalar GEMVs and therefore own every admitted decode width through

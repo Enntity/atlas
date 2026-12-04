@@ -22,6 +22,13 @@ type Ptrs = (DevicePtr, DevicePtr, DevicePtr);
 const CTAS_PER_SM: u32 = 2;
 
 impl Qwen4ExpMoeRows {
+    /// Shapes the target-compiled `qwen4_exp` MoE kernels (`C8_H`/`C8_I`,
+    /// `QU_INTER`, `qwen4exp_moe_tcp`) are built for: `(2560, 640)` on
+    /// `qwen3.8-flash-next`, plus `(2048, 512)` on GB10 `qwen4-35b-a3b`.
+    pub fn shape_fits(h: u32, inter: u32) -> bool {
+        (h == 2560 && inter == 640) || (!cfg!(atlas_hip) && h == 2048 && inter == 512)
+    }
+
     /// v3's (plan, fused) handles and its grid width, 2 CTAs a SM.
     pub(super) fn tc3_kernels(gpu: &dyn GpuBackend, nc: bool) -> (KernelHandle, KernelHandle, u32) {
         let fused = try_kernel(

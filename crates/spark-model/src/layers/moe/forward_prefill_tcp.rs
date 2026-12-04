@@ -53,7 +53,7 @@ impl MoeLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<bool> {
-        if h != 2560 || inter != 640 {
+        if !ops::Qwen4ExpMoeRows::shape_fits(h, inter) {
             return Ok(false);
         }
         let gpu = ctx.gpu;
@@ -133,8 +133,7 @@ impl MoeLayer {
     ) -> Result<bool> {
         let sh = &self.weights.shared_expert;
         if !crate::layers::ops::qwen4exp_rowinv::decode_active()
-            || h != 2560
-            || inter != 640
+            || !ops::Qwen4ExpMoeRows::shape_fits(h, inter)
             || n == 0
             || sh.gate_proj.weight.0 == 0
             || self.lora.is_some()

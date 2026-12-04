@@ -289,14 +289,13 @@ impl TransformerModel {
         let n_capture = self.dflash_capture_layers.len();
         let acc_base = dstate.ctx_hidden_acc;
         let acc_rows = dstate.ctx_acc_rows;
-        let src_base = self.buffers.hidden_states();
         // First-append policy is shared by every target, independently of
         // the compacted/carry window's retention policy below.
         if let Some(own_row) = dstate.own_row
             && let Some(row) = crate::layers::dflash_head::own_capture_row(proc_count, 0)
         {
             self.dflash_capture_rows(
-                row,
+                row_base + row,
                 1,
                 own_row.offset(slot_idx * h * bf16),
                 n_capture * h * bf16,
@@ -356,15 +355,7 @@ impl TransformerModel {
             let row_bytes = h * bf16;
             let dst_stride = n_capture * row_bytes;
             let dst = acc_base.offset(plan.first_row * dst_stride + slot_idx * row_bytes);
-            self.gpu.copy_d2d_2d_async(
-                src_base.offset(plan.skip * row_bytes),
-                row_bytes,
-                dst,
-                dst_stride,
-                row_bytes,
-                cap_rows,
-                stream,
-            )?;
+            self.dflash_capture_rows(row_base + plan.skip, cap_rows, dst, dst_stride, stream)?;
         }
         Ok(())
     }

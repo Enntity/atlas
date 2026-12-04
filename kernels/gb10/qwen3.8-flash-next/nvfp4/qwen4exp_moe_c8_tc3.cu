@@ -45,8 +45,10 @@
 #define TC3_RMAX 64u
 #define TC3_WS_DONE (C8_WS_ROWS + C8_SLOTS_MAX)
 #define TC3_UMAX 529u  // 512 experts + 1 shared + splits of > 64 entries
-#define TC3_G 80u      // G items a unit: 640 / 8
-#define TC3_D 40u      // D items a unit: 2560 / 64
+#define TC3_SB (C8_H / 512u)  // super-blocks per K-quarter (5 for H=2560, 4 for H=2048)
+#define TC3_G (C8_I / 8u)     // G items a unit: 80 for I=640, 64 for I=512
+#define TC3_D (C8_H / 64u)    // D items a unit: 40 for H=2560, 32 for H=2048
+static_assert(C8_H == 4u * C8_I && (C8_I % 128u) == 0u, "C8_H = 4 * C8_I, super-block aligned");
 // The shared unit takes bucket `rows` among the local 1..TC3_RMAX.
 static_assert(C8_ROWS_MAX <= TC3_RMAX, "shared unit bucket");
 
@@ -124,11 +126,11 @@ extern "C" __global__ void __launch_bounds__(1024) qwen4exp_moe_c8_tc3_plan(
     for (unsigned i = threadIdx.x; i < TC3_UMAX; i += blockDim.x) ws[TC3_WS_DONE + i] = 0;
 }
 
-// A warp's weights for one item: 5 super-blocks of its n8 tile, 16 bytes and
-// a scale pair a lane each (qwen4exp_moe_tc.cuh's tc_tile layout).
+// A warp's weights for one item: TC3_SB super-blocks of its n8 tile, 16 bytes
+// and a scale pair a lane each (qwen4exp_moe_tc.cuh's tc_tile layout).
 struct Tc3Frag {
-    uint4 w[5];
-    unsigned short e[5];
+    uint4 w[TC3_SB];
+    unsigned short e[TC3_SB];
 };
 
 struct Tc3Smem {
@@ -141,18 +143,18 @@ struct Tc3Smem {
 
 __device__ __forceinline__ void tc3_load(Tc3Frag& f, const unsigned char* b, const unsigned char* s) {
 #pragma unroll
-    for (unsigned sb = 0; sb < 5; sb++) {
+    for (unsigned sb = 0; sb < TC3_SB; sb++) {
         f.w[sb] = __ldcs((const uint4*)(b + 64 * sb));
         f.e[sb] = __ldcs((const unsigned short*)(s + 8 * sb));
     }
 }
 
-// The item's chain for one m16 tile: super-blocks [0, 5) of the warp's
+// The item's chain for one m16 tile: super-blocks [0, TC3_SB) of the warp's
 // fragment at real k = k0 + 128 sb + 32 t + 8 j (act gives the A pairs).
 template <typename Act>
 __device__ __forceinline__ void tc3_chain(const Tc3Frag& f, unsigned k0, unsigned t, float (&acc)[4], Act&& act) {
 #pragma unroll
-    for (unsigned sb = 0; sb < 5; sb++) {
+    for (unsigned sb = 0; sb < TC3_SB; sb++) {
         const unsigned q[4] = {f.w[sb].x, f.w[sb].y, f.w[sb].z, f.w[sb].w};
 #pragma unroll
         for (unsigned j = 0; j < 4; j++) {
@@ -243,8 +245,8 @@ __device__ __forceinline__ void tc3_body(TC3_ARGS) {
     const auto fetch = [&](const Tc3Item& it, Tc3Frag& f) {
         if (it.kind == 1) {
             const unsigned n = 8 * it.x + g;
-            tc3_load(f, wp(it.u, 2 * proj) + (size_t)n * (C8_H / 2) + 16 * t + 64 * 5 * kq,
-                     wp(it.u, 2 * proj + 1) + (size_t)n * (C8_H / 16) + 2 * t + 8 * 5 * kq);
+            tc3_load(f, wp(it.u, 2 * proj) + (size_t)n * (C8_H / 2) + 16 * t + 64 * TC3_SB * kq,
+                     wp(it.u, 2 * proj + 1) + (size_t)n * (C8_H / 16) + 2 * t + 8 * TC3_SB * kq);
         } else if (it.kind == 2) {
             const unsigned n = 64 * it.x + 8 * warp + g;
             tc3_load(f, wp(it.u, 4) + (size_t)n * (C8_I / 2) + 16 * t, wp(it.u, 5) + (size_t)n * (C8_I / 16) + 2 * t);

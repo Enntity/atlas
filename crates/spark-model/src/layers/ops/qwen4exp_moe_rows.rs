@@ -373,7 +373,7 @@ impl Qwen4ExpMoeRows {
         stream: u64,
     ) -> Result<()> {
         ensure!(
-            n.is_multiple_of(QWEN4EXP_MOE_ROWS_SD_TILE) && k == QWEN4EXP_MOE_ROWS_SD_INTER,
+            n.is_multiple_of(QWEN4EXP_MOE_ROWS_SD_TILE) && Self::shape_fits(n, k),
             "qwen4exp MoE rows silu/down: n {n}, k {k}"
         );
         // A grid row per QU_RMAX rows of the shared expert, then one per entry
@@ -432,8 +432,7 @@ impl Qwen4ExpMoeRows {
         ensure!(
             (1..=QWEN4EXP_MOE_UNITS_MAX_ROWS as u32).contains(&rows)
                 && rows * top_k <= QWEN4EXP_MOE_ROWS_MAX_SLOTS as u32
-                && inter == QWEN4EXP_MOE_ROWS_SD_INTER
-                && h == 2560
+                && Self::shape_fits(h, inter)
                 && output.0 != 0
                 && sh_down_out.0 != 0,
             "qwen4exp MoE units: rows {rows}, top_k {top_k}, inter {inter}, h {h}"

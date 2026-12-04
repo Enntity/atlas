@@ -66,6 +66,7 @@ pub(super) const PDL_TARGETS: &[PdlTarget] = &[
             kernels: QWEN4EXP_PDL_KERNELS,
         }],
     },
+    QWEN4_35B_PDL_TARGET,
     PdlTarget {
         model: "ricursive-ripple-65b",
         switches: &[PdlSwitch {
@@ -492,3 +493,7 @@ mod tests;
 #[path = "pdl_inkling2.rs"]
 mod inkling2;
 use inkling2::INKLING2_PDL_KERNELS;
+
+#[path = "pdl_qwen4_35b.rs"]
+mod qwen4_35b;
+use qwen4_35b::QWEN4_35B_PDL_TARGET;
