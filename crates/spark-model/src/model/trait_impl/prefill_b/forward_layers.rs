@@ -319,7 +319,7 @@ impl TransformerModel {
                 sp = Some(p.sp);
             }
             let dflash_needs_no_defer = self.config.dflash_capture_layers.contains(&i)
-                && (sp.is_some() || !pending_dflash_cap);
+                && (sp.is_some() || !pending_dflash_cap || self.qwen4_dflash_use_next_pre());
             let _no_defer = (qsp.is_some_and(|p| p.active && i + 1 == p.first_layer)
                 || dflash_needs_no_defer)
                 .then(crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new);

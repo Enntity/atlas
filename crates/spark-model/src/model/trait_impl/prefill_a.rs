@@ -418,6 +418,7 @@ impl TransformerModel {
         let probe_hp = std::env::var("ATLAS_LAYER_H_PREFILL").as_deref() == Ok("1");
         let hc_elem = crate::layers::ops::hc_elem_bytes(&self.config.model_type);
         let pending_dflash_cap = hc_elem == 4
+            && !self.qwen4_dflash_use_next_pre()
             && self
                 .gpu
                 .ships_kernel("hc_post_stage_inject", "hc_contract_strided_pending");
