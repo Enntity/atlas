@@ -621,6 +621,13 @@ impl Model for TransformerModel {
         if let Some(depth) = self.levers.qwen4exp_mtp_depth {
             return Some(depth);
         }
+        // DFlash on qwen4_exp (e.g. Qwen4-35B-A3B with γ=8 -> 7 drafts) uses
+        // the width-generic K=γ verify rather than Flash-Next's 1-draft native
+        // MTP optimum. Bound by PLE's snapshot ring (VERIFY_SNAP_SLOTS - 2 = 7
+        // drafts, K = 8 verify rows) so rollback always has per-row snapshots.
+        if self.dflash_drafter() && self.config.model_type == "qwen4_exp" {
+            return Some(crate::layers::ple::VERIFY_SNAP_SLOTS - 2);
+        }
         let layers = self
             .layers
             .iter()
