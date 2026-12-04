@@ -15,7 +15,7 @@ fn small_rows() -> RowBytes {
 fn widths_admit_up_to_eight_owners_within_the_row_budget() {
     assert_eq!(
         (K3_ROWS, MAX_OWNER_ROWS, MAX_OWNERS, MAX_ROWS),
-        (3, 8, 8, 64)
+        (3, 16, 8, 64)
     );
     for owners in 1..=MAX_OWNERS {
         for rows in 2..=MAX_OWNER_ROWS {
@@ -29,17 +29,27 @@ fn widths_admit_up_to_eight_owners_within_the_row_budget() {
             assert!(!width_supported(owners, rows), "{owners}x{rows}");
         }
     }
-    for (owners, rows) in [(8, 4), (6, 5), (5, 6), (4, 8), (1, 8), (8, 8), (5, 7)] {
+    for (owners, rows) in [
+        (8, 4),
+        (6, 5),
+        (5, 6),
+        (4, 8),
+        (4, 16),
+        (1, 16),
+        (8, 8),
+        (5, 7),
+    ] {
         assert!(width_supported(owners, rows), "{owners}x{rows}");
     }
     for (owners, rows) in [(8, 9), (0, K3_ROWS), (MAX_OWNERS + 1, 2)] {
         assert!(!width_supported(owners, rows), "{owners}x{rows}");
     }
-    // The pair and the chain admit up to 64 rows (8x8), matching the buffers.
+    // The pair and the chain admit up to 64 rows (8x8 or 4x16), matching the buffers.
     assert_eq!(ROW_BUDGET, 64);
     assert_eq!(max_rows_per_owner(8, ROW_BUDGET), 8);
     assert_eq!(max_rows_per_owner(8, MAX_ROWS), 8);
-    assert_eq!(max_rows_per_owner(3, ROW_BUDGET), 8);
+    assert_eq!(max_rows_per_owner(4, ROW_BUDGET), 16);
+    assert_eq!(max_rows_per_owner(3, ROW_BUDGET), 16);
     assert_eq!(max_rows_per_owner(9, ROW_BUDGET), 0);
 }
 

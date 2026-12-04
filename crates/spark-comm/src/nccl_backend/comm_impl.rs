@@ -268,7 +268,13 @@ impl CommBackend for NcclBackend {
             || self.try_chain_sum(ptr, bytes, stream)?)
     }
 
-    fn all_reduce_mixed_async(&self, ptr: u64, bf16: usize, total: usize, stream: u64) -> Result<bool> {
+    fn all_reduce_mixed_async(
+        &self,
+        ptr: u64,
+        bf16: usize,
+        total: usize,
+        stream: u64,
+    ) -> Result<bool> {
         Ok(self.try_oneshot_mixed(ptr, bf16, total, stream)?
             || self.try_chain_sum_mixed(ptr, bf16, total, stream)?)
     }

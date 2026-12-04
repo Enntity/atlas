@@ -131,7 +131,12 @@ fn tp4_layout_uses_sixteen_heads_without_shrinking_shared_metadata() {
 
 #[test]
 fn direct_fp8g128_plan_scales_to_one_million_context_on_tp2_and_tp4() {
-    for (seq_start, blocks) in [(28672, 2048), (65536, 4352), (524288, 33024), (1_044_480, 65536)] {
+    for (seq_start, blocks) in [
+        (28672, 2048),
+        (65536, 4352),
+        (524288, 33024),
+        (1_044_480, 65536),
+    ] {
         assert_eq!(
             admit_fp8g128(4096, seq_start, false, false, false),
             Some(seq_start + 4096)
@@ -139,13 +144,34 @@ fn direct_fp8g128_plan_scales_to_one_million_context_on_tp2_and_tp4() {
         for heads in [32usize, 16] {
             let meta = Fp8Metadata::new(4096, heads).unwrap();
             let spans = [
-                Span { ptr: 0x100000000, bytes: 4096 * heads * 512 * 2 },
-                Span { ptr: 0x200000000, bytes: blocks * FP8G128_BLOCK_BYTES },
-                Span { ptr: 0x300000000, bytes: 4096 * 2051 * 4 },
-                Span { ptr: 0x400000000, bytes: blocks * 4 },
-                Span { ptr: 0x500000000, bytes: 4096 * heads * 576 * 2 },
-                Span { ptr: 0x600000000, bytes: meta.bytes },
-                Span { ptr: 0x700000000, bytes: 4096 * heads * 512 * 2 },
+                Span {
+                    ptr: 0x100000000,
+                    bytes: 4096 * heads * 512 * 2,
+                },
+                Span {
+                    ptr: 0x200000000,
+                    bytes: blocks * FP8G128_BLOCK_BYTES,
+                },
+                Span {
+                    ptr: 0x300000000,
+                    bytes: 4096 * 2051 * 4,
+                },
+                Span {
+                    ptr: 0x400000000,
+                    bytes: blocks * 4,
+                },
+                Span {
+                    ptr: 0x500000000,
+                    bytes: 4096 * heads * 576 * 2,
+                },
+                Span {
+                    ptr: 0x600000000,
+                    bytes: meta.bytes,
+                },
+                Span {
+                    ptr: 0x700000000,
+                    bytes: 4096 * heads * 512 * 2,
+                },
             ];
             let plan = Fp8Plan::new(4096, seq_start, blocks, blocks, heads, spans, 7).unwrap();
             assert_eq!(plan.operands.heads, heads as u32);

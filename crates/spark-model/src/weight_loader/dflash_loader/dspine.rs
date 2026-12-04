@@ -69,6 +69,76 @@ fn version_one(store: &WeightStore, gpu: &dyn GpuBackend, name: &str) -> Result<
     Ok(())
 }
 
+/// The boolean scalar `name` (`transfer_ready`) must read true (1).
+fn transfer_ready_true(store: &WeightStore, gpu: &dyn GpuBackend, name: &str) -> Result<()> {
+    let t = store
+        .get(name)
+        .with_context(|| format!("DSpine2: missing {name}"))?;
+    anyhow::ensure!(
+        t.dtype == WeightDtype::UInt8 && t.num_elements() == 1,
+        "DSpine2: {name} is {:?} {:?}, expected BOOL/U8 scalar",
+        t.dtype,
+        t.shape
+    );
+    let mut b = [0u8; 1];
+    gpu.copy_d2h(t.ptr, &mut b)?;
+    anyhow::ensure!(
+        b[0] != 0,
+        "DSpine2: {name} is false (uninitialized transfer space)"
+    );
+    Ok(())
+}
+
+/// Load a SpecForge `AdjacentInjection` bridge (`injection.*` + `transfer_codes`).
+fn load_adjacent_injection(
+    store: &WeightStore,
+    spec: DspineSpec,
+    l: usize,
+    h: usize,
+    v: usize,
+    prefix: &str,
+    gpu: &dyn GpuBackend,
+) -> Result<DspineBridgeWeights> {
+    let (c, r) = (spec.code_size, spec.rank);
+    transfer_ready_true(store, gpu, &format!("{prefix}transfer_ready"))?;
+    let codebook = tensor(store, &format!("{prefix}transfer_codes"), &[v, c])?.ptr;
+    let inj = |n: &str| format!("{prefix}injection.{n}");
+    let read: Vec<DevicePtr> = (0..l)
+        .map(|i| Ok(tensor(store, &inj(&format!("readouts.{i}.weight")), &[c, h])?.ptr))
+        .collect::<Result<_>>()?;
+    let write: Vec<DevicePtr> = (0..l)
+        .map(|i| Ok(tensor(store, &inj(&format!("writes.{i}.weight")), &[h, r])?.ptr))
+        .collect::<Result<_>>()?;
+    let rc = r * c * 2;
+    let packed = gpu.alloc(3 * rc)?;
+    let stream = gpu.default_stream();
+    for (i, name) in [
+        "receiver_gate.weight",
+        "predecessor_gate.weight",
+        "message.weight",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let src = tensor(store, &inj(name), &[r, c])?.ptr;
+        gpu.copy_d2d_async(src, packed.offset(i * rc), rc, stream)?;
+    }
+    gpu.synchronize(stream)?;
+    let gate_bias = tensor(store, &inj("bias"), &[r])?.ptr;
+    tracing::info!(
+        "DSpine2 AdjacentInjection loaded: {l} layers, transfer_rank {c}, message_size {r}, top-{} serial table",
+        spec.head_topk
+    );
+    Ok(DspineBridgeWeights {
+        spec,
+        codebook: DenseWeight { weight: codebook },
+        read,
+        write,
+        packed,
+        gate_bias: DenseWeight { weight: gate_bias },
+    })
+}
+
 /// Load the bridge when `config` declares one (`Ok(None)` otherwise).
 pub fn load_dspine_bridge(
     store: &WeightStore,
@@ -86,6 +156,9 @@ pub fn load_dspine_bridge(
     );
     let (c, r) = (spec.code_size, spec.rank);
     anyhow::ensure!(l >= 1, "DSpine: drafter has no layers");
+    if spec.raw_read {
+        return load_adjacent_injection(store, spec, l, h, v, prefix, gpu).map(Some);
+    }
     let b = |n: &str| format!("{prefix}selected_prefix_bridge.{n}");
     for name in [
         b("independent_write_version"),

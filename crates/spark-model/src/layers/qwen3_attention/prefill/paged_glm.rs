@@ -246,7 +246,13 @@ impl Qwen3AttentionLayer {
             step(&mut prof, "attn.index")?;
             // Direct fp8_g128 native reads the FP8 cache/view directly (no BF16 view).
             let native_fp8 = self.kv_dtype == KvCacheDtype::Fp8G128
-                && ops::glm_sparse_native_fp8g128_admits(&octx, on, o.seq_len_start, false, stream)?;
+                && ops::glm_sparse_native_fp8g128_admits(
+                    &octx,
+                    on,
+                    o.seq_len_start,
+                    false,
+                    stream,
+                )?;
             let sparse_view = !native_fp8
                 && ops::glm_sparse_owner_needs_view(&ctx.config.model_type, on, || {
                     ops::glm_sparse_native_admits(&octx, on, o.seq_len_start, false, stream)
@@ -340,21 +346,37 @@ impl Qwen3AttentionLayer {
                         let bb = kv_cache.block_stride_bytes_for_layer(self.attn_layer_idx);
                         match kv_cache.latent_shard() {
                             Some(s) => (s.spec.view_blocks, s.spec.view_blocks, bb),
-                            None => (kv_cache.num_blocks(), o.meta.max_blocks_per_seq as usize, bb),
+                            None => (
+                                kv_cache.num_blocks(),
+                                o.meta.max_blocks_per_seq as usize,
+                                bb,
+                            ),
                         }
                     }
                 };
                 let native = if cache_dtype == KvCacheDtype::Fp8G128 {
                     ops::try_glm_sparse_native_fp8g128(
-                        &octx, &sparse_args, o.seq_len_start,
-                        physical_blocks, table_blocks, block_bytes, false, stream,
+                        &octx,
+                        &sparse_args,
+                        o.seq_len_start,
+                        physical_blocks,
+                        table_blocks,
+                        block_bytes,
+                        false,
+                        stream,
                     )?
                 } else {
                     cache_dtype == KvCacheDtype::Bf16
                         && (view.is_some() || kv_cache.latent_shard().is_none())
                         && ops::try_glm_sparse_native(
-                            &octx, &sparse_args, o.seq_len_start,
-                            physical_blocks, table_blocks, block_bytes, false, stream,
+                            &octx,
+                            &sparse_args,
+                            o.seq_len_start,
+                            physical_blocks,
+                            table_blocks,
+                            block_bytes,
+                            false,
+                            stream,
                         )?
                 };
                 // Few-row owners (verify) split over the selected IDs; the MoE

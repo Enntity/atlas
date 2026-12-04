@@ -144,7 +144,8 @@ fn send_and_run(
             seq.ep_prompt_sent = prompt.len();
         }
     }
-    let step = model.prefill_chunk_slice(prompt, seq, start, end - start, is_last, stream, layers)?;
+    let step =
+        model.prefill_chunk_slice(prompt, seq, start, end - start, is_last, stream, layers)?;
     if is_last && matches!(step, ChunkStep::Done(_)) {
         seq.ep_prompt_sent = 0;
     }

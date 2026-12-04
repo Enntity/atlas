@@ -75,29 +75,30 @@ impl BlockDiffusionDraftHead {
             .layers
             .get(layer_idx)
             .ok_or_else(|| anyhow::anyhow!("DFlash batched layer {layer_idx} is missing"))?;
-        let hidden = u32::try_from(self.hidden_size)
-            .map_err(|_| anyhow::anyhow!("DFlash hidden width exceeds u32"))?;
-        let q_dim = u32::try_from(self.num_q_heads * self.head_dim)
-            .map_err(|_| anyhow::anyhow!("DFlash q width exceeds u32"))?;
-        let kv_dim = u32::try_from(self.num_kv_heads * self.head_dim)
-            .map_err(|_| anyhow::anyhow!("DFlash KV width exceeds u32"))?;
-        let intermediate = u32::try_from(self.intermediate_size)
-            .map_err(|_| anyhow::anyhow!("DFlash MLP width exceeds u32"))?;
+        let to_u32 = |v: usize, label: &str| {
+            u32::try_from(v).map_err(|_| anyhow::anyhow!("DFlash {label} width exceeds u32"))
+        };
+        let hidden = to_u32(self.hidden_size, "hidden")?;
+        let q_dim = to_u32(self.num_q_heads * self.head_dim, "q")?;
+        let kv_dim = to_u32(self.num_kv_heads * self.head_dim, "KV")?;
+        let intermediate = to_u32(self.intermediate_size, "MLP")?;
         let hidden_elements = batch_rows
             .checked_mul(hidden)
             .ok_or_else(|| anyhow::anyhow!("DFlash batch hidden elements overflow"))?;
         let mlp_elements = batch_rows
             .checked_mul(intermediate)
             .ok_or_else(|| anyhow::anyhow!("DFlash batch MLP elements overflow"))?;
-        let dims = BatchDims {
-            hidden,
-            q_dim,
-            kv_dim,
-            intermediate,
-            hidden_elements,
-            mlp_elements,
-        };
-        Ok((layer, dims))
+        Ok((
+            layer,
+            BatchDims {
+                hidden,
+                q_dim,
+                kv_dim,
+                intermediate,
+                hidden_elements,
+                mlp_elements,
+            },
+        ))
     }
 
     /// Input norm through attention, leaving the attention rows in `batch_attn_out`.
@@ -148,45 +149,67 @@ impl BlockDiffusionDraftHead {
             }
         }
         if phases.project {
-            let mx = layer.mx.as_ref();
-            for (weight, fp8, nvfp4, mx, output, width) in [
-                (
+            let fused_qkv = if self.twins.nvfp4_tc
+                && let (Some(wq), Some(wk), Some(wv)) = (
+                    layer.q_proj_nvfp4.as_ref(),
+                    layer.k_proj_nvfp4.as_ref(),
+                    layer.v_proj_nvfp4.as_ref(),
+                ) {
+                crate::layers::ops::w4a16_gemv_tc_parts(
+                    ctx.gpu,
+                    self.batch_norm,
+                    &[
+                        (wq, self.batch_q, q_dim),
+                        (wk, self.batch_k, kv_dim),
+                        (wv, self.batch_v, kv_dim),
+                    ],
+                    batch_rows,
+                    hidden,
+                    stream,
+                )?
+            } else {
+                false
+            };
+            if !fused_qkv {
+                let proj = |w, f8, q4, mx, out, n| {
+                    self.run_staged_projection(
+                        batch_size,
+                        self.batch_norm,
+                        w,
+                        f8,
+                        q4,
+                        mx,
+                        out,
+                        n,
+                        hidden,
+                        ctx,
+                        stream,
+                    )
+                };
+                let mx_q = layer.mx.as_ref().map(|m| &m.q_proj);
+                proj(
                     &layer.q_proj,
                     &layer.q_proj_fp8,
                     &layer.q_proj_nvfp4,
-                    mx.map(|mx| &mx.q_proj),
+                    mx_q,
                     self.batch_q,
                     q_dim,
-                ),
-                (
+                )?;
+                proj(
                     &layer.k_proj,
                     &layer.k_proj_fp8,
                     &layer.k_proj_nvfp4,
                     None,
                     self.batch_k,
                     kv_dim,
-                ),
-                (
+                )?;
+                proj(
                     &layer.v_proj,
                     &layer.v_proj_fp8,
                     &layer.v_proj_nvfp4,
                     None,
                     self.batch_v,
                     kv_dim,
-                ),
-            ] {
-                self.run_staged_projection(
-                    batch_size,
-                    self.batch_norm,
-                    weight,
-                    fp8,
-                    nvfp4,
-                    mx,
-                    output,
-                    width,
-                    hidden,
-                    ctx,
-                    stream,
                 )?;
             }
         }
@@ -438,42 +461,36 @@ impl BlockDiffusionDraftHead {
 
     /// The MLP residual into `batch_query_embed`.
     pub(super) fn batched_residual(&self, layer_idx: usize, a: &BatchLayerArgs) -> Result<()> {
-        let BatchLayerArgs {
-            batch_size,
-            ctx,
-            stream,
-            ..
-        } = *a;
-        let (
-            layer,
-            BatchDims {
-                hidden,
-                hidden_elements,
-                ..
-            },
-        ) = self.batched_layer(layer_idx, a.batch_rows)?;
+        let (layer, d) = self.batched_layer(layer_idx, a.batch_rows)?;
         if let Some(ref conv) = layer.mlp_conv {
-            self.staged_conv_finish(conv, self.batch_mlp_down, batch_size, hidden, ctx, stream)?;
+            self.staged_conv_finish(
+                conv,
+                self.batch_mlp_down,
+                a.batch_size,
+                d.hidden,
+                a.ctx,
+                a.stream,
+            )?;
         }
-        crate::layers::ops::residual_add(
-            ctx.gpu,
-            self.kernels.residual_add,
-            self.batch_query_embed,
-            self.batch_mlp_down,
-            hidden_elements,
-            stream,
-        )?;
         match self.dspine.as_ref() {
-            Some(d) => self.dspine_bridge(
-                ctx.gpu,
+            Some(ds) => self.dspine_bridge(
+                a.ctx.gpu,
                 layer_idx,
                 self.batch_query_embed,
+                Some(self.batch_mlp_down),
                 a.batch_rows,
                 self.dspine_batch_blocks(),
-                &d.batch,
-                stream,
+                &ds.batch,
+                a.stream,
             ),
-            None => Ok(()),
+            None => crate::layers::ops::residual_add(
+                a.ctx.gpu,
+                self.kernels.residual_add,
+                self.batch_query_embed,
+                self.batch_mlp_down,
+                d.hidden_elements,
+                a.stream,
+            ),
         }
     }
 }

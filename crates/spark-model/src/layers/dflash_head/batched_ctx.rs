@@ -386,7 +386,8 @@ mod tests {
         // Generic DFlash (native_batch_authoritative = false) with ctx_q4 +
         // small_m_gemv enabled must still batch 2+ pending chunks into one
         // ctx_kv_project.
-        let offs = plan_batched_ctx_stage(&[3, 4, 2, 5], false, false, true, true, true, false, cap);
+        let offs =
+            plan_batched_ctx_stage(&[3, 4, 2, 5], false, false, true, true, true, false, cap);
         assert_eq!(offs, Some(vec![Some(0), Some(3), Some(7), Some(9)]));
         // Single pending chunk stays serial (C1 untouched).
         assert_eq!(

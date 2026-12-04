@@ -353,15 +353,31 @@ impl BlockDiffusionDraftHead {
                         stream,
                     )?;
                 } else if let Some(d) = self.dspine.as_ref() {
-                    self.dspine_tail(
-                        ctx.gpu,
-                        self.batch_logits,
-                        batch_rows,
-                        self.dspine_batch_blocks(),
-                        &d.batch,
-                        self.batch_tokens,
-                        stream,
-                    )?;
+                    if let Some((split, lists)) = batch_split
+                        .filter(|(split, _)| split.plan().topk)
+                        .and_then(|(split, _)| split.topk.as_ref().map(|t| (split, t)))
+                    {
+                        self.dspine_tail_split(
+                            ctx.gpu,
+                            lists,
+                            split.plan().ranks,
+                            batch_rows,
+                            self.dspine_batch_blocks(),
+                            &d.batch,
+                            self.batch_tokens,
+                            stream,
+                        )?;
+                    } else {
+                        self.dspine_tail(
+                            ctx.gpu,
+                            self.batch_logits,
+                            batch_rows,
+                            self.dspine_batch_blocks(),
+                            &d.batch,
+                            self.batch_tokens,
+                            stream,
+                        )?;
+                    }
                 } else {
                     self.run_batched_markov(batch_size, ctx, stream)?;
                 }

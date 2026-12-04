@@ -31,7 +31,9 @@ impl NcclBackend {
     ) -> Result<bool> {
         #[cfg(atlas_rdma_verbs)]
         if let Some(chain) = &self.chain {
-            return chain.oneshot().sum_mixed(ptr, bf16_bytes, total_bytes, stream);
+            return chain
+                .oneshot()
+                .sum_mixed(ptr, bf16_bytes, total_bytes, stream);
         }
         let _ = (ptr, bf16_bytes, total_bytes, stream);
         Ok(false)

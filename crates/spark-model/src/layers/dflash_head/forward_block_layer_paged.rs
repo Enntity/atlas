@@ -292,11 +292,36 @@ impl BlockDiffusionDraftHead {
             )
         };
 
+        // 3b-qkv: fused NVFP4 TC launch over q|k|v when all three NVFP4 twins exist.
+        let fused_qkv = if phases.project
+            && !args.block_dump
+            && self.twins.nvfp4_tc
+            && let (Some(wq), Some(wk), Some(wv)) = (
+                layer.q_proj_nvfp4.as_ref(),
+                layer.k_proj_nvfp4.as_ref(),
+                layer.v_proj_nvfp4.as_ref(),
+            ) {
+            ops::w4a16_gemv_tc_parts(
+                gpu,
+                scratch.norm_buf,
+                &[
+                    (wq, scratch.q_buf, q_dim),
+                    (wk, scratch.k_buf, kv_dim),
+                    (wv, scratch.v_buf, kv_dim),
+                ],
+                g,
+                h,
+                stream,
+            )?
+        } else {
+            false
+        };
+
         // 3b-q / 3c-q. Q branch: q_proj then q_norm — faithful to dflash.py:68-70.
         // dflash.py:68  q = self.q_proj(hidden_states)
         // dflash.py:70  q = self.q_norm(q.view(..., head_dim)).transpose(1,2)
         //   Atlas: [γ, q_dim] tokens-first; q_norm over [γ*num_q_heads, head_dim].
-        if phases.project {
+        if phases.project && !fused_qkv {
             gemm_swap(
                 &layer.q_proj,
                 &layer.q_proj_fp8,
@@ -350,7 +375,7 @@ impl BlockDiffusionDraftHead {
         //   — per-head normalization is independent per token; applying k_norm
         //     to noise K alone is equivalent to the joint cat application.
         //     ctx K is normed separately in precompute_ctx_kv (same weight).
-        if phases.project {
+        if phases.project && !fused_qkv {
             gemm_swap(
                 &layer.k_proj,
                 &layer.k_proj_fp8,
@@ -400,7 +425,7 @@ impl BlockDiffusionDraftHead {
         // 3b-v. V_noise branch: v_proj — faithful to dflash.py:74.
         // dflash.py:74  v_noise = self.v_proj(hidden_states)
         //   No v_norm: dflash.py:78 `v = v.transpose(1,2)` — transpose only.
-        if phases.project {
+        if phases.project && !fused_qkv {
             gemm_swap(
                 &layer.v_proj,
                 &layer.v_proj_fp8,
@@ -1153,33 +1178,27 @@ impl BlockDiffusionDraftHead {
             )?;
         }
 
-        // 3k. Second residual add: hidden = (residual + attn) + mlp_output.
-        // dflash.py:142  hidden_states = residual + hidden_states
-        //   stream_buf (= residual + attn_output, the line-139 residual)
-        //       += stream_acc (mlp_output = down_proj output).
-        //   After: stream_buf = residual + attn_output + mlp_output — the
-        //   final hidden state passed to the next layer or to run_tail.
-        ops::residual_add(
-            gpu,
-            self.kernels.residual_add,
-            scratch.stream_buf,
-            scratch.stream_acc,
-            g * h,
-            stream,
-        )?;
-        // DSpine: the layer's code bridge writes each row its predecessor's
-        // message before the next layer's input norm reads the stream.
+        // 3k. Second residual add (+ DSpine code bridge when present; fused in
+        // one pass on `raw_read` DSpine2 checkpoints).
         match scratch.dspine.as_ref() {
             Some(sc) => self.dspine_bridge(
                 gpu,
                 args.layer_idx,
                 scratch.stream_buf,
+                Some(scratch.stream_acc),
                 g,
                 Self::dspine_single_blocks(scratch),
                 sc,
                 stream,
             ),
-            None => Ok(()),
+            None => ops::residual_add(
+                gpu,
+                self.kernels.residual_add,
+                scratch.stream_buf,
+                scratch.stream_acc,
+                g * h,
+                stream,
+            ),
         }
     }
 }

@@ -110,10 +110,10 @@ fn glm_pair_arena_bytes_a_row_and_in_all() {
 
 /// Bytes a row, without the metadata scratch (76 more).
 const PER_ROW: usize = 309_396;
-/// 2682.0 MiB (507.6 MiB below the previous 3189.6 MiB arena, before dense MXFP8 drops ffn_act_q8).
-const ARENA_8196: usize = 2_812_277_712;
-/// 5033.7 MiB (1142.9 MiB below the previous 6176.6 MiB arena).
-const ARENA_16384: usize = 5_278_236_800;
+/// 2682.0 MiB (+32 KiB bt_meta headroom for 4x16 GLM owner-batched MetaLayout).
+const ARENA_8196: usize = 2_812_310_480;
+/// 5033.7 MiB (+32 KiB bt_meta headroom for 4x16 GLM owner-batched MetaLayout).
+const ARENA_16384: usize = 5_278_269_568;
 
 /// Each trim is tied to the property that makes the bytes dead; without it
 /// the member keeps the size it always had.

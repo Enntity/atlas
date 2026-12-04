@@ -292,7 +292,8 @@ pub(super) fn seam_forms(
     let max_decode = crate::layer::glm_long_owner::MAX_ROWS as u32;
     let prefill = prefill_on && with_post && (tokens >= 512 || packed);
     let decode = decode_on && !packed && (1..=max_decode).contains(&tokens);
-    let min_scratch = (tokens as usize * 25 * 4).max(64 * (if decode { tokens as usize } else { 32 }) * 25 * 4);
+    let min_scratch =
+        (tokens as usize * 25 * 4).max(64 * (if decode { tokens as usize } else { 32 }) * 25 * 4);
     let shaped = hc_mult == 4
         && ctx.config.hidden_size == 4096
         && ctx.config.model_type == "glm5_next"

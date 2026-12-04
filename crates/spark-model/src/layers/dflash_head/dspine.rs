@@ -22,24 +22,31 @@ use spark_runtime::kernel_args::KernelLaunch;
 use super::BlockDiffusionDraftHead;
 use crate::layers::ops;
 use crate::weight_loader::dflash_loader::{DspineBridgeWeights, DspineSpec};
-use crate::weight_map::DenseWeight;
+use crate::weight_map::{DenseWeight, QuantizedWeight};
+
+#[path = "dspine_tail.rs"]
+mod tail;
 
 /// Rows of the table and walk kernels' candidate lists.
-const TOPK: usize = 16;
+pub(super) const TOPK: usize = 16;
 const THREADS: u32 = 256;
-const TAIL_THREADS: u32 = 512;
+pub(super) const TAIL_THREADS: u32 = 512;
 /// Rows of one load-time table chunk.
 const TABLE_CHUNK: usize = 8192;
 
 /// The `dspine_bridge` module's entry points.
 pub struct DspineKernels {
     read: KernelHandle,
+    residual_read: KernelHandle,
     codes: KernelHandle,
     message: KernelHandle,
     write: KernelHandle,
-    table: KernelHandle,
-    walk: KernelHandle,
-    topk: KernelHandle,
+    pub(super) table: KernelHandle,
+    pub(super) table_conf: KernelHandle,
+    pub(super) walk: KernelHandle,
+    pub(super) walk_conf: KernelHandle,
+    pub(super) merge_topk: KernelHandle,
+    pub(super) topk: KernelHandle,
 }
 
 impl DspineKernels {
@@ -50,11 +57,15 @@ impl DspineKernels {
         };
         Ok(Self {
             read: k("dspine_bridge_read")?,
+            residual_read: k("dspine_residual_read")?,
             codes: k("dspine_bridge_codes")?,
             message: k("dspine_bridge_message")?,
             write: k("dspine_bridge_write")?,
             table: k("dspine_serial_table")?,
+            table_conf: k("dspine_serial_table_conf")?,
             walk: k("dspine_serial_walk")?,
+            walk_conf: k("dspine_serial_walk_conf")?,
+            merge_topk: k("dspine_merge_topk_lists")?,
             topk: gpu
                 .kernel("dflash2_candidate_selector", "dflash2_selector_topk")
                 .context("DSpine needs dflash2_candidate_selector::dflash2_selector_topk")?,
@@ -69,16 +80,17 @@ pub struct DspineScratch {
     normalized: DevicePtr,
     projected: DevicePtr,
     codes: DevicePtr,
-    packed: DevicePtr,
+    pub(super) packed: DevicePtr,
     message: DevicePtr,
     delta: DevicePtr,
-    rms: DevicePtr,
+    pub(super) rms: DevicePtr,
     /// The last write's pre-write rows (the serial table's raw state).
-    raw: DevicePtr,
-    lists: DevicePtr,
-    topk_scratch: DevicePtr,
-    cand: DevicePtr,
-    idx: DevicePtr,
+    pub(super) raw: DevicePtr,
+    pub(super) lists: DevicePtr,
+    pub(super) topk_scratch: DevicePtr,
+    pub(super) cand: DevicePtr,
+    pub(super) idx: DevicePtr,
+    pub(super) conf_table: DevicePtr,
 }
 
 impl DspineScratch {
@@ -96,7 +108,11 @@ impl DspineScratch {
         };
         Ok(Self {
             rows,
-            normalized: a(rows * hidden * 2)?,
+            normalized: if spec.raw_read {
+                DevicePtr::NULL
+            } else {
+                a(rows * hidden * 2)?
+            },
             projected: a(rows * c * 2)?,
             codes: a(rows * c * 2)?,
             packed: a(rows * 3 * r * 2)?,
@@ -109,6 +125,7 @@ impl DspineScratch {
             topk_scratch: a(ops::dflash2_selector_scratch_bytes(rows))?,
             cand: a(rows * TOPK * 4)?,
             idx: a(rows * TOPK * 4)?,
+            conf_table: a(rows * TOPK * 4)?,
         })
     }
 }
@@ -116,16 +133,18 @@ impl DspineScratch {
 /// A DSpine head's bridge weights, serial tables and batched scratch.
 pub struct Dspine {
     pub spec: DspineSpec,
-    read: Vec<DevicePtr>,
-    write: Vec<DevicePtr>,
+    pub(super) read: Vec<DevicePtr>,
+    pub(super) write: Vec<DevicePtr>,
     codebook: DevicePtr,
-    packed_w: DevicePtr,
-    gate_bias: DevicePtr,
+    pub(super) packed_w: DevicePtr,
+    pub(super) gate_bias: DevicePtr,
+    /// Optional NVFP4 twins of `read`, `packed_w`, `write`.
+    nvfp4: Option<tail::DspineNvfp4Twins>,
     /// `[V, R]` = (head ⊙ norm) @ write_last.
-    tg: DevicePtr,
+    pub(super) tg: DevicePtr,
     /// `[V, 2R]` = (sqrt(C) · codebook) @ [predecessor_gate; prev]ᵀ.
-    tsv: DevicePtr,
-    k: DspineKernels,
+    pub(super) tsv: DevicePtr,
+    pub(super) k: DspineKernels,
     /// The batched propose's scratch (`batch_capacity × γ` rows).
     pub batch: DspineScratch,
     /// Bytes the tables and the batched scratch hold.
@@ -280,6 +299,7 @@ impl Dspine {
             codebook: w.codebook.weight,
             packed_w: w.packed,
             gate_bias: w.gate_bias.weight,
+            nvfp4: None,
             tg,
             tsv,
             k,
@@ -314,14 +334,17 @@ impl BlockDiffusionDraftHead {
     }
 
     /// Layer `layer`'s code bridge on `rows` block rows of `x` (in place):
-    /// the predecessor messages land on every non-anchor row. The last
-    /// layer also keeps the pre-write rows for the serial table.
+    /// the predecessor messages land on every non-anchor row. When
+    /// `residual_acc` is `Some(acc)` and `raw_read` is active, fuses `x += acc`
+    /// into `dspine_residual_read` in one pass. The last layer also keeps the
+    /// pre-write rows for the serial table.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dspine_bridge(
         &self,
         gpu: &dyn GpuBackend,
         layer: usize,
         x: DevicePtr,
+        residual_acc: Option<DevicePtr>,
         rows: u32,
         blocks: DspineBlocks,
         sc: &DspineScratch,
@@ -347,14 +370,43 @@ impl BlockDiffusionDraftHead {
                 .grid([rows, 1, 1])
                 .block([THREADS, 1, 1])
         };
-        launch(d.k.read)
-            .arg_ptr(x)
-            .arg_ptr(sc.normalized)
-            .arg_ptr(sc.rms)
-            .arg_u32(h)
-            .arg_f32(eps)
-            .launch(stream)?;
-        let gemm = |src, w: DevicePtr, dst, n, k| {
+        if let Some(acc) = residual_acc {
+            if d.spec.raw_read {
+                launch(d.k.residual_read)
+                    .arg_ptr(x)
+                    .arg_ptr(acc)
+                    .arg_ptr(sc.rms)
+                    .arg_u32(h)
+                    .launch(stream)?;
+            } else {
+                ops::residual_add(gpu, self.kernels.residual_add, x, acc, rows * h, stream)?;
+                launch(d.k.read)
+                    .arg_ptr(x)
+                    .arg_ptr(sc.normalized)
+                    .arg_ptr(sc.rms)
+                    .arg_u32(h)
+                    .arg_f32(eps)
+                    .launch(stream)?;
+            }
+        } else {
+            launch(d.k.read)
+                .arg_ptr(x)
+                .arg_ptr(if d.spec.raw_read {
+                    DevicePtr::NULL
+                } else {
+                    sc.normalized
+                })
+                .arg_ptr(sc.rms)
+                .arg_u32(h)
+                .arg_f32(eps)
+                .launch(stream)?;
+        }
+        let gemm = |src, w: DevicePtr, q4: Option<&QuantizedWeight>, dst, n, k| -> Result<()> {
+            if let Some(qw) = q4
+                && self.nvfp4_tc_rows(gpu, qw, src, dst, rows, n, k, stream)?
+            {
+                return Ok(());
+            }
             self.drafter_dense_gemm(
                 gpu,
                 src,
@@ -366,7 +418,11 @@ impl BlockDiffusionDraftHead {
                 stream,
             )
         };
-        gemm(sc.normalized, d.read[layer], sc.projected, c, h)?;
+        let read_src = if d.spec.raw_read { x } else { sc.normalized };
+        let read_q4 = d.nvfp4.as_ref().map(|t| &t.read[layer]);
+        let packed_q4 = d.nvfp4.as_ref().map(|t| &t.packed);
+        let write_q4 = d.nvfp4.as_ref().map(|t| &t.write[layer]);
+        gemm(read_src, d.read[layer], read_q4, sc.projected, c, h)?;
         launch(d.k.codes)
             .arg_ptr(sc.projected)
             .arg_ptr(d.codebook)
@@ -378,7 +434,7 @@ impl BlockDiffusionDraftHead {
             .arg_u32(self.vocab_size as u32)
             .arg_f32(eps)
             .launch(stream)?;
-        gemm(sc.codes, d.packed_w, sc.packed, 3 * r, c)?;
+        gemm(sc.codes, d.packed_w, packed_q4, sc.packed, 3 * r, c)?;
         launch(d.k.message)
             .arg_ptr(sc.packed)
             .arg_ptr(d.gate_bias)
@@ -386,7 +442,7 @@ impl BlockDiffusionDraftHead {
             .arg_u32(g)
             .arg_u32(r)
             .launch(stream)?;
-        gemm(sc.message, d.write[layer], sc.delta, h, r)?;
+        gemm(sc.message, d.write[layer], write_q4, sc.delta, h, r)?;
         let stash = if layer + 1 == self.layers.len() {
             sc.raw
         } else {
@@ -399,96 +455,6 @@ impl BlockDiffusionDraftHead {
             .arg_ptr(stash)
             .arg_u32(g)
             .arg_u32(h)
-            .launch(stream)
-    }
-
-    /// The serial-table proposals of `rows` block rows from their head
-    /// `logits` (`vocab` apart) into `out_tokens` (u32, one per row; row 0
-    /// of a block takes its top-1, which the scheduler never reads).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn dspine_tail(
-        &self,
-        gpu: &dyn GpuBackend,
-        logits: DevicePtr,
-        rows: u32,
-        blocks: DspineBlocks,
-        sc: &DspineScratch,
-        out_tokens: DevicePtr,
-        stream: u64,
-    ) -> Result<()> {
-        let d = self
-            .dspine
-            .as_ref()
-            .context("DSpine tail on a non-DSpine head")?;
-        let (h, r, g, v) = (
-            self.hidden_size as u32,
-            d.spec.rank as u32,
-            self.gamma as u32,
-            self.vocab_size as u32,
-        );
-        anyhow::ensure!(
-            rows as usize <= sc.rows && rows.is_multiple_of(g),
-            "DSpine tail: {rows} rows (scratch {}, γ {g})",
-            sc.rows
-        );
-        ops::dflash2_selector_topk(
-            gpu,
-            d.k.topk,
-            logits,
-            v,
-            v,
-            0,
-            rows,
-            sc.lists,
-            sc.topk_scratch,
-            stream,
-        )?;
-        let (head_bf16, packed, scales, scale2) = match self.lm_head_nvfp4.as_ref() {
-            Some(q) => (DevicePtr::NULL, q.weight, q.weight_scale, q.weight_scale_2),
-            None => (self.lm_head_shared, DevicePtr::NULL, DevicePtr::NULL, 0.0),
-        };
-        let end = crate::traits::EosBan::model_end_ids();
-        KernelLaunch::new(gpu, d.k.table)
-            .grid([rows, 1, 1])
-            .block([TAIL_THREADS, 1, 1])
-            .arg_ptr(sc.lists)
-            .arg_ptr(sc.raw)
-            .arg_ptr(sc.rms)
-            .arg_ptr(sc.packed)
-            .arg_ptr(self.norm.weight)
-            .arg_ptr(d.gate_bias)
-            .arg_ptr(d.tg)
-            .arg_ptr(d.tsv)
-            .arg_ptr(blocks.anchors)
-            .arg_u32(blocks.anchor_stride)
-            .arg_ptr(blocks.ban_depth)
-            .arg_u32(blocks.ban_stride)
-            .arg_ptr(head_bf16)
-            .arg_ptr(packed)
-            .arg_ptr(scales)
-            .arg_ptr(DevicePtr::NULL)
-            .arg_f32(scale2)
-            .arg_u32(h)
-            .arg_ptr(sc.cand)
-            .arg_ptr(sc.idx)
-            .arg_u32(rows)
-            .arg_u32(g)
-            .arg_u32(r)
-            .arg_u32(v)
-            .arg_u32(end[0])
-            .arg_u32(end[1])
-            .arg_u32(end[2])
-            .arg_u32(end[3])
-            .launch(stream)?;
-        KernelLaunch::new(gpu, d.k.walk)
-            .grid([rows / g, 1, 1])
-            .block([32, 1, 1])
-            .arg_ptr(sc.lists)
-            .arg_ptr(sc.cand)
-            .arg_ptr(sc.idx)
-            .arg_ptr(out_tokens)
-            .arg_u32(rows)
-            .arg_u32(g)
             .launch(stream)
     }
 }

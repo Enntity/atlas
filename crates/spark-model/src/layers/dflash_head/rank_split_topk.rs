@@ -38,20 +38,26 @@ impl TopkSelect {
         gamma: usize,
         capacity: usize,
         draft_conf: bool,
+        needs_walk: bool,
         ranks: usize,
         gpu: &dyn GpuBackend,
     ) -> Result<Self> {
-        let ranked = if ranks == 2 { "" } else { "_ranks" };
-        let (module, walk) = if draft_conf {
-            (
-                crate::layers::dflash_head::draft_conf::conf_module(),
-                format!("dflash2_selector_walk{ranked}_conf"),
-            )
+        let walk = if needs_walk {
+            let ranked = if ranks == 2 { "" } else { "_ranks" };
+            let (module, name) = if draft_conf {
+                (
+                    crate::layers::dflash_head::draft_conf::conf_module(),
+                    format!("dflash2_selector_walk{ranked}_conf"),
+                )
+            } else {
+                (
+                    "dflash2_candidate_selector",
+                    format!("dflash2_selector_walk{ranked}"),
+                )
+            };
+            gpu.kernel(module, &name)?
         } else {
-            (
-                "dflash2_candidate_selector",
-                format!("dflash2_selector_walk{ranked}"),
-            )
+            KernelHandle(0)
         };
         let stride = ops::dflash2_selector_lists_bytes(capacity.max(gamma));
         let scratch_bytes = ops::dflash2_selector_scratch_bytes(gamma);
@@ -66,8 +72,12 @@ impl TopkSelect {
             ranks,
             scratch,
             topk: gpu.kernel("dflash2_candidate_selector", "dflash2_selector_topk")?,
-            walk: gpu.kernel(module, &walk)?,
+            walk,
         })
+    }
+
+    pub(crate) fn base_and_stride(&self) -> (DevicePtr, usize) {
+        (self.lists.base, self.lists.stride)
     }
 }
 
@@ -135,10 +145,26 @@ impl BlockDiffusionDraftHead {
         stream: u64,
         scratch: &DflashScratch,
     ) -> Result<()> {
-        let (selector, t) = self
+        let t = split
+            .topk
+            .as_ref()
+            .context("rank-split candidate swap without top-k lists")?;
+        if let Some(sc) = scratch.dspine.as_ref() {
+            let _ = (last_token, ban_depth);
+            return self.dspine_tail_split(
+                gpu,
+                t,
+                split.plan().ranks,
+                self.gamma as u32,
+                Self::dspine_single_blocks(scratch),
+                sc,
+                scratch.draft_tokens_dev,
+                stream,
+            );
+        }
+        let selector = self
             .candidate_selector
             .as_ref()
-            .zip(split.topk.as_ref())
             .context("rank-split candidate swap without a DFlash2 selector")?;
         selector.walk_lists(
             Self::selector_anchor(last_token, ban_depth, scratch),

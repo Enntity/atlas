@@ -16,10 +16,11 @@ const PREFIX: usize = 2 * 128 * 2; // index keys and gates, both BF16
 /// 16 heads stage half as wide.
 const ROW: usize = 8192 * 2;
 const OUTPUT_ROW: usize = 4096 * 2;
-/// Widest verify block the staged MLA projections admit. One batched GEMV
-/// covers every row, so the block must fit the kernel's row limit.
+/// Widest verify block the staged serial-MLA projections admit. One batched
+/// GEMV covers every row, so the block must fit the kernel's row limit (8);
+/// wider blocks (`9..=16`, e.g. DSpine2) take the prefill-verify MLA path.
 pub(in crate::layers::qwen3_attention) const MAX_ROWS: usize =
-    crate::speculative::glm_repair_policy::MAX_DFLASH_VERIFY_ROWS;
+    ops::DENSE_GEMV_BATCHM_MAX_M as usize;
 const _: () = assert!(MAX_ROWS <= ops::DENSE_GEMV_BATCHM_MAX_M as usize);
 pub(in crate::layers::qwen3_attention) fn rows_supported(rows: usize) -> bool {
     (2..=MAX_ROWS).contains(&rows)

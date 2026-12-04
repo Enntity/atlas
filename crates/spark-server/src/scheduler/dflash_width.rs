@@ -121,8 +121,12 @@ fn parse_depths(spec: Option<&str>) -> Option<Vec<(usize, usize)>> {
     (!v.is_empty()).then_some(v)
 }
 
-/// Draft positions tracked (γ = 8 → seven drafts).
+/// Short-block draft positions (γ = 8 → seven drafts, DFlash2 default).
 pub(crate) const MAX_DRAFTS: usize = 7;
+/// Widest draft depth tracked by the adaptive and confidence width policies
+/// (γ = 16 → fifteen drafts, e.g. DSpine2).
+pub(crate) const TRACKED_DRAFTS: usize =
+    spark_model::speculative::glm_repair_policy::MAX_DFLASH_VERIFY_ROWS - 1;
 /// Estimator tuning: per-step decay (0.98 ≈ the last fifty verifies; code sits near the
 /// single-owner break-even, so a noisy estimate there narrows wrongly), the
 /// prior conditional acceptance and its weight in pseudo-steps, an
@@ -180,8 +184,8 @@ fn params() -> Params {
 /// Decayed conditional acceptance per draft position.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DraftSurvival {
-    verified: [f32; MAX_DRAFTS],
-    accepted: [f32; MAX_DRAFTS],
+    verified: [f32; TRACKED_DRAFTS],
+    accepted: [f32; TRACKED_DRAFTS],
     /// Drafts of the last verify when it accepted every one short of the
     /// cap: a burst in progress, so the positions it never tried are hot.
     burst: Option<usize>,
@@ -191,9 +195,9 @@ impl DraftSurvival {
     /// One verify of `drafted` drafts that accepted the first `accepted`.
     /// Position `j` is observed only when every earlier draft was accepted.
     pub(crate) fn record(&mut self, drafted: usize, accepted: usize) {
-        self.burst = (accepted >= drafted && drafted < MAX_DRAFTS).then_some(drafted);
+        self.burst = (accepted >= drafted && drafted < TRACKED_DRAFTS).then_some(drafted);
         let decay = params().decay;
-        for j in 0..MAX_DRAFTS {
+        for j in 0..TRACKED_DRAFTS {
             self.verified[j] *= decay;
             self.accepted[j] *= decay;
             if j < drafted && j <= accepted {
@@ -214,7 +218,7 @@ impl DraftSurvival {
     /// Expected tokens emitted by a verify of `width` drafts (bonus included).
     pub(crate) fn expected(&self, width: usize) -> f32 {
         let (mut survive, mut total) = (1.0, 1.0);
-        for j in 0..width.min(MAX_DRAFTS) {
+        for j in 0..width.min(TRACKED_DRAFTS) {
             let hot = self.burst.is_some_and(|d| j >= d);
             survive *= if hot {
                 self.hazard(j).max(params().burst_h)
@@ -345,13 +349,12 @@ impl LiveLane {
 /// owners on the eight-sequence profile); on the chain, [`chain_step_ms`].
 fn step_ms(owners: usize, rows: usize) -> f32 {
     if on_chain() {
-        return chain_step_ms(owners, rows.clamp(2, 8));
+        return chain_step_ms(owners, rows.clamp(2, TRACKED_DRAFTS + 1));
     }
     // Rows 2..=8, owners 1..=8. A lone owner's 2-row verify takes a slower
     // path than 3 rows, except on the pair under expert TP, where it is the
-    // 3-row cell less the 5.4 ms measured on 2026-11-11. Cells past 32 rows
-    // extrapolate the measured 4-owner per-row slope (~3.3-3.5 ms/row) under
-    // the widened 64-row canonical verify budget.
+    // 3-row cell less the 5.4 ms measured on 2026-11-11. Cells past 8 rows
+    // extrapolate linearly at the 7->8 row slope within the 64-row budget.
     if rows > spark_model::layer::glm_long_owner::MAX_OWNER_ROWS
         || owners * rows > spark_model::layer::glm_long_owner::ROW_BUDGET
     {
@@ -370,7 +373,12 @@ fn step_ms(owners: usize, rows: usize) -> f32 {
         [197.8, 229.0, 262.6, 288.6, 313.1, 336.6, 359.1],
         [210.2, 246.1, 279.6, 308.6, 336.6, 363.6, 389.6],
     ];
-    MS[owners.clamp(1, 8) - 1][rows.clamp(2, 8) - 2]
+    let row = &MS[owners.clamp(1, 8) - 1];
+    if rows <= 8 {
+        row[rows.clamp(2, 8) - 2]
+    } else {
+        row[6] + (rows - 8) as f32 * (row[6] - row[5])
+    }
 }
 
 pub(crate) fn enabled() -> bool {
@@ -401,7 +409,7 @@ fn fixed() -> Option<usize> {
         std::env::var("ATLAS_DFLASH_FIXED_WIDTH")
             .ok()
             .and_then(|v| v.parse().ok())
-            .filter(|w| (1..=MAX_DRAFTS).contains(w))
+            .filter(|w| (1..=TRACKED_DRAFTS).contains(w))
     })
 }
 
@@ -413,7 +421,7 @@ pub(crate) fn choose<'a>(
     owners: impl ExactSizeIterator<Item = (&'a DraftSurvival, &'a [f32])> + Clone,
     max: usize,
 ) -> Option<usize> {
-    let max = max.min(MAX_DRAFTS);
+    let max = max.min(TRACKED_DRAFTS);
     if max == 0 {
         return None;
     }
@@ -436,7 +444,7 @@ pub(crate) fn choose_live<'a>(
     owners: impl ExactSizeIterator<Item = &'a [f32]> + Clone,
     max: usize,
 ) -> Option<(usize, Vec<usize>)> {
-    let max = max.min(MAX_DRAFTS);
+    let max = max.min(TRACKED_DRAFTS);
     if max == 0 || fixed().is_some() {
         return None;
     }

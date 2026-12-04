@@ -184,6 +184,7 @@ mod from_str_tests {
             ("F32", FP32),
             ("BF16", BF16),
             ("U8", UInt8),
+            ("BOOL", UInt8),
             ("I8", UInt8), // packed NVFP4 raw container
             ("F8_E4M3", FP8E4M3),
             ("F8_E8M0", FP8E8M0),

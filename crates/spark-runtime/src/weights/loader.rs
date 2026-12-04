@@ -242,6 +242,7 @@ pub(crate) fn read_safetensor_header(
             "I16" => safetensors::Dtype::I16,
             "I8" => safetensors::Dtype::I8,
             "U8" => safetensors::Dtype::U8,
+            "BOOL" => safetensors::Dtype::BOOL,
             "F8_E4M3" => safetensors::Dtype::F8_E4M3,
             "F8_E5M2" => safetensors::Dtype::F8_E5M2,
             _ => safetensors::Dtype::BF16,
@@ -288,6 +289,7 @@ pub(crate) fn estimate_load_bytes(
                 | safetensors::Dtype::U16 => 2,
                 safetensors::Dtype::I8
                 | safetensors::Dtype::U8
+                | safetensors::Dtype::BOOL
                 | safetensors::Dtype::F8_E4M3
                 | safetensors::Dtype::F8_E5M2 => 1,
                 _ => 2,
@@ -321,6 +323,7 @@ pub(crate) fn estimate_has_fp8(
                 | safetensors::Dtype::U16 => 2,
                 safetensors::Dtype::I8
                 | safetensors::Dtype::U8
+                | safetensors::Dtype::BOOL
                 | safetensors::Dtype::F8_E4M3
                 | safetensors::Dtype::F8_E5M2 => 1,
                 _ => 2,

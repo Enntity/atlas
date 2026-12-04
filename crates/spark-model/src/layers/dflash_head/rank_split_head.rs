@@ -23,10 +23,10 @@ impl BlockDiffusionDraftHead {
         ranks: usize,
         gpu: &dyn GpuBackend,
     ) -> Result<()> {
-        // ATLAS_GLM_DRAFT_TP_TOPK feeds the DFlash2 selector's walk.
+        // ATLAS_GLM_DRAFT_TP_TOPK feeds the DFlash2 selector or DSpine serial table.
         ensure!(
-            !topk || (parts.head && self.candidate_selector.is_some()),
-            "ATLAS_GLM_DRAFT_TP_TOPK needs the head split and a DFlash2 candidate selector"
+            !topk || (parts.head && (self.candidate_selector.is_some() || self.dspine.is_some())),
+            "ATLAS_GLM_DRAFT_TP_TOPK needs the head split and a DFlash2 candidate selector or DSpine head"
         );
         let tier = crate::layers::w4a16_gemv_tiers::tc_kernel(self.gamma as u32);
         let layers_ok = self.twins.nvfp4_tc
@@ -97,8 +97,9 @@ impl BlockDiffusionDraftHead {
         );
         let mut split = RankSplit::new(geometry, capacity, gpu)?;
         let conf = self.startup.diagnostics.draft_conf;
+        let needs_walk = self.candidate_selector.is_some();
         split.topk = topk
-            .then(|| TopkSelect::new(self.gamma, capacity, conf, ranks, gpu))
+            .then(|| TopkSelect::new(self.gamma, capacity, conf, needs_walk, ranks, gpu))
             .transpose()?;
         tracing::info!(
             "DFlash rank split over {ranks} ranks: {parts:?}, {} swaps per propose, largest {} bytes; up to {capacity} rows (largest swap {} bytes); context appends {}; selector swaps {}",
@@ -169,11 +170,8 @@ impl BlockDiffusionDraftHead {
         (rank, ranks): (usize, usize),
         stream: u64,
     ) -> Result<()> {
-        let tc8 = crate::layers::w4a16_gemv_tiers::tc_kernel(m as u32);
-        if (1..=8).contains(&m)
-            && tc8.0 != 0
-            && crate::layers::w4a16_gemv_tiers::tc_rows(tc8) == Some(8)
-        {
+        let tc = crate::layers::w4a16_gemv_tiers::tc_drafter_kernel(m as u32);
+        if (1..=64).contains(&m) && tc.0 != 0 {
             let shares: Vec<(QuantizedWeight, DevicePtr, u32)> = parts
                 .iter()
                 .map(|&(w, out, n)| {
@@ -184,7 +182,7 @@ impl BlockDiffusionDraftHead {
                 .collect::<Result<_>>()?;
             let refs: Vec<(&QuantizedWeight, DevicePtr, u32)> =
                 shares.iter().map(|(w, out, n)| (w, *out, *n)).collect();
-            if ops::w4a16_gemv_tc8_parts(gpu, input, &refs, m as u32, k as u32, stream)? {
+            if ops::w4a16_gemv_tc_parts(gpu, input, &refs, m as u32, k as u32, stream)? {
                 return Ok(());
             }
         }

@@ -85,8 +85,8 @@ fn a_single_sequence_swaps_candidate_lists_where_it_swapped_logits() {
 fn the_worker_lists_reach_the_head_and_nothing_else_moves() {
     let g = topk(ALL);
     let (mut r0, mut r1) = (Rank::new(g), Rank::new(g));
-    r0.split.topk = Some(TopkSelect::new(g.gamma, g.gamma, false, 2, &r0.gpu).unwrap());
-    r1.split.topk = Some(TopkSelect::new(g.gamma, g.gamma, true, 2, &r1.gpu).unwrap());
+    r0.split.topk = Some(TopkSelect::new(g.gamma, g.gamma, false, false, 2, &r0.gpu).unwrap());
+    r1.split.topk = Some(TopkSelect::new(g.gamma, g.gamma, true, false, 2, &r1.gpu).unwrap());
     let (p0, p1) = (Pair::new(&r0.gpu, 0), Pair::new(&r1.gpu, 1));
     let bytes = g.bytes(Swap::Candidates);
     let lists = |r: &Rank, rank: usize| {
@@ -128,7 +128,7 @@ fn the_worker_lists_reach_the_head_and_nothing_else_moves() {
 fn each_rank_reduces_its_own_share_of_the_logits() {
     let g = topk(ALL);
     let mut r = Rank::new(g);
-    r.split.topk = Some(TopkSelect::new(g.gamma, g.gamma, false, 2, &r.gpu).unwrap());
+    r.split.topk = Some(TopkSelect::new(g.gamma, g.gamma, false, false, 2, &r.gpu).unwrap());
     r.split.begin(g.gamma, CtxRows::default()).unwrap();
     for rank in 0..2 {
         let before = r.gpu.launches_snapshot().len();
@@ -151,7 +151,7 @@ fn each_rank_reduces_its_own_share_of_the_logits() {
 fn a_batched_propose_reduces_each_sequence_into_its_own_block() {
     let g = topk(ALL);
     let mut r = Rank::with_capacity(g, 3 * g.gamma);
-    let t = TopkSelect::new(g.gamma, 3 * g.gamma, false, 2, &r.gpu).unwrap();
+    let t = TopkSelect::new(g.gamma, 3 * g.gamma, false, false, 2, &r.gpu).unwrap();
     let blocks: Vec<_> = (0..3)
         .map(|s| match t.sequence(s) {
             ops::SelectorLists::Pair([own, _]) => own,

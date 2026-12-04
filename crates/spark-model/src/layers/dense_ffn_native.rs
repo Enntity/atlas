@@ -179,7 +179,10 @@ impl DenseFfnLayer {
             ensure!(
                 wg.n == n && wg.k == k && wu.n == n && wu.k == k && quant.0 != 0,
                 "native dense W8A8 gate/up: operands [{}, {}]/[{}, {}] for [{n}, {k}]",
-                wg.n, wg.k, wu.n, wu.k
+                wg.n,
+                wg.k,
+                wu.n,
+                wu.k
             );
             let chunk = w8a8_chunk_rows(
                 ctx.buffers.fp8_act_bytes(),

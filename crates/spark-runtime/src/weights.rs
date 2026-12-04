@@ -93,6 +93,8 @@ impl WeightDtype {
             safetensors::Dtype::U32 => Ok(Self::Int32),
             safetensors::Dtype::F32 => Ok(Self::FP32),
             safetensors::Dtype::U8 => Ok(Self::UInt8),
+            // BOOL: 1-byte boolean flag tensor (e.g. SpecForge DSpine2 `transfer_ready`).
+            safetensors::Dtype::BOOL => Ok(Self::UInt8),
             // I8: raw 1-byte container for 4-bit-packed NVFP4 (DeepSeek-V4 MTP
             // experts). Treat as UInt8 — signedness is irrelevant for packed FP4.
             safetensors::Dtype::I8 => Ok(Self::UInt8),
@@ -117,6 +119,7 @@ impl WeightDtype {
             // U32: raw 4-byte container, as on the disk path.
             "U32" => Self::Int32,
             "U8" => Self::UInt8,
+            "BOOL" => Self::UInt8,
             // I8 is a 1-byte raw container (packed NVFP4); signedness is
             // irrelevant, treat as raw bytes exactly like the disk path.
             "I8" => Self::UInt8,

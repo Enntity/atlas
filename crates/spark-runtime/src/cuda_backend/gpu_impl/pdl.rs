@@ -156,6 +156,7 @@ pub(super) const PDL_KERNELS: &[&str] = &[
     "w4a16_gemv_tc8_ld_wide",
     "w4a16_gemv_tc8_ld_wide_f32",
     "w4a16_gemv_tc8_parts",
+    "w4a16_gemv_tc8_wide_parts",
     "w4a16_gemv_tc8_touch",
     "w4a16_gemv_tc16_touch",
     "w4a16_gemv_tc32_touch",

@@ -154,8 +154,9 @@ impl BlockDiffusionDraftHead {
             Some(selector) => ops::dflash2_selector_build(selector.top_k)?,
             None => ops::DFLASH2_SELECTOR_BASE,
         };
-        // Inkling 2's tail reports its own confidences (`inkling_tail.rs`).
+        // Inkling 2 and DSpine tails report their own confidences.
         let inkling_conf = startup.diagnostics.draft_conf && inkling_weights.is_some();
+        let dspine_conf = startup.diagnostics.draft_conf && dspine_weights.is_some();
         let (selector_kernel, draft_conf) = super::draft_conf::selector_kernel(
             gpu,
             glm_series,
@@ -170,7 +171,7 @@ impl BlockDiffusionDraftHead {
                 selector_build.module
             );
         }
-        startup.diagnostics.draft_conf = draft_conf || inkling_conf;
+        startup.diagnostics.draft_conf = draft_conf || inkling_conf || dspine_conf;
         let dense_gemv_tc = dense_gemv_tc_kernels(gpu, glm_series);
         let kernels = DflashKernels {
             // DFlash drafter uses HF's vanilla RMSNorm convention
@@ -230,11 +231,7 @@ impl BlockDiffusionDraftHead {
                 } else {
                     "dflash2_selector_conf"
                 };
-                crate::layers::try_kernel(
-                    gpu,
-                    module,
-                    "dflash2_candidate_selector_batched_conf",
-                )
+                crate::layers::try_kernel(gpu, module, "dflash2_candidate_selector_batched_conf")
             } else {
                 spark_runtime::gpu::KernelHandle(0)
             },

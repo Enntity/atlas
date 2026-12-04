@@ -343,8 +343,10 @@ impl BufferSizes {
         // for bs <= 106; it only grows the scratch once rows > ~117.
         // bt at +2560 = positions 512 | seq_slot 512 | slots 1024 | seq_lens
         // 512 = CAP*20 for VERIFY_ROW_CAP=128 (verify_e2.rs META_*_OFF).
-        let bt_meta =
-            32768 + (2560 + bt_rows * max_blocks * 4).max(decode_meta.meta_bytes(max_blocks));
+        // +32 KiB headroom covers GLM owner-batched MetaLayout (up to 4x16=64
+        // rows + per-owner blocks at 1M context: 33,594,880 B vs 33,589,760 B).
+        let bt_meta = 32768
+            + (2560 + bt_rows * max_blocks * 4 + 32768).max(decode_meta.meta_bytes(max_blocks));
         let scratch_min = 64 * 1024;
         // Q12 kernel-batched prefill stages N per-stream meta blocks plus a
         // stacked BatchedAttnMetadata block — a strictly larger footprint than

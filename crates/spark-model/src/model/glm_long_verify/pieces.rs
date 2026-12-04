@@ -99,8 +99,13 @@ impl TransformerModel {
                             meta,
                         })
                         .collect();
-                    self.layers[li]
-                        .decode_glm_long_owners(&mut owners, kv_cache, stage, &ctx, stream)?;
+                    self.layers[li].decode_glm_long_owners(
+                        &mut owners,
+                        kv_cache,
+                        stage,
+                        &ctx,
+                        stream,
+                    )?;
                     if let Some(regions) = save_slots {
                         self.try_dflash_capture_batched_at(li, &ks, &offs, Some(regions), stream)?;
                     }

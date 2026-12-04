@@ -43,7 +43,8 @@ fn the_pair_step_costs_track_its_measured_steps() {
     assert_eq!(live_row_ms(3), 4.2);
     assert_eq!(live_row_ms(8), live_row_ms(4));
     // Never past the per-owner block or the 64-row verify budget.
-    assert!(uniform_step_ms(4, 8).is_finite() && uniform_step_ms(4, 9).is_infinite());
+    let max_r = spark_model::layer::glm_long_owner::MAX_OWNER_ROWS;
+    assert!(uniform_step_ms(4, max_r).is_finite() && uniform_step_ms(4, max_r + 1).is_infinite());
     assert!(uniform_step_ms(8, 8).is_finite() && uniform_step_ms(8, 9).is_infinite());
 }
 
@@ -75,7 +76,9 @@ fn a_dead_row_saves_a_live_rows_cost_less_its_own() {
     // A dead row never costs more than a live one, and past the budget the
     // step never runs however many of its rows are dead.
     assert_eq!(step_ms_live_at(4, 4, 8, 9.0), uniform_step_ms(4, 4));
-    assert!(step_ms_live(4, 9, 8).is_infinite());
+    assert!(
+        step_ms_live(4, spark_model::layer::glm_long_owner::MAX_OWNER_ROWS + 1, 8).is_infinite()
+    );
 }
 
 #[test]

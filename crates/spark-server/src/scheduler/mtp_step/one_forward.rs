@@ -100,6 +100,7 @@ pub(super) fn plan_verify(
     let dspark_batch_ok = !dflash_verify_raw_argmax || !dspark_batch_verify_disabled();
     if model.native_mtp_enabled()
         || spark_model::speculative::glm_repair_policy::enabled()
+        || (dflash_verify_raw_argmax && model.can_batch_glm_long_verify_rows(2, 2))
         || !spark_model::speculative::mtp_multi_seq_mode()
         || !dspark_batch_ok
         || batch_verify_disabled()

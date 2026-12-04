@@ -41,8 +41,8 @@ pub fn long_lane_enabled() -> bool {
     enabled() || canonical_target_enabled()
 }
 
-/// Widest DFlash block the GLM long-context verify admits (bonus + drafts).
-pub const MAX_DFLASH_VERIFY_ROWS: usize = 8;
+/// Widest DFlash/DSpine block the GLM long-context verify admits (bonus + drafts).
+pub const MAX_DFLASH_VERIFY_ROWS: usize = 16;
 
 pub fn long_context_enabled() -> bool {
     std::env::var("ATLAS_GLM_MTP_LONG_CONTEXT").as_deref() == Ok("1")

@@ -2283,7 +2283,8 @@ __device__ __forceinline__ void w4a16_gemv_tcn_impl(
     unsigned int N,
     unsigned int K,
     unsigned long long ld_half,
-    unsigned long long ld_groups
+    unsigned long long ld_groups,
+    unsigned int cta
 ) {
     __shared__ unsigned int s_pair[256];
     __shared__ float s_red[W4A16_TC_WARPS][WARP_SIZE][NT * 4];
@@ -2296,7 +2297,7 @@ __device__ __forceinline__ void w4a16_gemv_tcn_impl(
     const unsigned int warp = threadIdx.x / WARP_SIZE;
     const unsigned int lane = threadIdx.x % WARP_SIZE;
     const unsigned int g = lane >> 2, c = lane & 3u;
-    const unsigned int r0 = blockIdx.x * 16u + g, r1 = r0 + 8u;
+    const unsigned int r0 = cta * 16u + g, r1 = r0 + 8u;
     const bool v0 = r0 < N, v1 = r1 < N;
     const unsigned char* w0p = B_packed + (unsigned long long)(v0 ? r0 : 0u) * ld_half;
     const unsigned char* w1p = B_packed + (unsigned long long)(v1 ? r1 : 0u) * ld_half;
@@ -2374,7 +2375,7 @@ w4a16_gemv_tc16(
     const unsigned char* __restrict__ B_scale, const float scale2,
     __nv_bfloat16* __restrict__ C, unsigned int M, unsigned int N, unsigned int K
 ) {
-    w4a16_gemv_tcn_impl<2>(A, B_packed, B_scale, scale2, C, M, N, K, K / 2u, K / GROUP_SIZE);
+    w4a16_gemv_tcn_impl<2>(A, B_packed, B_scale, scale2, C, M, N, K, K / 2u, K / GROUP_SIZE, blockIdx.x);
 }
 
 extern "C" __global__ void __launch_bounds__(W4A16_TC_WARPS * WARP_SIZE)
@@ -2384,7 +2385,7 @@ w4a16_gemv_tc16_ld(
     __nv_bfloat16* __restrict__ C, unsigned int M, unsigned int N, unsigned int K,
     unsigned int ld_half, unsigned int ld_groups
 ) {
-    w4a16_gemv_tcn_impl<2>(A, B_packed, B_scale, scale2, C, M, N, K, ld_half, ld_groups);
+    w4a16_gemv_tcn_impl<2>(A, B_packed, B_scale, scale2, C, M, N, K, ld_half, ld_groups, blockIdx.x);
 }
 
 extern "C" __global__ void __launch_bounds__(W4A16_TC_WARPS * WARP_SIZE)
@@ -2393,7 +2394,7 @@ w4a16_gemv_tc32(
     const unsigned char* __restrict__ B_scale, const float scale2,
     __nv_bfloat16* __restrict__ C, unsigned int M, unsigned int N, unsigned int K
 ) {
-    w4a16_gemv_tcn_impl<4>(A, B_packed, B_scale, scale2, C, M, N, K, K / 2u, K / GROUP_SIZE);
+    w4a16_gemv_tcn_impl<4>(A, B_packed, B_scale, scale2, C, M, N, K, K / 2u, K / GROUP_SIZE, blockIdx.x);
 }
 
 extern "C" __global__ void __launch_bounds__(W4A16_TC_WARPS * WARP_SIZE)
@@ -2403,7 +2404,7 @@ w4a16_gemv_tc32_ld(
     __nv_bfloat16* __restrict__ C, unsigned int M, unsigned int N, unsigned int K,
     unsigned int ld_half, unsigned int ld_groups
 ) {
-    w4a16_gemv_tcn_impl<4>(A, B_packed, B_scale, scale2, C, M, N, K, ld_half, ld_groups);
+    w4a16_gemv_tcn_impl<4>(A, B_packed, B_scale, scale2, C, M, N, K, ld_half, ld_groups, blockIdx.x);
 }
 
 // Touch twins of the 16/32-row tiers (see `w4a16_gemv_tc8_touch`); like the
@@ -2417,7 +2418,7 @@ w4a16_gemv_tc16_touch(
 ) {
     atlas_pdl_enter_touch({B_packed, K / 2u, ld_half}, {B_scale, K / GROUP_SIZE, ld_groups},
                           touch_rows, blockIdx.x, touch_ctas);
-    w4a16_gemv_tcn_impl<2>(A, B_packed, B_scale, scale2, C, M, N, K, ld_half, ld_groups);
+    w4a16_gemv_tcn_impl<2>(A, B_packed, B_scale, scale2, C, M, N, K, ld_half, ld_groups, blockIdx.x);
 }
 
 extern "C" __global__ void __launch_bounds__(W4A16_TC_WARPS * WARP_SIZE)
@@ -2429,7 +2430,7 @@ w4a16_gemv_tc32_touch(
 ) {
     atlas_pdl_enter_touch({B_packed, K / 2u, ld_half}, {B_scale, K / GROUP_SIZE, ld_groups},
                           touch_rows, blockIdx.x, touch_ctas);
-    w4a16_gemv_tcn_impl<4>(A, B_packed, B_scale, scale2, C, M, N, K, ld_half, ld_groups);
+    w4a16_gemv_tcn_impl<4>(A, B_packed, B_scale, scale2, C, M, N, K, ld_half, ld_groups, blockIdx.x);
 }
 
 // Two projections of one input `A` (the shared expert's gate and up: same N
@@ -2458,7 +2459,7 @@ __device__ __forceinline__ void w4a16_gemv_tc_pair(
     if constexpr (NT == 1)
         w4a16_gemv_tc8_impl(A, B, S, scale, C, M, N, K, K / 2u, K / GROUP_SIZE, blockIdx.x);
     else
-        w4a16_gemv_tcn_impl<NT>(A, B, S, scale, C, M, N, K, K / 2u, K / GROUP_SIZE);
+        w4a16_gemv_tcn_impl<NT>(A, B, S, scale, C, M, N, K, K / 2u, K / GROUP_SIZE, blockIdx.x);
 }
 
 extern "C" __global__ void __launch_bounds__(W4A16_TC_WARPS * WARP_SIZE) w4a16_gemv_tc8_pair_touch(
@@ -2486,5 +2487,33 @@ extern "C" __global__ void __launch_bounds__(W4A16_TC_WARPS * WARP_SIZE) w4a16_g
     __nv_bfloat16* __restrict__ C1, unsigned int M, unsigned int N, unsigned int K,
     unsigned int touch_rows, unsigned int touch_ctas) {
     w4a16_gemv_tc_pair<4>(A, B0, S0, scale0, C0, B1, S1, scale1, C1, M, N, K, touch_rows, touch_ctas);
+}
+
+// Wide fused multi-part drafter GEMV (q|k|v and gate|up) matching `w4a16_gemv_tc8_parts`
+// for 33..=64 rows (batched DSpine2 γ=16 proposes). `1..=32` rows use `w4a16_gemv_tc8_parts`.
+extern "C" __global__ void __launch_bounds__(W4A16_TC_WARPS * WARP_SIZE)
+w4a16_gemv_tc8_wide_parts(
+    const __nv_bfloat16* __restrict__ A, unsigned int M, unsigned int K,
+    const unsigned char* __restrict__ P0, const unsigned char* __restrict__ S0, float s0,
+    __nv_bfloat16* __restrict__ C0, unsigned int N0,
+    const unsigned char* __restrict__ P1, const unsigned char* __restrict__ S1, float s1,
+    __nv_bfloat16* __restrict__ C1, unsigned int N1, unsigned int start1,
+    const unsigned char* __restrict__ P2, const unsigned char* __restrict__ S2, float s2,
+    __nv_bfloat16* __restrict__ C2, unsigned int N2, unsigned int start2
+) {
+    atlas_pdl_enter();
+    const unsigned int b = blockIdx.x;
+    const unsigned char* P = P0;
+    const unsigned char* S = S0;
+    float s = s0;
+    __nv_bfloat16* C = C0;
+    unsigned int N = N0;
+    unsigned int cta = b;
+    if (b >= start2) {
+        P = P2; S = S2; s = s2; C = C2; N = N2; cta = b - start2;
+    } else if (b >= start1) {
+        P = P1; S = S1; s = s1; C = C1; N = N1; cta = b - start1;
+    }
+    w4a16_gemv_tc8_wide_impl(A, P, S, s, C, M, N, K, K / 2u, K / GROUP_SIZE, cta);
 }
 #endif

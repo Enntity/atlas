@@ -210,9 +210,7 @@ pub fn w4a16_gemv_batch3(
 }
 
 /// `w4a16_gemv_tc8_parts`: up to three tensor-core GEMVs of one `[m, k]`
-/// input (`m` <= 32, whole `[n_p, k]` NVFP4 weights) in one launch, part p
-/// writing `out_p[m, n_p] = input · W_pᵀ` exactly as its own
-/// `w4a16_gemv_tc8` launch does. `Ok(false)` when this build lacks it.
+/// input (`m` <= 32, whole `[n_p, k]` NVFP4 weights) in one launch.
 pub fn w4a16_gemv_tc8_parts(
     gpu: &dyn GpuBackend,
     input: DevicePtr,
@@ -226,10 +224,42 @@ pub fn w4a16_gemv_tc8_parts(
         "w4a16_gemv_tc8_parts: {} parts, m={m}, k={k}",
         parts.len()
     );
-    let Ok(kernel) = gpu
-        .op_cache()
-        .kernel(gpu, "w4a16_gemv", "w4a16_gemv_tc8_parts")
-    else {
+    launch_tc_parts(gpu, "w4a16_gemv_tc8_parts", input, parts, m, k, stream)
+}
+
+/// Fused multi-part NVFP4 TC GEMV across all drafter row tiers (`1..=64`):
+/// `tc8_parts` (`1..=32`, faster on GB10 than `tc16`/`tc32` by 15-31% at M=16/32)
+/// or `tc8_wide_parts` (`33..=64`, single-pass weight read). `Ok(false)` when
+/// this build lacks the tier.
+pub fn w4a16_gemv_tc_parts(
+    gpu: &dyn GpuBackend,
+    input: DevicePtr,
+    parts: &[(&QuantizedWeight, DevicePtr, u32)],
+    m: u32,
+    k: u32,
+    stream: u64,
+) -> Result<bool> {
+    if !(1..=3).contains(&parts.len()) || !(1..=64).contains(&m) || !k.is_multiple_of(16) {
+        return Ok(false);
+    }
+    let name = match m {
+        1..=32 => "w4a16_gemv_tc8_parts",
+        33..=64 => "w4a16_gemv_tc8_wide_parts",
+        _ => return Ok(false),
+    };
+    launch_tc_parts(gpu, name, input, parts, m, k, stream)
+}
+
+fn launch_tc_parts(
+    gpu: &dyn GpuBackend,
+    name: &'static str,
+    input: DevicePtr,
+    parts: &[(&QuantizedWeight, DevicePtr, u32)],
+    m: u32,
+    k: u32,
+    stream: u64,
+) -> Result<bool> {
+    let Ok(kernel) = gpu.op_cache().kernel(gpu, "w4a16_gemv", name) else {
         return Ok(false);
     };
     let ctas = |p: usize| parts.get(p).map_or(0, |&(_, _, n)| div_ceil(n, 16));

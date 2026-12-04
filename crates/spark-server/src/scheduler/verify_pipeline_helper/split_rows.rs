@@ -165,7 +165,9 @@ fn greedy_raw_pick(raw: u32, a: &ActiveSeq, ctx: &LogitsContext) -> Option<u32> 
     }
     // Stage 6 (PinToToolCallStart) and Stages 7-8 (active grammar).
     if (crate::scheduler::fast_greedy::tool_pin_armed(a) && ctx.tool_call_start_token.is_some())
-        || a.grammar_state.as_ref().is_some_and(|gs| !gs.is_terminated())
+        || a.grammar_state
+            .as_ref()
+            .is_some_and(|gs| !gs.is_terminated())
     {
         return None;
     }

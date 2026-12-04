@@ -257,7 +257,12 @@ impl Default for LongVerifyPieces {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(600);
-        Self::new("long-verify", "(slots, n, rows, dead, layer)", budget, false)
+        Self::new(
+            "long-verify",
+            "(slots, n, rows, dead, layer)",
+            budget,
+            false,
+        )
     }
 }
 

@@ -218,17 +218,18 @@ fn the_pinned_split_count_does_not_move_with_the_verify_width() {
     }
     // Pinned, every verify-sized owner takes the widest block's count, which
     // fills the 48 SMs in one wave there and keeps that block's bits.
+    let max_verify = crate::speculative::glm_repair_policy::MAX_DFLASH_VERIFY_ROWS as u32;
     let pinned = |rows| sparse_owner_splits(rows, 32, 2051, true);
-    for rows in 1..=8 {
-        assert_eq!(pinned(rows), launch(8));
+    for rows in 1..=max_verify {
+        assert_eq!(pinned(rows), launch(max_verify));
         // The scratch a pinned owner needs never exceeds the widest block's.
         assert!(
             sparse_split_scratch_bytes(pinned(rows), rows, 32, 512)
-                <= sparse_split_scratch_bytes(launch(8), 8, 32, 512)
+                <= sparse_split_scratch_bytes(launch(max_verify), max_verify, 32, 512)
         );
     }
     // Wider owners (prefill pieces) keep the count they have today.
-    for rows in 9..=128 {
+    for rows in (max_verify + 1)..=128 {
         assert_eq!(pinned(rows), launch(rows));
     }
     assert!(parse("glm5_next", SPLIT_PIN, Some("1")).unwrap());
@@ -240,7 +241,8 @@ fn the_pinned_split_count_does_not_move_with_the_verify_width() {
 fn the_pin_sets_the_split_grid_of_verify_owners_and_nothing_else() {
     let c = config();
     let scratch = DevicePtr(1 << 20);
-    let bytes = sparse_split_scratch_bytes(16, 8, 32, 512);
+    let max_verify = crate::speculative::glm_repair_policy::MAX_DFLASH_VERIFY_ROWS as u32;
+    let bytes = sparse_split_scratch_bytes(16, max_verify, 32, 512);
     let launch = |rows: u32, scratch: DevicePtr, flags: SplitFlags| {
         let gpu = MockGpuBackend::new();
         let mut a = args(&c);
@@ -256,12 +258,13 @@ fn the_pin_sets_the_split_grid_of_verify_owners_and_nothing_else() {
         pin: false,
     };
     let pin = SplitFlags { pin: true, ..off };
-    for rows in 1..=8 {
+    let pinned_splits = sparse_split_count(max_verify, 32, 2051);
+    for rows in 1..=max_verify {
         // Off: the launch's own count, as before the flag existed.
         let own = sparse_split_count(rows, 32, 2051);
         assert_eq!(launch(rows, scratch, off), [1, rows, own]);
         // On: the widest verify block's count at every width.
-        assert_eq!(launch(rows, scratch, pin), [1, rows, 6]);
+        assert_eq!(launch(rows, scratch, pin), [1, rows, pinned_splits]);
     }
     // A launch that does not split stays unsplit under the pin: the split
     // switched off, no K=V kernel, or no scratch.

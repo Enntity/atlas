@@ -117,6 +117,7 @@ pub(crate) fn tc_requested() -> bool {
 static TC: std::sync::OnceLock<[KernelHandle; 3]> = std::sync::OnceLock::new();
 const TC_ROWS: [u32; 3] = [8, 16, 32];
 static TC64: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
+static TC64_DRAFTER: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
 static TC64_LD: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
 static TC_LD_F32: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
 static TC64_LD_F32: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
@@ -157,6 +158,20 @@ pub fn tc_kernel(m: u32) -> KernelHandle {
         .zip(handles)
         .find(|&(&rows, h)| m <= rows && h.0 != 0)
         .map_or(KernelHandle(0), |(_, &h)| h)
+}
+
+/// Tensor-core tier for drafter projections: uses `w4a16_gemv_tc8_wide` for
+/// 33..=64 rows even outside `ATLAS_GLM_CANONICAL_VERIFY` so wide batched
+/// DSpine2 proposes read each weight matrix once instead of twice.
+pub fn tc_drafter_kernel(m: u32) -> KernelHandle {
+    if (33..=64).contains(&m) {
+        return TC64_DRAFTER
+            .get()
+            .copied()
+            .filter(|h| h.0 != 0)
+            .unwrap_or_else(|| tc_kernel(m));
+    }
+    tc_kernel(m)
 }
 
 /// The tensor-core tiers taking explicit row strides (`w4a16_gemv_tc{8,16,32}_ld`).
@@ -204,7 +219,9 @@ pub fn tc_rows(kernel: KernelHandle) -> Option<u32> {
     if kernel.0 == 0 {
         return None;
     }
-    if TC64.get().is_some_and(|h| h.0 == kernel.0) {
+    if TC64.get().is_some_and(|h| h.0 == kernel.0)
+        || TC64_DRAFTER.get().is_some_and(|h| h.0 == kernel.0)
+    {
         return Some(64);
     }
     let handles = TC.get()?;
@@ -265,6 +282,8 @@ impl W4a16BatchmTiers {
                     super::try_kernel(gpu, "w4a16_gemv", &tc_name(rows, "_ld", canonical_target))
                 })
             });
+            TC64_DRAFTER
+                .get_or_init(|| super::try_kernel(gpu, "w4a16_gemv", "w4a16_gemv_tc8_wide"));
             if canonical_target {
                 TC64.get_or_init(|| super::try_kernel(gpu, "w4a16_gemv", "w4a16_gemv_tc8_wide"));
                 TC64_LD

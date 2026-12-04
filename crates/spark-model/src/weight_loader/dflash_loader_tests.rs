@@ -428,3 +428,33 @@ fn dflash2_config_is_not_dspine() {
             .is_none()
     );
 }
+
+#[test]
+fn parse_dspine2_glm53_config() {
+    let json = r#"{
+      "architectures": ["DSpine2DraftModel"],
+      "block_size": 16,
+      "dflash_config": {
+        "block_size": 16, "conv_group_size": 16, "conv_kernel_size": 2,
+        "mask_token_id": 154856, "target_layer_ids": [5, 14, 24, 33, 42]
+      },
+      "dspine_config": { "transfer_rank": 1024, "message_size": 512, "top_k": 16 },
+      "head_dim": 128, "hidden_size": 4096, "intermediate_size": 12288,
+      "is_causal": false,
+      "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"],
+      "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8,
+      "rms_norm_eps": 1e-05,
+      "rope_parameters": { "rope_theta": 10000.0, "rope_type": "default" },
+      "sliding_window": 2048, "use_sliding_window": true, "vocab_size": 154880
+    }"#;
+    let c = parse_dflash_config(json).unwrap();
+    assert!(c.is_dspine2());
+    assert_eq!(c.block_size(), 16);
+    assert!(!c.query_causal());
+    assert_eq!(c.sliding_window(), Some(2048));
+    assert_eq!(c.rope_theta, 10000.0);
+    let spec = c.dspine().unwrap().expect("DSpine2 geometry");
+    assert_eq!((spec.code_size, spec.rank, spec.head_topk), (1024, 512, 16));
+    assert!(spec.raw_read);
+    assert_eq!(spec.eps(), 1e-12);
+}

@@ -267,7 +267,10 @@ fn direct_fp8g128_launches_three_single_pass_kernels_on_tp2_and_tp4() {
         dispatch::execute_fp8g128(&plan, &gpu).unwrap();
         let launches = gpu.launches_snapshot();
         assert_eq!(launches.len(), 3);
-        assert_eq!(launches[0].grid, [(4096 * heads as u32 * 576).div_ceil(256), 1, 1]);
+        assert_eq!(
+            launches[0].grid,
+            [(4096 * heads as u32 * 576).div_ceil(256), 1, 1]
+        );
         assert_eq!(launches[1].grid, [4096, 1, 1]);
         assert_eq!(launches[2].grid, [4096, 1, 1]);
         assert_eq!(launches[2].block, [384, 1, 1]);

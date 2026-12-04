@@ -92,6 +92,9 @@ pub struct DflashConfig {
     /// DSpine's serial-table second pass (see [`DspineSecondPass`]).
     #[serde(default)]
     pub code_bridge_second_pass: Option<DspineSecondPass>,
+    /// SpecForge DSpine / DSpine2 `dspine_config` section (`0xSero/GLM-5.3-Flash-DSpine`).
+    #[serde(default)]
+    pub dspine_config: Option<DspineSection>,
 }
 
 fn default_rope_theta() -> f32 {
@@ -231,6 +234,20 @@ pub struct DspineSecondPass {
     pub head_topk: usize,
 }
 
+/// Root `dspine_config` of a SpecForge DSpine / DSpine2 drafter
+/// (`DSpine2DraftModel` / `DSpineDraftModel`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct DspineSection {
+    pub transfer_rank: usize,
+    pub message_size: usize,
+    #[serde(default = "default_dspine_top_k")]
+    pub top_k: usize,
+}
+
+fn default_dspine_top_k() -> usize {
+    16
+}
+
 /// The validated DSpine geometry ([`DflashConfig::dspine`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DspineSpec {
@@ -238,6 +255,11 @@ pub struct DspineSpec {
     pub rank: usize,
     pub eps_bits: u32,
     pub head_topk: usize,
+    /// True for SpecForge `AdjacentInjection` checkpoints (`injection.*` +
+    /// `transfer_codes`), which project raw hidden states through `readouts[l]`
+    /// and L2-normalize with `eps = 1e-12`; false for Tencent's
+    /// `selected_prefix_bridge.*` format, which RMS-normalizes before `read`.
+    pub raw_read: bool,
 }
 
 impl DspineSpec {
@@ -247,47 +269,83 @@ impl DspineSpec {
 }
 
 impl DflashConfig {
-    /// The DSpine geometry when the drafter declares the code bridge, checked
-    /// against the one variant Atlas runs: the serial-table refinement of the
-    /// last write (`first_exact = layers - 1`) over the top-16 candidates
-    /// with the exact-sender refine. `Ok(None)` for every other drafter.
+    /// The DSpine geometry when the drafter declares either Tencent's
+    /// `selected_prefix_code_bridge` or SpecForge's `dspine_config`
+    /// (`DSpine2DraftModel` / `DSpineDraftModel`). `Ok(None)` for every other drafter.
     pub fn dspine(&self) -> Result<Option<DspineSpec>> {
-        let Some(bridge) = self
+        if let Some(bridge) = self
             .dflash_config
             .as_ref()
             .and_then(|c| c.selected_prefix_code_bridge.as_ref())
-        else {
+        {
+            let second = self
+                .code_bridge_second_pass
+                .as_ref()
+                .context("DSpine drafter declares no code_bridge_second_pass")?;
+            anyhow::ensure!(
+                second.mode == "serial_table"
+                    && second.first_exact + 1 == self.num_hidden_layers
+                    && second.head_topk == 16,
+                "DSpine second pass {second:?} is not the serial table over the last write (top-16)"
+            );
+            let refine = self
+                .dflash_config
+                .as_ref()
+                .and_then(|c| c.selected_prefix_last_write_refine.as_ref())
+                .context("DSpine drafter declares no selected_prefix_last_write_refine")?;
+            anyhow::ensure!(
+                refine.kind == "exact_sender" && refine.version == 1 && refine.head_topk == 16,
+                "DSpine last-write refine {refine:?} is not exact_sender v1 over 16 candidates"
+            );
+            anyhow::ensure!(
+                self.query_causal() && bridge.code_size > 0 && bridge.rank > 0,
+                "DSpine drafter needs causal block attention and a non-empty code bridge"
+            );
+            return Ok(Some(DspineSpec {
+                code_size: bridge.code_size,
+                rank: bridge.rank,
+                eps_bits: bridge.eps.to_bits(),
+                head_topk: second.head_topk,
+                raw_read: false,
+            }));
+        }
+        let Some(cfg) = self.dspine_config.as_ref() else {
             return Ok(None);
         };
-        let second = self
-            .code_bridge_second_pass
-            .as_ref()
-            .context("DSpine drafter declares no code_bridge_second_pass")?;
+        let is_dspine2 = self.is_dspine2();
+        let is_dspine = self
+            .architectures
+            .as_deref()
+            .is_some_and(|a| a.iter().any(|n| n == "DSpineDraftModel"));
         anyhow::ensure!(
-            second.mode == "serial_table"
-                && second.first_exact + 1 == self.num_hidden_layers
-                && second.head_topk == 16,
-            "DSpine second pass {second:?} is not the serial table over the last write (top-16)"
-        );
-        let refine = self
-            .dflash_config
-            .as_ref()
-            .and_then(|c| c.selected_prefix_last_write_refine.as_ref())
-            .context("DSpine drafter declares no selected_prefix_last_write_refine")?;
-        anyhow::ensure!(
-            refine.kind == "exact_sender" && refine.version == 1 && refine.head_topk == 16,
-            "DSpine last-write refine {refine:?} is not exact_sender v1 over 16 candidates"
+            is_dspine2 || is_dspine,
+            "dspine_config requires DSpine2DraftModel or DSpineDraftModel architecture"
         );
         anyhow::ensure!(
-            self.query_causal() && bridge.code_size > 0 && bridge.rank > 0,
-            "DSpine drafter needs causal block attention and a non-empty code bridge"
+            is_dspine2 || self.query_causal(),
+            "DSpineDraftModel requires causal block attention (use DSpine2DraftModel for bidirectional)"
+        );
+        anyhow::ensure!(
+            cfg.transfer_rank > 0 && cfg.message_size > 0 && cfg.top_k == 16,
+            "DSpine2 unsupported geometry: transfer_rank={}, message_size={}, top_k={}",
+            cfg.transfer_rank,
+            cfg.message_size,
+            cfg.top_k
         );
         Ok(Some(DspineSpec {
-            code_size: bridge.code_size,
-            rank: bridge.rank,
-            eps_bits: bridge.eps.to_bits(),
-            head_topk: second.head_topk,
+            code_size: cfg.transfer_rank,
+            rank: cfg.message_size,
+            eps_bits: 1e-12f32.to_bits(),
+            head_topk: cfg.top_k,
+            raw_read: true,
         }))
+    }
+
+    pub fn is_dspine2(&self) -> bool {
+        self.architectures
+            .as_deref()
+            .map(|a| a.iter().any(|name| name == "DSpine2DraftModel"))
+            .unwrap_or(false)
     }
 
     pub fn block_size(&self) -> usize {

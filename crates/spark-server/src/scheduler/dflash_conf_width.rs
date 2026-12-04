@@ -54,7 +54,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use super::dflash_width::MAX_DRAFTS;
+use super::dflash_width::TRACKED_DRAFTS as MAX_DRAFTS;
 
 /// Confidence bin edges (log-probability of the pick); bin `b` holds
 /// confidences in `[EDGES[b - 1], EDGES[b])`. These are the upper ten edges
@@ -89,6 +89,28 @@ const BINS: usize = COPY_REPLY_BIN + 1;
 const PRIOR: [f32; BINS] = [
     0.12, 0.16, 0.25, 0.35, 0.42, 0.48, 0.55, 0.62, 0.68, 0.76, 0.95, 0.90, 0.55,
 ];
+/// Measured DSpine2 prior (`ATLAS_DFLASH_CONF_PRIOR=dspine2`): DSpine2's
+/// serial-table confidence is sharper in the high-probability bins than DFlash2.
+const DSPINE2_PRIOR: [f32; BINS] = [
+    0.22, 0.24, 0.30, 0.42, 0.51, 0.56, 0.72, 0.78, 0.85, 0.90, 0.98, 0.90, 0.70,
+];
+
+fn dspine2_prior_enabled() -> bool {
+    static USE_DSPINE2: OnceLock<bool> = OnceLock::new();
+    *USE_DSPINE2.get_or_init(|| {
+        std::env::var("ATLAS_DFLASH_CONF_PRIOR")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("dspine2"))
+    })
+}
+
+fn active_prior() -> &'static [f32; BINS] {
+    if dspine2_prior_enabled() {
+        &DSPINE2_PRIOR
+    } else {
+        &PRIOR
+    }
+}
 /// Pseudo-observations behind the prior in a bin's all-depth rate, and
 /// behind that rate in one depth's cell.
 const PRIOR_WEIGHT: f32 = 8.0;
@@ -135,7 +157,7 @@ impl Calibration {
     fn rate(&self, depth: usize, b: usize) -> f32 {
         let column =
             |counts: &[[f32; BINS]; MAX_DRAFTS]| counts.iter().map(|row| row[b]).sum::<f32>();
-        let pooled = (column(&self.accepted) + PRIOR_WEIGHT * PRIOR[b])
+        let pooled = (column(&self.accepted) + PRIOR_WEIGHT * active_prior()[b])
             / (column(&self.verified) + PRIOR_WEIGHT);
         (self.accepted[depth][b] + POOL_WEIGHT * pooled) / (self.verified[depth][b] + POOL_WEIGHT)
     }
@@ -226,6 +248,16 @@ fn pair_step_ms(owners: usize, rows: usize, row_line: bool) -> f32 {
     }
     if owners == 1 && rows == 2 && !row_line {
         return pair_step_ms(1, 3, row_line) + super::dflash_width::LONE_TWO_ROWS_MS;
+    }
+    // Measured DSpine2 TP2 C1 piecewise step cost (verify + ~5.0 ms propose):
+    // rows 2..=8 ~6.6 ms/row, rows 9..=12 ~5.5 ms/row, rows 13..=16 ~2.5 ms/row
+    // (L2 expert-weight saturation makes deep drafts much cheaper per row).
+    if owners == 1 && row_line && dspine2_prior_enabled() && (2..=16).contains(&rows) {
+        const C1_DSPINE2_MS: [f32; 15] = [
+            43.7, 50.2, 57.1, 63.8, 69.8, 76.5, 83.2, 90.9, 96.0, 101.8, 106.4, 111.5, 113.8,
+            114.8, 115.8,
+        ];
+        return C1_DSPINE2_MS[rows - 2];
     }
     let t = (owners - 1) as f32 / 3.0;
     let base = 44.4 + (109.8 - 44.4) * t;

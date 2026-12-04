@@ -278,12 +278,31 @@ fn verify_owner_batch_with(
                     .collect()
             };
             super::dflash_width::log_verify(group.len(), width, &verified);
-            let mut batch: Vec<&mut ActiveSeq> = active
+            let batch: Vec<&mut ActiveSeq> = active
                 .iter_mut()
                 .enumerate()
                 .filter(|(i, _)| sorted.binary_search(i).is_ok())
                 .map(|(_, a)| a)
                 .collect();
+            // Canonicalize owner order by KV slot (`seq.slot_idx`) so multi-owner
+            // piecewise verify graphs key on `[0, 1, 2, 3]` rather than every
+            // active-vec insertion permutation (24x fewer 4-owner graphs).
+            let mut order: Vec<usize> = (0..batch.len()).collect();
+            order.sort_by_key(|&k| batch[k].seq.slot_idx);
+            let mut batch: Vec<&mut ActiveSeq> = {
+                let mut opts: Vec<Option<&mut ActiveSeq>> = batch.into_iter().map(Some).collect();
+                order.iter().map(|&k| opts[k].take().unwrap()).collect()
+            };
+            let verified: Vec<usize> = if verified.is_empty() {
+                Vec::new()
+            } else {
+                order.iter().map(|&k| verified[k]).collect()
+            };
+            let strict: Vec<Option<StrictVerify>> = {
+                let mut opts: Vec<Option<Option<StrictVerify>>> =
+                    strict.into_iter().map(Some).collect();
+                order.iter().map(|&k| opts[k].take().unwrap()).collect()
+            };
             if strict.iter().all(Option::is_none) {
                 step_verify_glm_long_batched(
                     model,

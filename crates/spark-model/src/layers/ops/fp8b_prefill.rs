@@ -376,7 +376,8 @@ pub fn fp8b_prefill_gemm_pair(
             kernels.act_quant.0 != 0 && (cutlass || kernels.w8a8_gemm.0 != 0),
             "per_token_group_quant_fp8 / fp8_gemm_t_blockscaled are missing"
         );
-        let chunk = (scratch.act_bytes / k).min(scratch.scale_bytes / (k / FP8_BLOCK * 4)) / 64 * 64;
+        let chunk =
+            (scratch.act_bytes / k).min(scratch.scale_bytes / (k / FP8_BLOCK * 4)) / 64 * 64;
         ensure!(
             chunk > 0,
             "FP8 W8A8 prefill pair: the FP8 scratch holds no 64-row [_, {k}] tile"
@@ -389,21 +390,39 @@ pub fn fp8b_prefill_gemm_pair(
                 let dst = out.offset(first * n * 2);
                 if cutlass {
                     spark_runtime::cutlass::fp8_blockwise_gemm_act_weight_t(
-                        act.0, scale.0, w.data.0, w.scales.0, dst.0,
-                        [rows as u32, n as u32, k as u32], stream,
+                        act.0,
+                        scale.0,
+                        w.data.0,
+                        w.scales.0,
+                        dst.0,
+                        [rows as u32, n as u32, k as u32],
+                        stream,
                     )?;
                 } else {
                     super::super::fp8_gemm_t_blockscaled(
-                        gpu, kernels.w8a8_gemm, act, scale, w.data, w.scales,
-                        dst, rows as u32, n as u32, k as u32, stream,
+                        gpu,
+                        kernels.w8a8_gemm,
+                        act,
+                        scale,
+                        w.data,
+                        w.scales,
+                        dst,
+                        rows as u32,
+                        n as u32,
+                        k as u32,
+                        stream,
                     )?;
                 }
             }
         }
         return Ok(());
     }
-    fp8b_prefill_gemm(gpu, kernels, scratch, mode, w0, input, out0, m, n0, k, stream)?;
-    fp8b_prefill_gemm(gpu, kernels, scratch, mode, w1, input, out1, m, n1, k, stream)
+    fp8b_prefill_gemm(
+        gpu, kernels, scratch, mode, w0, input, out0, m, n0, k, stream,
+    )?;
+    fp8b_prefill_gemm(
+        gpu, kernels, scratch, mode, w1, input, out1, m, n1, k, stream,
+    )
 }
 
 /// The W8A8 arm of [`fp8b_prefill_gemm`] on `input` rows, BF16 or already

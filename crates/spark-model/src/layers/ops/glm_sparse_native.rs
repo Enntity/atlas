@@ -190,7 +190,13 @@ pub fn try_glm_sparse_native_fp8g128(
     capture_verify_intermediates: bool,
     stream: u64,
 ) -> Result<bool> {
-    if !glm_sparse_native_fp8g128_admits(ctx, a.rows, seq_start, capture_verify_intermediates, stream)? {
+    if !glm_sparse_native_fp8g128_admits(
+        ctx,
+        a.rows,
+        seq_start,
+        capture_verify_intermediates,
+        stream,
+    )? {
         return Ok(false);
     }
     validate_geometry(ctx.config)?;

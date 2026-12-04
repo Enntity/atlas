@@ -351,10 +351,27 @@ impl TransformerModel {
             None
         };
         let verify_profile = std::env::var("ATLAS_GLM_VERIFY_PROFILE").as_deref() == Ok("1");
-        let pieces = self.glm_long_pieces_admitted(&kv_cache, verify_profile, serial_diagnostic(false), n, rows);
+        let pieces = self.glm_long_pieces_admitted(
+            &kv_cache,
+            verify_profile,
+            serial_diagnostic(false),
+            n,
+            rows,
+        );
         let (mut kda_us, mut mla_us) = (0u128, 0u128);
         for (li, layer) in self.layers.iter().enumerate() {
-            if pieces && self.glm_long_kda_run((li, rows, dead_rows), seqs, &metas, save_slots.as_deref(), &stage, &mut kv_cache, &ctx, stream)? {
+            if pieces
+                && self.glm_long_kda_run(
+                    (li, rows, dead_rows),
+                    seqs,
+                    &metas,
+                    save_slots.as_deref(),
+                    &stage,
+                    &mut kv_cache,
+                    &ctx,
+                    stream,
+                )?
+            {
                 continue;
             }
             let started = if verify_profile {

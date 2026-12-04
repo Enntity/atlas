@@ -94,18 +94,22 @@ pub fn step_mtp(
     } else {
         ladder_nd
     };
-    let ladder_nd = if dflash_verify_raw_argmax && !deep {
-        super::dflash_width::batch_depth(
-            ladder_nd,
-            active.len(),
-            active
-                .iter()
-                .filter(|a| !a.pending_drafts.is_empty())
-                .map(|a| a.pending_drafts.len()),
-        )
-    } else {
-        ladder_nd
-    };
+    // GLM owner-batched DFlash (`can_batch_glm_long_verify_rows`) bounds its
+    // own per-owner widths via `dflash_conf_width` / `dflash_pair_live` and
+    // `ROW_BUDGET`; skip the dense 27B `batch_depth` clamp (7 drafts past n=2).
+    let ladder_nd =
+        if dflash_verify_raw_argmax && !deep && !model.can_batch_glm_long_verify_rows(2, 2) {
+            super::dflash_width::batch_depth(
+                ladder_nd,
+                active.len(),
+                active
+                    .iter()
+                    .filter(|a| !a.pending_drafts.is_empty())
+                    .map(|a| a.pending_drafts.len()),
+            )
+        } else {
+            ladder_nd
+        };
     super::mtp_step_trace::note_step(ladder_nd, deep);
     // Tiered verify-pool capacity clamp (2026-08-16): the step's draft
     // count must respect the MINIMUM slot capacity across the active

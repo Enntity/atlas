@@ -158,6 +158,7 @@ impl BlockDiffusionDraftHead {
         if let Some(kind) = ConvTwinKind::requested()? {
             self.install_conv_twins(gpu, kind)?;
         }
+        self.install_dspine_nvfp4_twins(gpu)?;
         self.twins.ctx_async_positions = env_on("ATLAS_DFLASH_CTX_ASYNC_POS");
         self.twins.async_uploads = env_on("ATLAS_DFLASH_ASYNC_UPLOADS");
         tracing::info!(
@@ -506,7 +507,7 @@ impl BlockDiffusionDraftHead {
         k: u32,
         stream: u64,
     ) -> Result<bool> {
-        let tier = crate::layers::w4a16_gemv_tiers::tc_kernel;
+        let tier = crate::layers::w4a16_gemv_tiers::tc_drafter_kernel;
         let step = if tier(64).0 != 0 { 64 } else { 32 };
         let pieces = || {
             (0..m)

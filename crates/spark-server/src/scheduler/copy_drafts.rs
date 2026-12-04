@@ -84,7 +84,7 @@ use std::sync::OnceLock;
 
 use super::ActiveSeq;
 use super::dflash_conf_width::{COPY_CONF, COPY_REPLY_CONF, is_copy};
-use super::dflash_width::MAX_DRAFTS;
+use super::dflash_width::{MAX_DRAFTS, TRACKED_DRAFTS};
 
 pub(super) mod mtp;
 
@@ -130,7 +130,7 @@ impl Settings {
         };
         let match_len = num("ATLAS_DFLASH_COPY_MATCH", 8, &|v| (2..=64).contains(&v));
         let max = num("ATLAS_DFLASH_COPY_MAX", MAX_DRAFTS, &|v| {
-            (1..=MAX_DRAFTS).contains(&v)
+            (1..=TRACKED_DRAFTS).contains(&v)
         });
         Self {
             match_len,
