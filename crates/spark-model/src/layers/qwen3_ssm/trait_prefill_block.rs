@@ -403,9 +403,28 @@ impl Qwen3SsmLayer {
             None
         };
         det.tap("x_core", gdn_out_buf, (0, num_tokens), value_dim * bf16);
+        // ── 9+10. Fused Gated RMSNorm -> MXFP8 -> out_proj when W8A8 is active ──
+        let z_base = deinterleaved.offset((key_dim * 2 + value_dim) * bf16);
+        let out_proj_buf = ctx.buffers.moe_output();
+        if self.try_fused_gnorm_mx8_out_proj(
+            gdn_out_buf,
+            z_base,
+            out_proj_buf,
+            nv as u32,
+            vd as u32,
+            eps,
+            num_tokens,
+            value_dim,
+            qkvz_size as u32,
+            ctx,
+            stream,
+        )? {
+            prof!("out_proj", t0);
+            return Ok(out_proj_buf);
+        }
+
         // ── 9. Gated RMS norm (batched: all tokens × heads in one launch) ──
         let normed_out_buf = conv_out_buf;
-        let z_base = deinterleaved.offset((key_dim * 2 + value_dim) * bf16);
         ops::gated_rms_norm_prefill(
             ctx.gpu,
             [

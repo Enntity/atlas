@@ -130,6 +130,17 @@ pub fn enabled() -> bool {
     requested() && !super::qwen4exp_rowinv::bf16_proj()
 }
 
+/// `ATLAS_QWEN4EXP_WIDE_FAST=1` (opt-in, default off): at wide decode/verify
+/// batches (`m > 32`), route MXFP8 projections through single-pass SM120
+/// MXFP8 W8A8 GEMMs, mHC collapses through single-pass `hc_pre_gemm`, and
+/// separate-shared MoE TC3 up to 128 rows in one persistent launch instead of
+/// chunking weights 2..4x. Leaves C<=32 and `strict` / `qwen3.8-flash-next`
+/// untouched.
+pub fn wide_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse(std::env::var("ATLAS_QWEN4EXP_WIDE_FAST").ok().as_deref()))
+}
+
 /// Where a collapse writes its rows' MXFP8 image: `act` at the collapse's
 /// row 0, `rows` x `hidden`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

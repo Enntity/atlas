@@ -86,6 +86,34 @@ pub fn try_qsa_prefill_attn_lean(
     stream: u64,
 ) -> Result<bool> {
     let shape_ok = s.hd == 256 && s.nkv != 0 && s.nq.is_multiple_of(s.nkv) && s.nq / s.nkv <= 16;
+    // Transposed gqa=8 tensor-core kernel (`qsa_attn_gqa8`): flips gqa=8 into
+    // N=8 for 100% m16n8k16 utilization, row-first `(rows, nkv)` grid for L2
+    // residency and L1 sharing. Opt-in via `_QSA_LEAN` (same toggle as tc2l)
+    // and only compiled on targets that ship `qsa_attn_gqa8` (e.g. qwen4-35b-a3b).
+    if shape_ok && s.nq / s.nkv == 8 && tc2_in_force && qsa_lean_requested() && s.rows != 0 {
+        let k = crate::layers::try_shipped_kernel(gpu, "qsa_attn_gqa8", "qsa_prefill_attn_gqa8");
+        if k.0 != 0 {
+            KernelLaunch::new(gpu, k)
+                .grid([s.rows, s.nkv, 1])
+                .block([64, 1, 1])
+                .arg_ptr(s.q)
+                .arg_ptr(s.k_cache)
+                .arg_ptr(s.v_cache)
+                .arg_ptr(s.attn_out)
+                .arg_ptr(s.block_table)
+                .arg_ptr(s.lists)
+                .arg_u32(s.first_pos)
+                .arg_u32(s.topk)
+                .arg_u32(s.ratio)
+                .arg_u32(s.block_size)
+                .arg_u32(s.nq)
+                .arg_u32(s.nkv)
+                .arg_u32(s.hd)
+                .arg_f32(s.inv_sqrt_d)
+                .launch(stream)?;
+            return Ok(true);
+        }
+    }
     let (module, entry, row_pairs) = if s.nkv == 1 && qsa_tc2r_requested() {
         ("qsa_attn_tc2r", "qsa_prefill_attn_tc2r", true)
     } else if s.nkv == 2 && tc2_in_force && qsa_lean_requested() {

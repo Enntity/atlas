@@ -29,8 +29,12 @@ impl Qwen4ExpMoeRows {
         (h == 2560 && inter == 640) || (!cfg!(atlas_hip) && h == 2048 && inter == 512)
     }
 
-    /// v3's (plan, fused) handles and its grid width, 2 CTAs a SM.
-    pub(super) fn tc3_kernels(gpu: &dyn GpuBackend, nc: bool) -> (KernelHandle, KernelHandle, u32) {
+    /// v3's (plan, fused) handles, grid width (2 CTAs a SM), and whether the
+    /// target ships the 128-row no-shared plan (`qwen4_moe_tc3_plan128`).
+    pub(super) fn tc3_kernels(
+        gpu: &dyn GpuBackend,
+        nc: bool,
+    ) -> (KernelHandle, KernelHandle, u32, bool) {
         let fused = try_kernel(
             gpu,
             M,
@@ -41,7 +45,25 @@ impl Qwen4ExpMoeRows {
             },
         );
         let ctas = gpu.sm_count().unwrap_or(48).max(1) * CTAS_PER_SM;
-        (try_kernel(gpu, M, "qwen4exp_moe_c8_tc3_plan"), fused, ctas)
+        let plan128 = if super::qwen4exp_w8a8::wide_fast() {
+            crate::layers::try_shipped_kernel(
+                gpu,
+                "qwen4_moe_tc3_plan128",
+                "qwen4_moe_c8_tc3_plan128",
+            )
+        } else {
+            KernelHandle(0)
+        };
+        if plan128.0 != 0 {
+            (plan128, fused, ctas, true)
+        } else {
+            (
+                try_kernel(gpu, M, "qwen4exp_moe_c8_tc3_plan"),
+                fused,
+                ctas,
+                false,
+            )
+        }
     }
 
     /// The requested (tc, units) switches, both off with one warning when the

@@ -243,12 +243,57 @@ impl Qwen4ExpWideRows {
         if self.fp8_m32.0 == 0 || m == 0 || !k.is_multiple_of(512) {
             return Ok(false);
         }
+        let (k_wide, max_m, bn) = if m > 64 {
+            static K128: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
+            let k128 = *K128.get_or_init(|| {
+                crate::layers::try_shipped_kernel(gpu, "fp8_gemv_wide", "fp8_gemv_m128")
+            });
+            if k128.0 != 0 {
+                (k128, 128u32, 8u32)
+            } else {
+                static K64: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
+                let k64 = *K64.get_or_init(|| {
+                    crate::layers::try_shipped_kernel(gpu, "fp8_gemv_wide", "fp8_gemv_m64")
+                });
+                if k64.0 != 0 {
+                    (k64, 64u32, 16u32)
+                } else {
+                    (self.fp8_m32, super::BF16_GEMV_MAX_M, 16u32)
+                }
+            }
+        } else if m > super::BF16_GEMV_MAX_M {
+            static K64: std::sync::OnceLock<KernelHandle> = std::sync::OnceLock::new();
+            let k64 = *K64.get_or_init(|| {
+                crate::layers::try_shipped_kernel(gpu, "fp8_gemv_wide", "fp8_gemv_m64")
+            });
+            if k64.0 != 0 {
+                (k64, 64u32, 16u32)
+            } else {
+                (self.fp8_m32, super::BF16_GEMV_MAX_M, 16u32)
+            }
+        } else {
+            (self.fp8_m32, super::BF16_GEMV_MAX_M, 16u32)
+        };
         let mut first = 0u32;
         while first < m {
-            let rows = (m - first).min(super::BF16_GEMV_MAX_M);
+            let rows = (m - first).min(max_m);
             let a = input.offset(first as usize * k as usize * 2);
             let c = output.offset(first as usize * n as usize * 2);
-            super::fp8_gemv_m32(gpu, self.fp8_m32, a, weight, c, [rows, n, k], stream)?;
+            if max_m > super::BF16_GEMV_MAX_M {
+                KernelLaunch::new(gpu, k_wide)
+                    .grid([div_ceil(n, bn), 1, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(a)
+                    .arg_ptr(weight.weight)
+                    .arg_ptr(weight.row_scale)
+                    .arg_ptr(c)
+                    .arg_u32(rows)
+                    .arg_u32(n)
+                    .arg_u32(k)
+                    .launch(stream)?;
+            } else {
+                super::fp8_gemv_m32(gpu, k_wide, a, weight, c, [rows, n, k], stream)?;
+            }
             first += rows;
         }
         Ok(true)

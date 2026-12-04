@@ -210,7 +210,15 @@ impl MoeLayer {
         if defer_shared && !rs_done {
             run_shared(stream)?;
         }
+        let is_ep_prefill = ctx.comm.is_some() && ctx.config.ep_world_size > 1;
         let pre_blend_split = split && !split_f32;
+        let tp1_fuse_blend = has_shared
+            && !is_ep_prefill
+            && !rs_done
+            && std::env::var_os("ATLAS_MOE_DUMP").is_none();
+        if tp1_fuse_blend && use_overlap {
+            ctx.gpu.stream_wait_event(stream, self.event_b)?;
+        }
         let blended = !rs_done
             && self.unpermute_ep_prefill(
                 expert_down_out,
@@ -222,18 +230,18 @@ impl MoeLayer {
                 h,
                 n,
                 top_k,
-                pre_blend_split.then_some(input),
+                (pre_blend_split || tp1_fuse_blend).then_some(input),
                 ctx,
                 stream,
             )?;
 
         // 8. Blend shared expert: output += sigmoid(dot(input, gate)) * shared
-        // Skip when has_shared == false (no shared expert in this model config).
+        // Skip when has_shared == false (no shared expert in this model config)
+        // or when the fused unpermute already blended it.
         // EP fix: defer shared expert blend until AFTER all-reduce to avoid doubling.
-        let is_ep_prefill = ctx.comm.is_some() && ctx.config.ep_world_size > 1;
-        if has_shared && !is_ep_prefill {
+        if has_shared && !is_ep_prefill && !blended {
             let shared_down_out = ctx.buffers.attn_output();
-            if use_overlap {
+            if use_overlap && !tp1_fuse_blend {
                 ctx.gpu.stream_wait_event(stream, self.event_b)?;
             }
             super::dump::dump_routed_only(ctx.gpu, stream, output, n, h)?;

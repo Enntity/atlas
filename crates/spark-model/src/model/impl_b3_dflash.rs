@@ -77,6 +77,36 @@ impl TransformerModel {
             );
         }
         if hc > 1 {
+            let elem_bytes = crate::layers::ops::hc_elem_bytes(&self.config.model_type);
+            if elem_bytes == 4
+                && let Some((block_out, _)) =
+                    crate::layers::ops::qwen4exp_prefill_seam::peek_pending()
+            {
+                let pending_k = crate::layers::try_shipped_kernel(
+                    self.gpu.as_ref(),
+                    "hc_post_stage_inject",
+                    "hc_contract_strided_pending",
+                );
+                anyhow::ensure!(
+                    pending_k.0 != 0,
+                    "DFlash mHC pending-post capture kernel unavailable"
+                );
+                anyhow::ensure!(
+                    dst_stride.is_multiple_of(2),
+                    "DFlash capture stride must be BF16-aligned"
+                );
+                return spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), pending_k)
+                    .grid([rows as u32, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(arena.hc_streams().offset(row0 * hc * h * 4))
+                    .arg_ptr(block_out.offset(row0 * h * 2))
+                    .arg_ptr(arena.hc_post().offset(row0 * hc * 4))
+                    .arg_ptr(dst)
+                    .arg_u32(h as u32)
+                    .arg_u32(hc as u32)
+                    .arg_u32((dst_stride / 2) as u32)
+                    .launch(stream);
+            }
             static KERNEL: std::sync::OnceLock<spark_runtime::gpu::KernelHandle> =
                 std::sync::OnceLock::new();
             let kernel = match KERNEL.get() {
@@ -104,9 +134,7 @@ impl TransformerModel {
             return spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), kernel)
                 .grid([rows as u32, 1, 1])
                 .block([256, 1, 1])
-                .arg_ptr(arena.hc_streams().offset(
-                    row0 * hc * h * crate::layers::ops::hc_elem_bytes(&self.config.model_type),
-                ))
+                .arg_ptr(arena.hc_streams().offset(row0 * hc * h * elem_bytes))
                 .arg_ptr(dst)
                 .arg_u32(h as u32)
                 .arg_u32(hc as u32)

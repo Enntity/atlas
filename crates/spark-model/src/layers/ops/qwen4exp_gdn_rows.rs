@@ -81,6 +81,50 @@ pub fn gdn_decode_rows(
         return Ok(false);
     }
     let (bf16, fp32) = (2usize, 4usize);
+    if b.states.len() > GDN_ROWS_MAX {
+        const GDN_ROWS_WIDE: usize = 48;
+        static K48: OnceLock<KernelHandle> = OnceLock::new();
+        let k48 = *K48.get_or_init(|| {
+            crate::layers::try_shipped_kernel(
+                gpu,
+                "qwen4_gdn_rows48",
+                "qwen4exp_gdn_decode_fused_rows48",
+            )
+        });
+        if k48.0 != 0 {
+            let (grid_x, block) = super::qwen4exp_decode_fuse::gdn_grid_x_block(nv);
+            for (chunk, states) in b.states.chunks(GDN_ROWS_WIDE).enumerate() {
+                let first = chunk * GDN_ROWS_WIDE;
+                let mut table = [0u64; 2 * GDN_ROWS_WIDE];
+                for (i, &(h, conv)) in states.iter().enumerate() {
+                    table[i] = h.0;
+                    table[GDN_ROWS_WIDE + i] = conv.0;
+                }
+                KernelLaunch::new(gpu, k48)
+                    .grid([grid_x, states.len() as u32, 1])
+                    .block([block, 1, 1])
+                    .arg_words(&table)
+                    .arg_ptr(b.qkvz.offset(first * b.qkvz_stride as usize * bf16))
+                    .arg_ptr(b.conv_w)
+                    .arg_ptr(b.ba_in.offset(first * ba_k as usize * bf16))
+                    .arg_ptr(b.ba_w)
+                    .arg_ptr(b.a_log)
+                    .arg_ptr(b.dt_bias)
+                    .arg_ptr(b.gates.offset(first * 2 * nv as usize * fp32))
+                    .arg_ptr(b.norm_w)
+                    .arg_ptr(b.out.offset(first * (nv * vd) as usize * bf16))
+                    .arg_u32(nk)
+                    .arg_u32(nv)
+                    .arg_u32(ba_k)
+                    .arg_u32(kd)
+                    .arg_u32(b.qkvz_stride)
+                    .arg_f32(l2_eps)
+                    .arg_f32(eps)
+                    .launch(stream)?;
+            }
+            return Ok(true);
+        }
+    }
     for (chunk, states) in b.states.chunks(GDN_ROWS_MAX).enumerate() {
         let first = chunk * GDN_ROWS_MAX;
         // QdfRowStates: h[8], then conv[8]; unused slots stay null.
