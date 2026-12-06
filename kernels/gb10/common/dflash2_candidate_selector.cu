@@ -167,7 +167,11 @@ __device__ __forceinline__ void df2_sel_rank_merge(
 // ([warps, K]); the block merges those by rank.
 __device__ __noinline__ void df2_sel_slice_lists(
     const __nv_bfloat16* __restrict__ row_logits, unsigned int lo, unsigned int hi,
-    unsigned int id_base, float* out_v, unsigned int* out_i,
+    unsigned int id_base,
+#ifdef DF2_SEL_HOT_VOCAB
+    unsigned int hot_split, unsigned int tail_offset,
+#endif
+    float* out_v, unsigned int* out_i,
     float* s_v, unsigned int* s_i
 ) {
     const unsigned int tid = threadIdx.x;
@@ -182,7 +186,11 @@ __device__ __noinline__ void df2_sel_slice_lists(
     }
     for (unsigned int c = lo + tid; c < hi; c += blockDim.x) {
         const float v = __bfloat162float(row_logits[c]);
+#ifdef DF2_SEL_HOT_VOCAB
+        const unsigned int i = (hot_split != 0u && c >= hot_split) ? (c + tail_offset) : (id_base + c);
+#else
         const unsigned int i = id_base + c;
+#endif
         if (!df2_sel_before(v, i, vals[DF2_SEL_MAX_TOP_K - 1], ids[DF2_SEL_MAX_TOP_K - 1])) continue;
         vals[DF2_SEL_MAX_TOP_K - 1] = v;
         ids[DF2_SEL_MAX_TOP_K - 1] = i;
@@ -276,7 +284,11 @@ __device__ __forceinline__ void df2_sel_scan(
 // top) takes the register-list path instead; both are exact.
 __device__ __forceinline__ void df2_sel_slice(
     const __nv_bfloat16* __restrict__ row_logits, unsigned int lo, unsigned int hi,
-    unsigned int id_base, float* out_v, unsigned int* out_i, Df2SelShared& sh
+    unsigned int id_base,
+#ifdef DF2_SEL_HOT_VOCAB
+    unsigned int hot_split, unsigned int tail_offset,
+#endif
+    float* out_v, unsigned int* out_i, Df2SelShared& sh
 ) {
     const unsigned int tid = threadIdx.x;
     const unsigned int lane = tid & 31;
@@ -285,7 +297,11 @@ __device__ __forceinline__ void df2_sel_slice(
     float bv = -INFINITY;
     unsigned int bi = 0xFFFFFFFFu;
     df2_sel_scan(row_logits, lo, hi, [&](unsigned int c, float v) {
+#ifdef DF2_SEL_HOT_VOCAB
+        const unsigned int i = (hot_split != 0u && c >= hot_split) ? (c + tail_offset) : (id_base + c);
+#else
         const unsigned int i = id_base + c;
+#endif
         if (df2_sel_before(v, i, bv, bi)) {
             bv = v;
             bi = i;
@@ -324,7 +340,11 @@ __device__ __forceinline__ void df2_sel_slice(
     const unsigned int ti = sh.tau_i;
     // Pass 2: every candidate that precedes or equals `tau` into the pool.
     df2_sel_scan(row_logits, lo, hi, [&](unsigned int c, float v) {
+#ifdef DF2_SEL_HOT_VOCAB
+        const unsigned int i = (hot_split != 0u && c >= hot_split) ? (c + tail_offset) : (id_base + c);
+#else
         const unsigned int i = id_base + c;
+#endif
         if (df2_sel_before(v, i, tv, ti) || (v == tv && i == ti)) {
             const unsigned int at = atomicAdd(&sh.count, 1u);
             if (at < DF2_SEL_POOL) {
@@ -338,7 +358,12 @@ __device__ __forceinline__ void df2_sel_slice(
     if (n <= DF2_SEL_POOL) {
         df2_sel_rank_merge(sh.v, sh.i, n, out_v, out_i);
     } else {
-        df2_sel_slice_lists(row_logits, lo, hi, id_base, out_v, out_i, sh.v, sh.i);
+        df2_sel_slice_lists(
+            row_logits, lo, hi, id_base,
+#ifdef DF2_SEL_HOT_VOCAB
+            hot_split, tail_offset,
+#endif
+            out_v, out_i, sh.v, sh.i);
     }
 }
 
@@ -390,6 +415,9 @@ __device__ __forceinline__ Df2SelScratch df2_sel_scratch(unsigned int* scratch, 
 // other block.
 __device__ __forceinline__ bool df2_sel_row_topk(
     const __nv_bfloat16* __restrict__ row_logits, unsigned int columns, unsigned int id_base,
+#ifdef DF2_SEL_HOT_VOCAB
+    unsigned int hot_split, unsigned int tail_offset,
+#endif
     const Df2SelScratch& sc, float* row_v, unsigned int* row_i, Df2SelShared& sh
 ) {
     const unsigned int splits = gridDim.x;
@@ -400,7 +428,12 @@ __device__ __forceinline__ bool df2_sel_row_topk(
     const unsigned int hi = min(columns, lo + chunk);
     const unsigned long long rows_base = (unsigned long long)row * splits * DF2_SEL_MAX_TOP_K;
     const unsigned long long base = rows_base + blockIdx.x * DF2_SEL_MAX_TOP_K;
-    df2_sel_slice(row_logits, lo, hi, id_base, sc.cand_v + base, sc.cand_i + base, sh);
+    df2_sel_slice(
+        row_logits, lo, hi, id_base,
+#ifdef DF2_SEL_HOT_VOCAB
+        hot_split, tail_offset,
+#endif
+        sc.cand_v + base, sc.cand_i + base, sh);
     if (!df2_sel_last(sc.row_ticket + row, splits, &sh.last)) return false;
     const unsigned int n = splits * DF2_SEL_MAX_TOP_K;
     for (unsigned int t = threadIdx.x; t < n; t += blockDim.x) {
@@ -681,6 +714,11 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_candidate_selector(
     const unsigned int* __restrict__ ban_depth,
     unsigned int gamma,
     unsigned int vocab_size,
+#ifdef DF2_SEL_HOT_VOCAB
+    unsigned int hot_cols,
+    unsigned int hot_split,
+    unsigned int tail_offset,
+#endif
     unsigned int rank,
     unsigned int top_k,
     unsigned int end0,
@@ -696,11 +734,19 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_candidate_selector(
 
     const unsigned int row = blockIdx.y;
     const Df2SelScratch sc = df2_sel_scratch(scratch, gamma);
+#ifdef DF2_SEL_HOT_VOCAB
+    if (!df2_sel_row_topk(
+            logits + (unsigned long long)row * hot_cols, hot_cols, 0, hot_split, tail_offset, sc,
+            sc.merged_v + row * DF2_SEL_MAX_TOP_K, sc.merged_i + row * DF2_SEL_MAX_TOP_K, sh)) {
+        return;
+    }
+#else
     if (!df2_sel_row_topk(
             logits + (unsigned long long)row * vocab_size, vocab_size, 0, sc,
             sc.merged_v + row * DF2_SEL_MAX_TOP_K, sc.merged_i + row * DF2_SEL_MAX_TOP_K, sh)) {
         return;
     }
+#endif
     // The last row's block walks.
     if (!df2_sel_last(scratch, gamma, &sh.last)) return;
     const unsigned int banned_to = ban_depth ? *ban_depth : 0u;
@@ -737,7 +783,11 @@ extern "C" __global__ void DF2_SEL_BOUNDS dflash2_selector_topk(
     const Df2SelScratch sc = df2_sel_scratch(scratch, gamma);
     unsigned int* out_ids = reinterpret_cast<unsigned int*>(out_lists + gamma * DF2_SEL_MAX_TOP_K);
     df2_sel_row_topk(
-        logits + (unsigned long long)row * row_stride, columns, id_base, sc,
+        logits + (unsigned long long)row * row_stride, columns, id_base,
+#ifdef DF2_SEL_HOT_VOCAB
+        0u, 0u,
+#endif
+        sc,
         out_lists + row * DF2_SEL_MAX_TOP_K, out_ids + row * DF2_SEL_MAX_TOP_K, sh);
 }
 
@@ -1147,6 +1197,11 @@ extern "C" __global__ void dflash2_candidate_selector_batched_conf(
     unsigned int out_stride_words,
     unsigned int conf_gamma,
     unsigned int vocab_size,
+#ifdef DF2_SEL_HOT_VOCAB
+    unsigned int hot_cols,
+    unsigned int hot_split,
+    unsigned int tail_offset,
+#endif
     unsigned int rank,
     unsigned int top_k
 ) {
@@ -1166,8 +1221,13 @@ extern "C" __global__ void dflash2_candidate_selector_batched_conf(
     const unsigned int lane = tid & 31u;
     const unsigned int warp_id = tid >> 5;
 
+#ifdef DF2_SEL_HOT_VOCAB
+    const unsigned int stride_cols = hot_cols;
+#else
+    const unsigned int stride_cols = vocab_size;
+#endif
     const __nv_bfloat16* seq_logits =
-        logits + (unsigned long long)s * (unsigned long long)gamma * (unsigned long long)vocab_size;
+        logits + (unsigned long long)s * (unsigned long long)gamma * (unsigned long long)stride_cols;
     const __nv_bfloat16* seq_proj =
         projected_hidden + (unsigned long long)s * (unsigned long long)gamma * (unsigned long long)rank;
     unsigned int* seq_out = out_tokens + (unsigned long long)s * (unsigned long long)out_stride_words;
@@ -1179,8 +1239,13 @@ extern "C" __global__ void dflash2_candidate_selector_batched_conf(
 
     for (unsigned int row = 0; row < gamma; row++) {
         const __nv_bfloat16* row_logits =
-            seq_logits + (unsigned long long)row * (unsigned long long)vocab_size;
-        df2_sel_slice(row_logits, 0, vocab_size, 0, s_final_v, s_final_i, sh);
+            seq_logits + (unsigned long long)row * (unsigned long long)stride_cols;
+        df2_sel_slice(
+            row_logits, 0, stride_cols, 0,
+#ifdef DF2_SEL_HOT_VOCAB
+            hot_split, tail_offset,
+#endif
+            s_final_v, s_final_i, sh);
         __syncthreads();
 
         if (row == 0) {

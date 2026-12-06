@@ -143,6 +143,7 @@ fn head(gpu: &MockGpuBackend, c: &ModelConfig) -> (Qwen4ExpMtpHead, Calls) {
                 up_w: p(c.hc_mult * h * 64),
                 inject_w: DevicePtr::NULL,
                 rank: c.hc_lowrank,
+                fp8: None,
             }),
         }),
     };

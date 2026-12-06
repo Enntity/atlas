@@ -32,6 +32,7 @@ mod draft_conf;
 pub mod dspine;
 pub mod dual;
 mod fp8_m32;
+mod hot_vocab;
 pub mod inkling;
 mod paged_attn_modules;
 pub mod product_policy;

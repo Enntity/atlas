@@ -70,7 +70,7 @@ pub(crate) use trait_impl::{
 pub(crate) use types::HeadGateActivation;
 pub use types_layer::Qwen3AttentionLayer;
 pub use types_weights::{
-    CompressorWeights, GlmIndexerWeights, HcHeadWeights, HcLowRank, HcSiteWeights, HcWeights,
+    CompressorWeights, GlmIndexerWeights, HcFp8Pair, HcHeadWeights, HcLowRank, HcSiteWeights, HcWeights,
     MlaWeights,
 };
 

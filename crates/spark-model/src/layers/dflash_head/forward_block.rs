@@ -579,6 +579,19 @@ impl BlockDiffusionDraftHead {
             {
                 return Ok(());
             }
+            // Hot-vocab draft head + selector (`ATLAS_DFLASH_HOT_VOCAB=<N>`):
+            // 5x smaller NVFP4 LM head and logit scan, exact full-vocab codebook walk.
+            if self.try_single_hot_vocab_tail(
+                last_token,
+                ban_depth,
+                norm_noise_local,
+                gpu,
+                stream,
+                scratch,
+                grammar_bitmask.is_some(),
+            )? {
+                // Handled logits projection + on-device bilinear selection.
+            } else {
             // Phase G: lm_head GEMM. Largest GEMM in the drafter
             // (γ × vocab=248320). FP8 path uses the small-M kernel
             // fp8_gemm_t_row_scaled_m16 (M_TILE=16, 1 warp/CTA) against
@@ -716,6 +729,7 @@ impl BlockDiffusionDraftHead {
                 markov_embed,
                 markov_bias,
             )?;
+            }
 
             // ── BLOCK-FORWARD PARITY DUMP (Friday 2026-06-11) ──────────────
             // Tests Ronald's theory: is the block-diffusion forward COMPUTING

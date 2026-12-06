@@ -224,7 +224,7 @@ fn pair_step_ms(owners: usize, rows: usize, row_line: bool) -> f32 {
     {
         return f32::INFINITY;
     }
-    if owners == 1 && rows == 2 && !row_line {
+    if owners == 1 && rows == 2 && !row_line && !no_k2_penalty() {
         return pair_step_ms(1, 3, row_line) + super::dflash_width::LONE_TWO_ROWS_MS;
     }
     let t = (owners - 1) as f32 / 3.0;
@@ -375,6 +375,14 @@ impl Policy {
 
 fn flag(name: &str) -> bool {
     std::env::var(name).as_deref() == Ok("1")
+}
+
+/// `ATLAS_DFLASH_CONF_NO_K2_PENALTY=1`: drop GLM-5.3's +10.3 ms `LONE_TWO_ROWS_MS`
+/// surcharge on 2-row (`w=1`) verifies for models like Qwen4-35B-A3B whose 2-row
+/// verify sits cleanly on the linear step-cost line.
+fn no_k2_penalty() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag("ATLAS_DFLASH_CONF_NO_K2_PENALTY"))
 }
 
 pub(crate) fn enabled() -> bool {

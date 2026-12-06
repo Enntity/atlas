@@ -287,6 +287,17 @@ impl BlockDiffusionDraftHead {
             batch_size as usize,
             stream,
         )?;
+        if self.try_batched_hot_vocab_tail(
+            batch_size,
+            eff_gamma as u32,
+            self.batch_query_embed,
+            last_tokens,
+            has_end_ban,
+            ctx,
+            stream,
+        )? {
+            return Ok(());
+        }
         self.batched_head_logits_from(
             self.batch_query_embed,
             batch_size * eff_gamma as u32,

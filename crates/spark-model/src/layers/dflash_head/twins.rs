@@ -69,6 +69,8 @@ pub struct DflashTwins {
     /// `ATLAS_DFLASH_NVFP4_TC=1`: layer projections take the NVFP4 twins on
     /// the tensor-core tiers at any row count (main: only up to 4 rows).
     pub nvfp4_tc: bool,
+    /// Draft-only hot-vocab NVFP4 LM head (`ATLAS_DFLASH_HOT_VOCAB=<N>`).
+    pub lm_head_hot: Option<super::hot_vocab::HotVocabHead>,
     /// NVFP4 twin of the shared BF16 lm_head (`ATLAS_DFLASH_NVFP4_HEAD=1`),
     /// half the MXFP8 bytes, on the tensor-core tiers in 32-row pieces.
     /// Unlike a target NVFP4 head it is the drafter's own copy.
@@ -384,6 +386,9 @@ impl BlockDiffusionDraftHead {
             weight: self.lm_head_shared,
         };
         let (vocab, h) = (self.vocab_size, self.hidden_size);
+        if self.install_hot_vocab_head(gpu)? {
+            return Ok(());
+        }
         if env_on("ATLAS_DFLASH_NVFP4_HEAD") {
             let stream = gpu.default_stream();
             self.twins.lm_head_q4 = Some(crate::weight_map::quantize_to_nvfp4(

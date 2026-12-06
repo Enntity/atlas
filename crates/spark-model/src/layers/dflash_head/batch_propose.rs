@@ -334,6 +334,33 @@ impl BlockDiffusionDraftHead {
                     ctx,
                     stream,
                 )?;
+            } else if self.candidate_selector.is_some()
+                && !walked
+                && self.twins.lm_head_hot.is_some()
+                && !grammar_bitmasks.is_some_and(|m| m.iter().any(|e| e.is_some()))
+            {
+                self.batched_final_norm(batch_rows, ctx, stream)?;
+                let gamma_u32 = u32::try_from(self.gamma)
+                    .map_err(|_| anyhow::anyhow!("DFlash gamma exceeds u32"))?;
+                if !self.try_batched_hot_vocab_tail(
+                    batch_size,
+                    gamma_u32,
+                    self.batch_norm,
+                    last_tokens,
+                    ban_depths.iter().any(|&depth| depth > 0),
+                    ctx,
+                    stream,
+                )? {
+                    self.batched_head_logits(batch_rows, ctx, stream)?;
+                    self.run_batched_dflash2_tail(
+                        batch_size,
+                        last_tokens,
+                        ban_depths.iter().any(|&depth| depth > 0),
+                        None,
+                        ctx,
+                        stream,
+                    )?;
+                }
             } else {
                 if !walked {
                     self.run_batched_tail_base(batch_rows, ctx, stream)?;
