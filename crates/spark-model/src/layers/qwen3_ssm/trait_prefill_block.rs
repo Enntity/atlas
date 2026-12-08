@@ -273,18 +273,9 @@ impl Qwen3SsmLayer {
             None
         };
 
-        let midchunk_points = ctx
-            .midchunk_capture
-            .as_ref()
-            .zip(midcap_idx)
-            .filter(|_| crate::layers::qwen4exp_ckpt::active())
-            .map(|(cap, idx)| (cap, cap.points(idx, num_tokens)))
-            .filter(|(_, pts)| !pts.is_empty());
-        let chunk_tc_ckpt_ok = midchunk_points.as_ref().is_none_or(|(_, pts)| {
-            pts.iter()
-                .all(|(cl, _)| cl.is_multiple_of(crate::layers::qwen4exp_ckpt::CHUNK))
-        });
-        let use_chunk_tc = segs.len() == 1 && self.gdn_chunk_tc_serves(ctx) && chunk_tc_ckpt_ok;
+        let use_chunk_tc = segs.len() == 1
+            && self.gdn_chunk_tc_serves(ctx)
+            && self.chunk_tc_caps(ctx, midcap_idx, num_tokens).is_some();
 
         // ── 7. Batched L2 norm on Q,K for all N tokens ──
         // Q,K are the first 2*key_dim elements of each token's conv_out.
@@ -340,46 +331,16 @@ impl Qwen3SsmLayer {
         // One recurrence a sequence, from its own state.
         if use_chunk_tc {
             let ssm_state = ssm_state_of(&mut *segs[0].2)?;
-            if let Some((cap, points)) = midchunk_points {
-                let _ = crate::layers::qwen4exp_ckpt::take_spine();
-                let mut start = 0usize;
-                for (cl, (h_dst, _)) in points {
-                    self.run_gdn_chunk_tc_single(
-                        ssm_state.h_state,
-                        conv_out_buf.offset(start * conv_dim * bf16),
-                        gates_buf.offset(start * gate_stride * fp32),
-                        gdn_out_buf.offset(start * value_dim * bf16),
-                        cl - start,
-                        ctx,
-                        stream,
-                    )?;
-                    ctx.gpu
-                        .copy_d2d_async(ssm_state.h_state, h_dst, cap.h_bytes, stream)?;
-                    start = cl;
-                }
-                crate::layers::qwen4exp_ckpt::h_captured();
-                if start < num_tokens {
-                    self.run_gdn_chunk_tc_single(
-                        ssm_state.h_state,
-                        conv_out_buf.offset(start * conv_dim * bf16),
-                        gates_buf.offset(start * gate_stride * fp32),
-                        gdn_out_buf.offset(start * value_dim * bf16),
-                        num_tokens - start,
-                        ctx,
-                        stream,
-                    )?;
-                }
-            } else {
-                self.run_gdn_chunk_tc_single(
-                    ssm_state.h_state,
-                    conv_out_buf,
-                    gates_buf,
-                    gdn_out_buf,
-                    num_tokens,
-                    ctx,
-                    stream,
-                )?;
-            }
+            self.run_gdn_chunk_tc_single(
+                ssm_state.h_state,
+                conv_out_buf,
+                gates_buf,
+                gdn_out_buf,
+                num_tokens,
+                midcap_idx,
+                ctx,
+                stream,
+            )?;
         } else {
             for (row0, rows, state) in segs.iter_mut() {
                 let ssm_state = ssm_state_of(&mut **state)?;
