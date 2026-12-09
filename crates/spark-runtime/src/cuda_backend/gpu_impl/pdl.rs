@@ -366,6 +366,11 @@ pub(super) const QWEN4EXP_PDL_KERNELS: &[&str] = &[
     "gated_delta_rule_decode_f32",
     "gated_rms_norm_f32_input_sigmoid",
     "qwen4exp_gdn_decode_fused",
+    // The hardcoded repeat-2 twin of the fused GDN decode (`_r2`): only ever
+    // launched on the qwen4-35b-a3b overlay (which also lists it), but it
+    // shares this source file, so it is listed here too.
+    "qwen4exp_gdn_decode_fused_r2",
+    "qwen4exp_gdn_decode_fused_r2_bf16",
     // Attention mixer.
     "w4a16_gemv_qg",
     "w4a16_gemv_dual",
