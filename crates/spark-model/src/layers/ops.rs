@@ -323,6 +323,8 @@ mod ssm_gdn_batched;
 mod ssm_gdn_defer_tests;
 #[path = "ops/ssm_gdn_snap.rs"]
 mod ssm_gdn_snap;
+#[path = "ops/ssm_h_bf16.rs"]
+mod ssm_h_bf16;
 #[cfg(all(test, feature = "cuda"))]
 #[path = "ops/ssm_gdn_wyn_table_tests.rs"]
 mod ssm_gdn_wyn_table_tests;
@@ -447,6 +449,7 @@ pub use ssm_gdn_a3::*;
 pub use ssm_gdn_b::*;
 pub use ssm_gdn_batched::*;
 pub use ssm_gdn_snap::*;
+pub use ssm_h_bf16::*;
 pub use ssm_mamba::*;
 pub use ssm_mamba_snap::*;
 pub use ssm_preproc::*;
