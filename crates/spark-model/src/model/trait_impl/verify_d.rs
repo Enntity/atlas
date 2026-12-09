@@ -439,17 +439,30 @@ impl TransformerModel {
                 if det_on {
                     det.tap("v_logits", self.buffers.logits(), (0, k), vocab * bf16);
                 }
-                for t in 0..k {
-                    let logits_t = self.buffers.logits().offset(t * vocab * bf16);
-                    let out_t = argmax_out.offset(t * 4);
-                    ops::argmax_bf16(
+                if k > 1 && self.argmax_batch_kernel.0 != 0 {
+                    ops::argmax_bf16_batch(
                         self.gpu.as_ref(),
-                        self.argmax_kernel,
-                        logits_t,
-                        out_t,
+                        self.argmax_batch_kernel,
+                        self.buffers.logits(),
+                        argmax_out,
+                        vocab as u32,
+                        k as u32,
                         vocab as u32,
                         stream,
                     )?;
+                } else {
+                    for t in 0..k {
+                        let logits_t = self.buffers.logits().offset(t * vocab * bf16);
+                        let out_t = argmax_out.offset(t * 4);
+                        ops::argmax_bf16(
+                            self.gpu.as_ref(),
+                            self.argmax_kernel,
+                            logits_t,
+                            out_t,
+                            vocab as u32,
+                            stream,
+                        )?;
+                    }
                 }
             }
 
