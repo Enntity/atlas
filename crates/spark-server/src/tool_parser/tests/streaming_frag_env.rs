@@ -174,3 +174,54 @@ fn bare_function_streams_incrementally_and_emits_call_once() {
         serde_json::json!({"file_path": "/tmp/x.rs", "content": "hello"})
     );
 }
+
+#[test]
+fn bare_function_zero_args_closes_emitted_header_without_duplicate_call() {
+    // Regression for SparkQwen #54: when a bare `<function=NAME>` arrives before
+    // `</function>`, `process_bare_function` emits `ToolCallStart` early. For a
+    // zero-argument call (or optional-only call with omitted params), no
+    // `<parameter=...>` fragment is streamed so `incremental_emitted` stays
+    // false. On `</function>`, the detector must close the already-opened header
+    // with `ToolCallDelta("{}")` + `ToolCallEnd` rather than emitting a second
+    // whole `ToolCall` that leaves the open call unclosed (causing tool-guard
+    // `IncompleteCall` refusals or duplicate headers with guard off).
+    let list_agents: ToolDefinition = serde_json::from_value(serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "list_agents",
+            "description": "List live agents",
+            "parameters": {"type": "object", "properties": {}}
+        }
+    }))
+    .unwrap();
+    let mut det = StreamingToolDetector::new_with_tools(vec![list_agents]);
+    let mut outputs = Vec::new();
+    outputs.extend(det.process("<function=list_agents>\n"));
+    outputs.extend(det.process("</function>"));
+    outputs.extend(det.flush());
+
+    let starts = outputs
+        .iter()
+        .filter(|o| matches!(o, DetectorOutput::ToolCallStart { name, idx: 0, .. } if name == "list_agents"))
+        .count();
+    let deltas = outputs
+        .iter()
+        .filter(|o| matches!(o, DetectorOutput::ToolCallDelta { args, idx: 0 } if args == "{}"))
+        .count();
+    let ends = outputs
+        .iter()
+        .filter(|o| matches!(o, DetectorOutput::ToolCallEnd { idx: 0 }))
+        .count();
+    let whole_calls = outputs
+        .iter()
+        .filter(|o| matches!(o, DetectorOutput::ToolCall(..)))
+        .count();
+
+    assert_eq!(starts, 1, "expected exactly one ToolCallStart");
+    assert_eq!(deltas, 1, "expected one ToolCallDelta(\"{{}}\")");
+    assert_eq!(ends, 1, "expected one ToolCallEnd to close the open header");
+    assert_eq!(
+        whole_calls, 0,
+        "must not emit a duplicate whole ToolCall after ToolCallStart"
+    );
+}

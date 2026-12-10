@@ -336,19 +336,47 @@ impl StreamingToolDetector {
         }
 
         if let Some(end) = bare_function_end(&self.buffer) {
-            // If this call was already streamed incrementally below, its header
-            // and completed params are ALREADY on the wire. Re-emitting a whole
-            // `ToolCall` here would deliver the call TWICE, so close it the way
-            // the `<tool_call>` arm does: residual fragments + `ToolCallEnd`.
-            // These two paths MUST stay mutually exclusive.
-            if !self.buffer_args && self.incremental_emitted {
+            if self.current_tc_name.is_some() {
                 let idx = self.call_counter as usize;
-                let frags = self.stream_ready_fragments(end, true);
-                outputs.extend(frags);
-                outputs.push(DetectorOutput::ToolCallEnd { idx });
-                self.call_counter += 1;
-                self.emitted_tool_calls = true;
+                // If this call was already streamed incrementally below, its header
+                // and completed params are ALREADY on the wire. Re-emitting a whole
+                // `ToolCall` here would deliver the call TWICE, so close it the way
+                // the `<tool_call>` arm does: residual fragments + `ToolCallEnd`.
+                // These two paths MUST stay mutually exclusive.
+                if !self.buffer_args && self.incremental_emitted {
+                    let frags = self.stream_ready_fragments(end, true);
+                    outputs.extend(frags);
+                    outputs.push(DetectorOutput::ToolCallEnd { idx });
+                    self.call_counter += 1;
+                    self.emitted_tool_calls = true;
+                    self.buffer = self.buffer[end..].to_string();
+                    self.reset_call_state();
+                    return true;
+                }
+                // Header was already emitted via `ToolCallStart`, but no argument
+                // fragments were streamed (e.g. a zero-argument call or
+                // `ATLAS_BUFFER_TOOL_ARGS=1`). Close the open header with
+                // `ToolCallDelta` + `ToolCallEnd` instead of emitting a duplicate
+                // complete `ToolCall` that leaves `idx` unclosed.
+                let block = self.buffer[..end].to_string();
                 self.buffer = self.buffer[end..].to_string();
+                let (_, calls) = parse_bare_function_calls(&block);
+                let mut calls = calls.into_iter();
+                if let Some(tc) = calls.next() {
+                    outputs.push(DetectorOutput::ToolCallDelta {
+                        args: tc.function.arguments,
+                        idx,
+                    });
+                    outputs.push(DetectorOutput::ToolCallEnd { idx });
+                    self.call_counter += 1;
+                    self.emitted_tool_calls = true;
+                }
+                for tc in calls {
+                    let extra_idx = self.call_counter as usize;
+                    self.call_counter += 1;
+                    self.emitted_tool_calls = true;
+                    outputs.push(DetectorOutput::ToolCall(tc, extra_idx));
+                }
                 self.reset_call_state();
                 return true;
             }
