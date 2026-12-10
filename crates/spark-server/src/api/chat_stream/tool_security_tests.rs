@@ -12,7 +12,8 @@ fn request() -> ir::ChatRequest {
             {"type":"function","function":{"name":"get_url",
             "parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}},
             {"type":"function","function":{"name":"write_document",
-            "parameters":{"type":"object","properties":{"content":{"type":"string"}},"required":["content"]}}}], "max_tokens":192
+            "parameters":{"type":"object","properties":{"content":{"type":"string"}},"required":["content"]}}},
+            {"type":"function","function":{"name":"list_agents","parameters":{"type":"object","properties":{}}}}], "max_tokens":192
     }))
     .unwrap();
     wire.into()
@@ -476,4 +477,22 @@ fn a_streaming_guard_holds_poolside_calls_its_detector_holds() {
     handle_tool_call_end(&mut s, &c, 0, &mut out);
     assert!(out.is_empty(), "{out:?}");
     assert_blocked(&finish(&mut s, &c));
+}
+
+#[test]
+fn tool_guard_allows_streamed_bare_zero_arg_call() {
+    use ir::{FinishReason::ToolCalls as TC, StreamDelta as D};
+    let (c, mut s) = setup(false);
+    assert!(dispatch(&mut s, &c, "<function=list_agents>\n").is_empty());
+    let out = dispatch(&mut s, &c, "</function>");
+    let is_start = |d: &&D| matches!(d, D::ToolCallStart { .. });
+    assert_eq!(out.iter().filter(is_start).count(), 1, "{out:?}");
+    let args = |d: &D| matches!(d, D::ToolCallArgs { fragment, .. } if fragment == "{}");
+    assert!(out.iter().any(args), "{out:?}");
+    let done = finish(&mut s, &c);
+    let ok = |d: &D| matches!(d, D::Finish { reason, guard_stop: None, .. } if *reason == TC);
+    assert!(
+        done.iter().any(ok) && !done.iter().any(|d| matches!(d, D::Content { .. })),
+        "{done:?}"
+    );
 }
