@@ -109,14 +109,6 @@ pub(crate) fn resolve_topology(
         // Both pair and chain under expert TP run the grouped 2-row verify
         // path (no fused `forward_k2` overhead).
         crate::scheduler::set_pair_expert_tp(config.expert_tp && tp_size >= 2);
-        // The MTP head (`--speculative`) runs unsharded on rank 0 from the
-        // TP=1 view of the config; a DFlash drafter has not been tried here.
-        if config.model_type == "qwen4_exp" && args.dflash {
-            anyhow::bail!(
-                "qwen4_exp: --dflash is not supported with --tp-size {tp_size} yet; \
-                 use --speculative (MTP)"
-            );
-        }
         if !config.num_attention_heads.is_multiple_of(tp_size) {
             anyhow::bail!(
                 "TP requires num_attention_heads ({}) divisible by tp_size ({})",

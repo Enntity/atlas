@@ -76,9 +76,9 @@ impl TransformerModel {
     ) -> anyhow::Result<Option<glm_sp::CaptureScope>> {
         let c = &self.config;
         let Some(sp) = sp.filter(|sp| {
-            sp.ranks > 2
-                && c.dflash_capture_layers.contains(&layer)
-                && c.dflash_ctx_window.is_none_or(|w| w > sp.rows)
+            c.dflash_capture_layers.contains(&layer)
+                && ((sp.ranks > 2 && c.dflash_ctx_window.is_none_or(|w| w > sp.rows))
+                    || c.model_type == "qwen4_exp")
         }) else {
             return Ok(None);
         };

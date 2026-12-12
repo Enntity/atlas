@@ -434,7 +434,7 @@ impl TransformerModel {
                     allow.is_none(),
                     "masked verify needs the GLM vocab-split head, which declined"
                 );
-                self.lm_head_batched(normed, k as u32, self.buffers.logits(), stream)?;
+                self.lm_head_batched_tp(normed, k, stream)?;
                 let vocab = self.config.vocab_size;
                 if det_on {
                     det.tap("v_logits", self.buffers.logits(), (0, k), vocab * bf16);

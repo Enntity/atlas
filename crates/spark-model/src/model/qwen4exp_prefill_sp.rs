@@ -120,7 +120,6 @@ impl TransformerModel {
             // scratch layout by `min(rows, slab)` (always `slab` then).
             && split >= slab
             && rows - split >= slab
-            && c.dflash_capture_layers.is_empty()
             && first_layer + 1 < c.num_hidden_layers
             && !crate::layers::ple::dump::tapping()
             && comm.supports_exchange_async(split.max(rows - split) * c.hidden_size * 2);
