@@ -7,7 +7,7 @@
 // launch so M=65..128 verify reads all 256 routed experts ONCE instead of twice.
 // Routed experts with >64 hits are already split into <=64-entry units.
 
-#include "../../qwen3.8-flash-next/nvfp4/qwen4exp_moe_c8.cuh"
+#include "qwen4exp_moe_c8.cuh"
 
 #define TC3_RMAX 64u
 #define TC3_WS_DONE (C8_WS_ROWS + C8_SLOTS_MAX)

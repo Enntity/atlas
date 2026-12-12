@@ -175,7 +175,6 @@ impl Qwen3SsmLayer {
             || vd != 128
             || num_tokens == 0
             || !value_dim.is_multiple_of(32)
-            || crate::layers::glm_sp::current().is_some()
             || crate::layers::ple::dump::tapping()
             || std::env::var_os("ATLAS_GDN_DUMP").is_some()
         {
@@ -195,28 +194,46 @@ impl Qwen3SsmLayer {
         if k.0 == 0 {
             return Ok(false);
         }
-        let Ok(act) = ops::mx_act_scratch(ctx.buffers, num_tokens, value_dim) else {
+        if ops::mx_act_scratch(ctx.buffers, num_tokens, value_dim).is_err() {
             return Ok(false);
-        };
+        }
         let inner_pad = ops::mx_lt_inner_pad(value_dim) as u32;
-        let items = (nv as u64) * (num_tokens as u64);
-        spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, k)
-            .grid([items.div_ceil(8) as u32, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(gdn_out)
-            .arg_ptr(z_base)
-            .arg_ptr(self.ssm.norm.weight)
-            .arg_ptr(act.q)
-            .arg_ptr(act.sf)
-            .arg_u32(vd)
-            .arg_f32(eps)
-            .arg_u32(value_dim as u32)
-            .arg_u32(qkvz_size)
-            .arg_u32(nv)
-            .arg_u32(num_tokens as u32)
-            .arg_u32(inner_pad)
-            .launch(stream)?;
-        out_op.gemm(act, out_proj_buf, num_tokens, stream)?;
+        let h = ctx.config.hidden_size;
+        let run_range = |r0: usize, rows: usize, s: u64| -> Result<()> {
+            let act = ops::mx_act_scratch(ctx.buffers, rows, value_dim)?;
+            let items = (nv as u64) * (rows as u64);
+            spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, k)
+                .grid([items.div_ceil(8) as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(gdn_out.offset(r0 * value_dim * 2))
+                .arg_ptr(z_base.offset(r0 * qkvz_size as usize * 2))
+                .arg_ptr(self.ssm.norm.weight)
+                .arg_ptr(act.q)
+                .arg_ptr(act.sf)
+                .arg_u32(vd)
+                .arg_f32(eps)
+                .arg_u32(value_dim as u32)
+                .arg_u32(qkvz_size)
+                .arg_u32(nv)
+                .arg_u32(rows as u32)
+                .arg_u32(inner_pad)
+                .launch(s)?;
+            out_op.gemm(act, out_proj_buf.offset(r0 * h * 2), rows, s)
+        };
+        if let Some(sp) = crate::layers::glm_sp::current().filter(|sp| sp.total() == num_tokens)
+            && crate::layers::qwen4exp_sp_pipe::compute_and_reduce_scatter(
+                sp,
+                out_proj_buf,
+                h,
+                ctx,
+                stream,
+                run_range,
+                |_| Ok(()),
+            )?
+        {
+            return Ok(true);
+        }
+        run_range(0, num_tokens, stream)?;
         self.ssm_tp_all_reduce(out_proj_buf, num_tokens, ctx, stream)?;
         Ok(true)
     }

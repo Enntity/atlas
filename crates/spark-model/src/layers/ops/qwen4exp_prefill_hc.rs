@@ -172,7 +172,14 @@ pub(super) fn prefill_arm(
     {
         KernelHandle(0)
     } else {
-        crate::layers::try_shipped_kernel(gpu, "hc_post_stage_inject", "hc_post_stage_inject_bf16")
+        let fname = match hidden {
+            2048 => Some("hc_post_stage_inject_bf16"),
+            2560 => Some("hc_post_stage_inject_bf16_h2560"),
+            _ => None,
+        };
+        fname
+            .map(|f| crate::layers::try_shipped_kernel(gpu, "hc_post_stage_inject", f))
+            .unwrap_or(KernelHandle(0))
     };
     let exact = up_mix_exact();
     let k = HcFastKernels {
@@ -268,7 +275,7 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
         && c.inject
         && k.up_mix.is_some()
         && k.post_stage_inject.0 != 0
-        && c.hidden == 2048
+        && (c.hidden == 2048 || c.hidden == 2560)
         && c.hc_mult == 4
         && !c.w.inject_w.is_null();
     // 1. normed (and, folded, the previous sublayer's post into the highway,
@@ -276,7 +283,7 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
     match io.fold {
         Some(f) if fused_inject => KernelLaunch::new(gpu, k.post_stage_inject)
             .grid([ts, 1, 1])
-            .block([256, 1, 1])
+            .block([c.hidden / 8, 1, 1])
             .arg_ptr(f.block_out)
             .arg_ptr(io.streams)
             .arg_ptr(f.inj)

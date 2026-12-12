@@ -28,25 +28,26 @@ __device__ __forceinline__ float qhpi_sigmoid(float x) {
     return 1.0f / (1.0f + __expf(-x));
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16(
-    const __nv_bfloat16* __restrict__ block_out, // [T, 2048] BF16
-    float* __restrict__ streams,                 // [T, 4, 2048] FP32 (in-place)
+template <unsigned int H, unsigned int WARPS>
+__device__ __forceinline__ void hc_post_stage_inject_impl(
+    const __nv_bfloat16* __restrict__ block_out, // [T, H] BF16
+    float* __restrict__ streams,                 // [T, 4, H] FP32 (in-place)
     const float* inj_in,                         // [T, 4] FP32 (may alias inj_out)
-    const float* __restrict__ hc_norm_w,         // [8192] FP32
-    const __nv_bfloat16* __restrict__ inject_w,  // [4, 8192] BF16
-    __nv_bfloat16* __restrict__ normed_out,      // [T, 8192] BF16
+    const float* __restrict__ hc_norm_w,         // [4*H] FP32
+    const __nv_bfloat16* __restrict__ inject_w,  // [4, 4*H] BF16
+    __nv_bfloat16* __restrict__ normed_out,      // [T, 4*H] BF16
     float* inj_out,                              // [T, 4] FP32 (may alias inj_in)
     const unsigned int hidden_size,
     const unsigned int hc,
     const float eps
 ) {
-    if (hidden_size != 2048u || hc != 4u) return;
+    if (hidden_size != H || hc != 4u) return;
 
     const unsigned int t = blockIdx.x;
     const unsigned int tid = threadIdx.x;
     const unsigned int lane = tid & 31u;
     const unsigned int warp = tid >> 5;
-    constexpr unsigned int H = 2048u;
+    constexpr unsigned int THREADS = WARPS * 32u;
     constexpr unsigned int HC_DIM = 4u * H;
 
     const __nv_bfloat16* xb = block_out + (size_t)t * H;
@@ -54,19 +55,19 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16(
     __nv_bfloat16* out = normed_out + (size_t)t * HC_DIM;
 
     __shared__ float smem_rms[4];
-    __shared__ float smem_red[4][8];
+    __shared__ float smem_red[4][WARPS];
 
     // Load row t's previous-sublayer injection weights before anything writes inj_out.
     const float4 w4 = *reinterpret_cast<const float4*>(inj_in + (size_t)t * 4u);
     const float wv[4] = {w4.x, w4.y, w4.z, w4.w};
 
-    // 256 threads x 4 floats/iter x 2 iters = 2048 columns per stream.
+    // THREADS threads x 4 floats/iter x 2 iters = H columns per stream.
     float4 v[2][4];
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     #pragma unroll
     for (int k = 0; k < 2; ++k) {
-        const unsigned int d4 = (tid + (unsigned int)k * 256u) * 4u;
+        const unsigned int d4 = (tid + (unsigned int)k * THREADS) * 4u;
         const uint2 xb_u2 = *reinterpret_cast<const uint2*>(xb + d4);
         const float2 xf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xb_u2.x));
         const float2 xf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xb_u2.y));
@@ -103,7 +104,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16(
     if (tid < 4u) {
         float tot = 0.0f;
         #pragma unroll
-        for (int w = 0; w < 8; ++w) tot += smem_red[tid][w];
+        for (unsigned int w = 0u; w < WARPS; ++w) tot += smem_red[tid][w];
         smem_rms[tid] = rsqrtf(tot / (float)H + eps);
     }
     __syncthreads();
@@ -111,7 +112,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16(
     float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
     for (int k = 0; k < 2; ++k) {
-        const unsigned int d4 = (tid + (unsigned int)k * 256u) * 4u;
+        const unsigned int d4 = (tid + (unsigned int)k * THREADS) * 4u;
         #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const unsigned int i = (unsigned int)s * H + d4;
@@ -156,9 +157,43 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16(
     if (tid < 4u) {
         float tot = 0.0f;
         #pragma unroll
-        for (int w = 0; w < 8; ++w) tot += smem_red[tid][w];
+        for (unsigned int w = 0u; w < WARPS; ++w) tot += smem_red[tid][w];
         inj_out[(size_t)t * 4u + tid] = 2.0f * qhpi_sigmoid(tot * 0.25f);
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16(
+    const __nv_bfloat16* __restrict__ block_out, // [T, 2048] BF16
+    float* __restrict__ streams,                 // [T, 4, 2048] FP32 (in-place)
+    const float* inj_in,                         // [T, 4] FP32 (may alias inj_out)
+    const float* __restrict__ hc_norm_w,         // [8192] FP32
+    const __nv_bfloat16* __restrict__ inject_w,  // [4, 8192] BF16
+    __nv_bfloat16* __restrict__ normed_out,      // [T, 8192] BF16
+    float* inj_out,                              // [T, 4] FP32 (may alias inj_in)
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    hc_post_stage_inject_impl<2048u, 8u>(
+        block_out, streams, inj_in, hc_norm_w, inject_w, normed_out, inj_out,
+        hidden_size, hc, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(320, 4) hc_post_stage_inject_bf16_h2560(
+    const __nv_bfloat16* __restrict__ block_out, // [T, 2560] BF16
+    float* __restrict__ streams,                 // [T, 4, 2560] FP32 (in-place)
+    const float* inj_in,                         // [T, 4] FP32 (may alias inj_out)
+    const float* __restrict__ hc_norm_w,         // [10240] FP32
+    const __nv_bfloat16* __restrict__ inject_w,  // [4, 10240] BF16
+    __nv_bfloat16* __restrict__ normed_out,      // [T, 10240] BF16
+    float* inj_out,                              // [T, 4] FP32 (may alias inj_in)
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    hc_post_stage_inject_impl<2560u, 10u>(
+        block_out, streams, inj_in, hc_norm_w, inject_w, normed_out, inj_out,
+        hidden_size, hc, eps);
 }
 
 // Contract the FP32 mHC highway with a still-pending deferred `hc_post` applied

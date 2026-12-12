@@ -138,6 +138,30 @@ impl MoeLayer {
             return self.forward_batched(input, num_tokens, ctx, stream);
         }
 
+        // Opt-in small-M NVFP4 prefill short-circuit (`ATLAS_QWEN4EXP_PREFILL_SMALL_MOE_ROWS=1`):
+        // routes short non-SP prefills (e.g. 1..=64-token warm prefix-cache replay tails)
+        // through persistent TC3 `forward_rows` instead of scanning all 256 local experts
+        // in `moe_w4a4` (~6 ms vs ~58 ms across 48 layers at N=16).
+        if !cfg!(atlas_hip)
+            && num_tokens >= 1
+            && num_tokens <= 64
+            && !defer_shared_hc
+            && self.lora.is_none()
+            && crate::layers::glm_sp::current().is_none()
+            && {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| {
+                    std::env::var("ATLAS_QWEN4EXP_PREFILL_SMALL_MOE_ROWS").as_deref() == Ok("1")
+                })
+            }
+            && (num_tokens == 1 || self.rows_pair_eligible(num_tokens, ctx))
+            && self
+                .forward_rows(input, num_tokens, None, ctx, stream)?
+                .is_some()
+        {
+            return Ok(());
+        }
+
         // NVFP4 experts on native HIP: below ATLAS_HIP_MOE_GROUPED_MIN_TOKENS
         // route to the per-token batched path, like the bf16/fp8 arms above.
         // cfg gate: NVIDIA byte-unchanged.

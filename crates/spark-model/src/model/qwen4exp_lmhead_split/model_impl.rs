@@ -31,11 +31,40 @@ impl TransformerModel {
         stream: u64,
     ) -> Result<()> {
         let h = self.config.hidden_size;
+        let gpu = self.gpu.as_ref();
+        let (rows32, n32, h32) = (rows as u32, n as u32, h as u32);
+        if let Some(ref fp8) = self.lm_head_fp8 {
+            ensure!(pitch == n, "fp8 lm_head split writes rows {n} apart");
+            let shard = crate::weight_map::Fp8DenseWeight {
+                weight: fp8.weight.offset(first * h),
+                row_scale: fp8.row_scale.offset(first * 4),
+            };
+            if self.qwen4exp_wide_rows.try_fp8_m32(
+                gpu,
+                input,
+                &shard,
+                out,
+                (rows32, n32, h32),
+                stream,
+            )? {
+                return Ok(());
+            }
+            return (0..rows).try_for_each(|r| {
+                ops::dense_gemv_fp8w(
+                    gpu,
+                    self.dense_gemv_fp8w_kernel,
+                    input.offset(r * h * BF16),
+                    &shard,
+                    out.offset(r * pitch * BF16),
+                    n32,
+                    h32,
+                    stream,
+                )
+            });
+        }
         let weight = DenseWeight {
             weight: self.lm_head_weight.weight.offset(first * h * BF16),
         };
-        let gpu = self.gpu.as_ref();
-        let (rows32, n32, h32) = (rows as u32, n as u32, h as u32);
         match arith {
             HeadArith::Gemm => {
                 ensure!(pitch == n, "dense_gemm head writes rows {n} apart");
@@ -107,9 +136,11 @@ impl TransformerModel {
         };
         [
             (!comm.supports_peer_exchange_async(), "peer_exchange"),
-            (self.lm_head_fp8.is_some(), "lm_head_fp8"),
             (self.lm_head_nvfp4.is_some(), "lm_head_nvfp4"),
-            (self.lm_head_weight.weight.is_null(), "no_bf16_head"),
+            (
+                self.lm_head_fp8.is_none() && self.lm_head_weight.weight.is_null(),
+                "no_bf16_head",
+            ),
             (self.overlays.is_some(), "overlays"),
             (
                 self.logit_softcap_kernel.0 != 0 || self.logit_softcap_fp32_kernel.0 != 0,

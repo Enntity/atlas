@@ -25,6 +25,7 @@ impl Qwen3SsmLayer {
     }
 
     /// Whether this pass needs a mid-chunk recurrent checkpoint capture.
+    #[allow(dead_code)]
     pub(super) fn midchunk_ckpt_needed(
         &self,
         ctx: &ForwardContext,

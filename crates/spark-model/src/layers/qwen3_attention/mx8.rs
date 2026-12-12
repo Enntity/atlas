@@ -189,7 +189,6 @@ impl Qwen3AttentionLayer {
             || n == 0
             || !nq_hd.is_multiple_of(32)
             || !gate_stride.is_multiple_of(8)
-            || crate::layers::glm_sp::current().is_some()
             || std::env::var_os("ATLAS_OP_DUMP").is_some()
         {
             return Ok(None);
@@ -213,25 +212,45 @@ impl Qwen3AttentionLayer {
         if k.0 == 0 {
             return Ok(None);
         }
-        let Ok(act) = ops::mx_act_scratch(ctx.buffers, n as usize, nq_hd as usize) else {
+        if ops::mx_act_scratch(ctx.buffers, n as usize, nq_hd as usize).is_err() {
             return Ok(None);
-        };
+        }
         let inner_pad = ops::mx_lt_inner_pad(nq_hd as usize) as u32;
-        let blocks = ((n as u64) * ((nq_hd / 8) as u64)).div_ceil(256) as u32;
-        spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, k)
-            .grid([blocks, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(attn_out)
-            .arg_ptr(gate_base)
-            .arg_ptr(act.q)
-            .arg_ptr(act.sf)
-            .arg_u32(n)
-            .arg_u32(nq_hd)
-            .arg_u32(gate_stride)
-            .arg_u32(inner_pad)
-            .launch(stream)?;
         let o_out = ctx.buffers.norm_output();
-        o_op.gemm(act, o_out, n as usize, stream)?;
+        let h = ctx.config.hidden_size;
+        let run_range = |r0: usize, rows: usize, s: u64| -> Result<()> {
+            let act = ops::mx_act_scratch(ctx.buffers, rows, nq_hd as usize)?;
+            let blocks = ((rows as u64) * ((nq_hd / 8) as u64)).div_ceil(256) as u32;
+            spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, k)
+                .grid([blocks, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(attn_out.offset(r0 * nq_hd as usize * 2))
+                .arg_ptr(gate_base.offset(r0 * gate_stride as usize * 2))
+                .arg_ptr(act.q)
+                .arg_ptr(act.sf)
+                .arg_u32(rows as u32)
+                .arg_u32(nq_hd)
+                .arg_u32(gate_stride)
+                .arg_u32(inner_pad)
+                .launch(s)?;
+            o_op.gemm(act, o_out.offset(r0 * h * 2), rows, s)
+        };
+        if let Some(sp) = crate::layers::glm_sp::current().filter(|sp| sp.total() == n as usize)
+            && crate::layers::qwen4exp_sp_pipe::rs_offered()
+            && crate::layers::qwen4exp_sp_pipe::compute_and_reduce_scatter(
+                sp,
+                o_out,
+                h,
+                ctx,
+                stream,
+                run_range,
+                |_| Ok(()),
+            )?
+        {
+            crate::layers::qwen4exp_sp_pipe::rs_took();
+            return Ok(Some(o_out));
+        }
+        run_range(0, n as usize, stream)?;
         Ok(Some(o_out))
     }
 }
