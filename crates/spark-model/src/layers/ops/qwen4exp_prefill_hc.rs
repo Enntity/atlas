@@ -62,6 +62,42 @@ pub fn hc_requested() -> bool {
     })
 }
 
+/// `ATLAS_QWEN4EXP_PREFILL_HC_BF16=1`: keep the SP-split prefill mHC highway
+/// (layers 2..47) in BF16 (20 KB/tok instead of 40 KB/tok), converting at SP
+/// entry and exit. Decode and PLE stay FP32.
+pub fn bf16_hw_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        hc_requested()
+            && !hc_gemm_disabled()
+            && matches!(
+                std::env::var("ATLAS_QWEN4EXP_PREFILL_HC_BF16").as_deref(),
+                Ok("1") | Ok("true")
+            )
+    })
+}
+
+thread_local! {
+    static BF16_HW_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub struct Bf16HwGuard(bool);
+
+impl Drop for Bf16HwGuard {
+    fn drop(&mut self) {
+        BF16_HW_ACTIVE.with(|c| c.set(self.0));
+    }
+}
+
+pub fn enter_bf16_hw() -> Bf16HwGuard {
+    let prev = BF16_HW_ACTIVE.with(|c| c.replace(true));
+    Bf16HwGuard(prev)
+}
+
+pub fn bf16_hw_active() -> bool {
+    BF16_HW_ACTIVE.with(std::cell::Cell::get)
+}
+
 /// `ATLAS_QWEN4EXP_PREFILL_HC_CHECK=<n>`: slabs left to cross-check (`1` or
 /// `true` means 16). Synchronizing and allocating; diagnostic only.
 fn check_left() -> &'static std::sync::atomic::AtomicI64 {
@@ -280,7 +316,42 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
         && !c.w.inject_w.is_null();
     // 1. normed (and, folded, the previous sublayer's post into the highway,
     //    plus fused inject_w dot product into io.inj when available).
+    let bf16_hw = bf16_hw_active() && c.hidden == 2560 && c.hc_mult == 4;
+    let fused_inject = if bf16_hw {
+        io.fold.is_some() && c.inject && k.up_mix.is_some() && !c.w.inject_w.is_null()
+    } else {
+        fused_inject
+    };
     match io.fold {
+        Some(f) if bf16_hw => {
+            let k_hw = crate::layers::try_shipped_kernel(
+                gpu,
+                "hc_post_stage_inject",
+                "hc_post_stage_inject_bf16_hw_h2560",
+            );
+            anyhow::ensure!(
+                k_hw.0 != 0,
+                "ATLAS_QWEN4EXP_PREFILL_HC_BF16: hc_post_stage_inject_bf16_hw_h2560 missing"
+            );
+            KernelLaunch::new(gpu, k_hw)
+                .grid([ts, 1, 1])
+                .block([320, 1, 1])
+                .arg_ptr(f.block_out)
+                .arg_ptr(io.streams)
+                .arg_ptr(f.inj)
+                .arg_ptr(c.w.norm_w)
+                .arg_ptr(if fused_inject {
+                    c.w.inject_w
+                } else {
+                    DevicePtr::NULL
+                })
+                .arg_ptr(c.normed)
+                .arg_ptr(io.inj)
+                .arg_u32(c.hidden)
+                .arg_u32(c.hc_mult)
+                .arg_f32(c.eps)
+                .launch(stream)?;
+        }
         Some(f) if fused_inject => KernelLaunch::new(gpu, k.post_stage_inject)
             .grid([ts, 1, 1])
             .block([c.hidden / 8, 1, 1])

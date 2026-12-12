@@ -106,10 +106,18 @@ impl TransformerModel {
         }
 
         // ── 6. Final norm on LAST token only ──
+        let exact_direct_hit = proc_count == 1
+            && seq.collect_prompt_logprobs.is_none()
+            && crate::model::mtp_carry::exact_direct()
+            && seq
+                .marconi_exact_snap
+                .is_some_and(|s| self.ssm_snapshots.has_hidden(s));
         let last_token_offset = hidden_stream_offset_tokens + proc_count - 1;
         let last_hidden = hidden.offset(last_token_offset * h * fp32);
         let normed = self.buffers.norm_output();
-        self.final_norm_rows(last_hidden, normed, 1, stream)?;
+        if !exact_direct_hit {
+            self.final_norm_rows(last_hidden, normed, 1, stream)?;
+        }
 
         // ATLAS_LAYER_H_PREFILL: post-final-norm sum (pairs with the
         // per-layer ATLAS_LAYER_HP lines).
@@ -166,14 +174,16 @@ impl TransformerModel {
         // The redundant 1-token forward is otherwise harmless (its KV write
         // duplicates already-cached values).
         if let Some(snap_id) = seq.marconi_exact_snap {
-            self.ssm_snapshots.restore(
-                snap_id,
-                seq.slot_idx,
-                &self.ssm_pool,
-                self.gpu.as_ref(),
-                stream,
-            )?;
-            self.exact_hit_reapply_aux(seq, snap_id, stream)?;
+            if !exact_direct_hit {
+                self.ssm_snapshots.restore(
+                    snap_id,
+                    seq.slot_idx,
+                    &self.ssm_pool,
+                    self.gpu.as_ref(),
+                    stream,
+                )?;
+                self.exact_hit_reapply_aux(seq, snap_id, stream)?;
+            }
             if self.ssm_snapshots.has_hidden(snap_id) {
                 self.ssm_snapshots
                     .restore_hidden(snap_id, normed, self.gpu.as_ref(), stream)?;
@@ -350,7 +360,8 @@ impl TransformerModel {
                 super::super::super::block_mgmt::cache_acquires_refs(&acquired, kv_cache);
             }
         } else if self.ssm_snapshots.is_enabled()
-            && !crate::model::mtp_carry::marconi_prefill_only()
+            && (!crate::model::mtp_carry::marconi_prefill_only()
+                || crate::model::mtp_carry::marconi_exact())
         {
             if std::env::var("ATLAS_SSM_SAVE_DUMP").is_ok() {
                 self.ssm_pool.debug_state_checksum(

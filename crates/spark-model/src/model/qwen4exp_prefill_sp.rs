@@ -151,6 +151,118 @@ impl TransformerModel {
         Ok(())
     }
 
+    /// Enter the split, optionally compacting the local rows of the FP32
+    /// highway into BF16 (`ATLAS_QWEN4EXP_PREFILL_HC_BF16=1`) for layers 2..47.
+    /// Returns `true` when the highway is now BF16 at row 0 (`[sp.rows, 4, H]`).
+    pub(super) fn qwen4exp_sp_compact_maybe_bf16(
+        &self,
+        sp: SpRows,
+        allow_bf16: bool,
+        stream: u64,
+    ) -> Result<bool> {
+        let c = &self.config;
+        let f32_row = self.qwen4exp_hc_row();
+        let bf16_row = c.hc_mult * c.hidden_size * 2;
+        let hc_size = self.buffers.sizes().hc_streams;
+        let fits = allow_bf16
+            && crate::layers::ops::qwen4exp_prefill_hc::bf16_hw_requested()
+            && c.hidden_size == 2560
+            && c.hc_mult == 4
+            && crate::layers::ops::hc_elem_bytes(&c.model_type) == 4
+            && !self.buffers.hc_lowrank_scratch().is_null()
+            && !crate::layers::ops::qwen4exp_rowinv::decode_active()
+            && sp.rows * (f32_row + bf16_row) <= hc_size
+            && (sp.row0 == 0 || sp.rows * bf16_row <= sp.row0 * f32_row);
+        if fits {
+            let k_to_bf16 = crate::layers::try_shipped_kernel(
+                self.gpu.as_ref(),
+                "hc_post_stage_inject",
+                "hc_f32_to_bf16",
+            );
+            let k_to_f32 = crate::layers::try_shipped_kernel(
+                self.gpu.as_ref(),
+                "hc_post_stage_inject",
+                "hc_bf16_to_f32",
+            );
+            let k_post = crate::layers::try_shipped_kernel(
+                self.gpu.as_ref(),
+                "hc_post_stage_inject",
+                "hc_post_bf16_hw_h2560",
+            );
+            let k_stage = crate::layers::try_shipped_kernel(
+                self.gpu.as_ref(),
+                "hc_post_stage_inject",
+                "hc_pre_stage_bf16_hw_h2560",
+            );
+            let k_fuse = crate::layers::try_shipped_kernel(
+                self.gpu.as_ref(),
+                "hc_post_stage_inject",
+                "hc_post_stage_inject_bf16_hw_h2560",
+            );
+            if k_to_bf16.0 != 0
+                && k_to_f32.0 != 0
+                && k_post.0 != 0
+                && k_stage.0 != 0
+                && k_fuse.0 != 0
+            {
+                let streams = self.buffers.hc_streams();
+                let n_vec4 = (sp.rows * c.hc_mult * c.hidden_size / 4) as u32;
+                if sp.row0 > 0 {
+                    // Non-overlapping: dst [0, sp.rows*20KB) <= src start sp.row0*40KB.
+                    spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), k_to_bf16)
+                        .grid([n_vec4.div_ceil(256), 1, 1])
+                        .block([256, 1, 1])
+                        .arg_ptr(streams.offset(sp.row0 * f32_row))
+                        .arg_ptr(streams)
+                        .arg_u32(n_vec4)
+                        .launch(stream)?;
+                } else {
+                    // Non-overlapping: stage starts at sp.rows*40KB.
+                    let stage = streams.offset(sp.rows * f32_row);
+                    spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), k_to_bf16)
+                        .grid([n_vec4.div_ceil(256), 1, 1])
+                        .block([256, 1, 1])
+                        .arg_ptr(streams)
+                        .arg_ptr(stage)
+                        .arg_u32(n_vec4)
+                        .launch(stream)?;
+                    self.gpu.copy_d2d_async(stage, streams, sp.rows * bf16_row, stream)?;
+                }
+                return Ok(true);
+            }
+        }
+        self.qwen4exp_sp_compact(sp, stream)?;
+        Ok(false)
+    }
+
+    /// Exit the BF16 highway scope: convert `[0, sp.rows)` BF16 back to FP32
+    /// in place so post-layer `share_row0` and MTP capture read FP32 as usual.
+    pub(super) fn qwen4exp_sp_uncompact_bf16_to_f32(&self, sp: SpRows, stream: u64) -> Result<()> {
+        let c = &self.config;
+        let f32_row = self.qwen4exp_hc_row();
+        let bf16_row = c.hc_mult * c.hidden_size * 2;
+        let streams = self.buffers.hc_streams();
+        let stage = streams.offset(sp.rows * f32_row);
+        self.gpu.copy_d2d_async(streams, stage, sp.rows * bf16_row, stream)?;
+        let k_to_f32 = crate::layers::try_shipped_kernel(
+            self.gpu.as_ref(),
+            "hc_post_stage_inject",
+            "hc_bf16_to_f32",
+        );
+        anyhow::ensure!(
+            k_to_f32.0 != 0,
+            "ATLAS_QWEN4EXP_PREFILL_HC_BF16: hc_bf16_to_f32 missing"
+        );
+        let n_vec4 = (sp.rows * c.hc_mult * c.hidden_size / 4) as u32;
+        spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), k_to_f32)
+            .grid([n_vec4.div_ceil(256), 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(stage)
+            .arg_ptr(streams)
+            .arg_u32(n_vec4)
+            .launch(stream)
+    }
+
     /// Bytes of one highway row.
     pub(super) fn qwen4exp_hc_row(&self) -> usize {
         self.config.hc_mult

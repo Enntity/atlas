@@ -42,12 +42,49 @@ impl MoeLayer {
             ctx,
             stream,
             |r0, n, s| {
+                let row = r0 * hidden as usize * 2;
+                let out_slice = output.offset(row);
+                let perm_slice = DevicePtr(token_to_perm.0 + route(r0));
+                let ids_slice = DevicePtr(topk_ids.0 + route(r0));
+                let w_slice = DevicePtr(topk_weights.0 + route(r0));
+                if let Some(input) = blend {
+                    let k_fused = crate::layers::try_kernel(
+                        ctx.gpu,
+                        "moe_q38_unpermute_blend",
+                        "moe_q38_unpermute_blend",
+                    );
+                    if k_fused.0 != 0 && (hidden / 8).is_multiple_of(32) {
+                        let (local_start, local_end) = if ctx.config.ep_world_size > 1 {
+                            let (s, e) = ctx.config.local_expert_range();
+                            (s as u32, e as u32)
+                        } else {
+                            (0u32, ctx.config.num_experts as u32)
+                        };
+                        return spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, k_fused)
+                            .grid([n as u32, 1, 1])
+                            .block([hidden / 8, 1, 1])
+                            .arg_ptr(expert_out)
+                            .arg_ptr(out_slice)
+                            .arg_ptr(perm_slice)
+                            .arg_ptr(ids_slice)
+                            .arg_ptr(w_slice)
+                            .arg_ptr(ctx.buffers.attn_output().offset(row))
+                            .arg_ptr(input.offset(row))
+                            .arg_ptr(self.weights.shared_expert_gate.weight)
+                            .arg_u32(hidden)
+                            .arg_u32(n as u32)
+                            .arg_u32(topk)
+                            .arg_u32(local_start)
+                            .arg_u32(local_end)
+                            .launch(s);
+                    }
+                }
                 let served = self.try_q38_unpermute(
                     expert_out,
-                    output.offset(r0 * hidden as usize * 2),
-                    DevicePtr(token_to_perm.0 + route(r0)),
-                    DevicePtr(topk_ids.0 + route(r0)),
-                    DevicePtr(topk_weights.0 + route(r0)),
+                    out_slice,
+                    perm_slice,
+                    ids_slice,
+                    w_slice,
                     [hidden, n as u32, topk],
                     ctx,
                     s,
@@ -56,11 +93,10 @@ impl MoeLayer {
                 let Some(input) = blend else {
                     return Ok(());
                 };
-                let row = r0 * hidden as usize * 2;
                 ops::moe_batched_blend(
                     ctx.gpu,
                     self.moe_batched_blend,
-                    output.offset(row),
+                    out_slice,
                     ctx.buffers.attn_output().offset(row),
                     input.offset(row),
                     self.weights.shared_expert_gate.weight,

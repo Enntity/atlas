@@ -174,11 +174,16 @@ pub(super) fn hc_pre_gemm(
     let mx = super::qwen4exp_w8a8::take_target(num_tokens, hidden_size)
         .filter(|_| fast.as_ref().is_some_and(|k| k.emits_mx()));
 
+    let hw_elem = if qwen4exp_prefill_hc::bf16_hw_active() {
+        2
+    } else {
+        4
+    };
     let mut t0 = 0u32;
     while t0 < num_tokens {
         let ts = slab.min(num_tokens - t0);
         let io = HcSlabIo {
-            streams: streams.offset(t0 as usize * hc_dim * 4),
+            streams: streams.offset(t0 as usize * hc_dim * hw_elem),
             y: y_out.offset(t0 as usize * hidden_size as usize * 2),
             inj: inj_out.offset(t0 as usize * hc_mult as usize * 4),
             fold: fold.map(|f| HcPostFold {
@@ -215,6 +220,27 @@ pub(super) fn hc_slab_default(c: &HcPrefillCall, io: &HcSlabIo, stream: u64) -> 
 
 /// normed = rmsnorm(highway) * norm_w, BF16, over the slab's rows.
 pub(super) fn hc_stage(c: &HcPrefillCall, io: &HcSlabIo, stream: u64) -> Result<()> {
+    if qwen4exp_prefill_hc::bf16_hw_active() && c.hidden == 2560 && c.hc_mult == 4 {
+        let k_hw = crate::layers::try_shipped_kernel(
+            c.gpu,
+            "hc_post_stage_inject",
+            "hc_pre_stage_bf16_hw_h2560",
+        );
+        anyhow::ensure!(
+            k_hw.0 != 0,
+            "ATLAS_QWEN4EXP_PREFILL_HC_BF16: hc_pre_stage_bf16_hw_h2560 missing"
+        );
+        return KernelLaunch::new(c.gpu, k_hw)
+            .grid([io.ts, 1, 1])
+            .block([320, 1, 1])
+            .arg_ptr(io.streams)
+            .arg_ptr(c.w.norm_w)
+            .arg_ptr(c.normed)
+            .arg_u32(c.hidden)
+            .arg_u32(c.hc_mult)
+            .arg_f32(c.eps)
+            .launch(stream);
+    }
     KernelLaunch::new(
         c.gpu,
         c.gpu.kernel("hyper_connection", "hc_pre_stage_bf16")?,

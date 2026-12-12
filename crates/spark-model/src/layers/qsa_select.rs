@@ -12,6 +12,9 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use super::{QsaIndexer, QsaSeqState};
 use crate::layers::ops;
 
+#[path = "qsa_select_fp8.rs"]
+mod fp8_shadow;
+
 impl QsaIndexer {
     /// Stage 2: per-query prefill selection for ANY prefill chunk. Chunk
     /// rows whose GLOBAL position (`seq_start + row`) is at or past the
@@ -160,9 +163,38 @@ impl QsaIndexer {
             normed,
             seq_start,
         };
+        let fp8_shadow = fp8_shadow::QsaFp8Shadow::try_build(
+            gpu,
+            k_pool,
+            v_pool,
+            block_table_dev,
+            total,
+            block_size,
+            nq,
+            self.nkv_attn,
+            self.hd_attn,
+            self.ratio,
+            topk as u32,
+            stream,
+        )?;
         // ATLAS_QWEN4EXP_PREFILL_QSA_SPLIT: under SP each rank selects every
         // other slab and the pair swaps the lists (`qsa_select_sp`).
         let attend = |first_pos: usize, rows: usize, lists: DevicePtr| {
+            if let Some(sh) = fp8_shadow.as_ref() {
+                let first_row = first_pos - seq_start;
+                return sh.attend_slab(
+                    gpu,
+                    q_roped.offset(first_row * q_row * 2),
+                    lists,
+                    attn_ctx.offset(first_row * q_row * 2),
+                    rows as u32,
+                    first_pos as u32,
+                    topk as u32,
+                    nq,
+                    inv_sqrt_d,
+                    stream,
+                );
+            }
             self.prefill_attend_slab(
                 gpu,
                 q_roped,

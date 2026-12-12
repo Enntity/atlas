@@ -311,11 +311,18 @@ impl TransformerModel {
             && self
                 .gpu
                 .ships_kernel("hc_post_stage_inject", "hc_contract_strided_pending");
+        let mut bf16_hw_scope = None;
         for (i, layer) in self.layers.iter().enumerate().skip(first_layer) {
             crate::det_trace::set_layer(i);
             if let Some(p) = qsp.filter(|p| p.active && i == p.first_layer) {
-                self.qwen4exp_sp_compact(p.sp, stream)?;
+                let allow_bf16 = !pausable
+                    && !p.check
+                    && self.config.dflash_capture_layers.is_empty()
+                    && !dump_hyper_rms
+                    && !probe_hp;
+                let bf16_hw = self.qwen4exp_sp_compact_maybe_bf16(p.sp, allow_bf16, stream)?;
                 sp_scope = Some(crate::layers::glm_sp::enter(p.sp));
+                bf16_hw_scope = bf16_hw.then(crate::layers::ops::qwen4exp_prefill_hc::enter_bf16_hw);
                 sp = Some(p.sp);
             }
             let dflash_needs_no_defer = self.config.dflash_capture_layers.contains(&i)
@@ -572,6 +579,11 @@ impl TransformerModel {
             }
         }
         drop(sp_scope);
+        if bf16_hw_scope.take().is_some()
+            && let Some(sp) = sp
+        {
+            self.qwen4exp_sp_uncompact_bf16_to_f32(sp, stream)?;
+        }
         if let Some(sp) = sp {
             sp.all_gather(hidden, self.config.hidden_size, &ctx, stream)?;
             // qwen4_exp: both ranks' highway row 0 as unsplit (the drafter

@@ -298,6 +298,28 @@ pub fn hc_post_lowrank(
     hc_mult: u32,
     stream: u64,
 ) -> Result<()> {
+    // SP-scoped BF16 mHC prefill highway (`ATLAS_QWEN4EXP_PREFILL_HC_BF16=1`).
+    if super::qwen4exp_prefill_hc::bf16_hw_active() && hidden_size == 2560 && hc_mult == 4 {
+        let k_hw = crate::layers::try_shipped_kernel(
+            gpu,
+            "hc_post_stage_inject",
+            "hc_post_bf16_hw_h2560",
+        );
+        anyhow::ensure!(
+            k_hw.0 != 0,
+            "ATLAS_QWEN4EXP_PREFILL_HC_BF16: hc_post_bf16_hw_h2560 missing"
+        );
+        return KernelLaunch::new(gpu, k_hw)
+            .grid([num_tokens, 1, 1])
+            .block([320, 1, 1])
+            .arg_ptr(block_out)
+            .arg_ptr(residual)
+            .arg_ptr(inj)
+            .arg_ptr(out)
+            .arg_u32(hidden_size)
+            .arg_u32(hc_mult)
+            .launch(stream);
+    }
     // ATLAS_QWEN4EXP_HC_FAST: four d per thread over (T, H/4/block) blocks
     // instead of one block per token. Elementwise, so bit-identical.
     if hc_fast() && hidden_size.is_multiple_of(4) && hc_vec_aligned(&[block_out, residual, out]) {

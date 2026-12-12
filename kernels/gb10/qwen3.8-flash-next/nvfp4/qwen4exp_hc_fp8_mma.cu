@@ -207,7 +207,16 @@ extern "C" __global__ void hc_quant_up_blk32x4_fp8(
     __syncthreads();
     const float m = s_max[0];
     const float inv = (m > 0.0f) ? (448.0f / m) : 0.0f;
-    dst[idx] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3));
+    // Store in warp-coalesced layout [H/32, 4, rank/16, 4(e), 32(lane=g*4+q), 4(b)]
+    // so every hcm8_ld_u32 in hcm8_finish reads one contiguous 128-byte cache line.
+    const unsigned ks = r >> 4;
+    const unsigned q = (r >> 2) & 3u;
+    const unsigned e = r & 3u;
+    const unsigned g = lane >> 2;
+    const unsigned b = lane & 3u;
+    const size_t dst_idx =
+        (((((size_t)blk * 4u + s) * (rows >> 4) + ks) * 4u + e) * 32u + (g * 4u + q)) * 4u + b;
+    dst[dst_idx] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3));
 }
 
 // ── down + injection rows (block-32 FP8 FP16-MMA down_w, exact BF16 inject_w) ─
@@ -480,14 +489,15 @@ __device__ __forceinline__ void hcm8_finish(
     const unsigned d0 = blockIdx.x * DW;
     const unsigned nks = rank / 16u / WK;
     const unsigned ks0 = wk * nks;
-    const uint8_t* ub = up_fp8 + (size_t)(16u * ks0 + 4u * q) * hc_dim + s * H + d0 + 4u * g;
+    const uint8_t* ub =
+        up_fp8 + ((((size_t)blockIdx.x * 4u + s) * (rank >> 4) + ks0) * 512u) + (size_t)lane * 4u;
     const float* up_s_blk = up_s + (size_t)blockIdx.x * rank;
 
     unsigned ur[U][4];
     #pragma unroll
     for (unsigned u = 0; u < U; ++u) {
         #pragma unroll
-        for (unsigned e = 0; e < 4; ++e) hcm8_ld_u32(ub + (size_t)(16u * u + e) * hc_dim, ur[u][e]);
+        for (unsigned e = 0; e < 4; ++e) hcm8_ld_u32(ub + (size_t)u * 512u + (size_t)e * 128u, ur[u][e]);
     }
 
     uint2* s_b = reinterpret_cast<uint2*>(smem);
@@ -524,7 +534,8 @@ __device__ __forceinline__ void hcm8_finish(
         for (unsigned e = 0; e < 4; ++e) raw[e] = ur[u][e];
         if (reload) {
             #pragma unroll
-            for (unsigned e = 0; e < 4; ++e) hcm8_ld_u32(ub + (size_t)(16u * (k + U) + e) * hc_dim, ur[u][e]);
+            for (unsigned e = 0; e < 4; ++e)
+                hcm8_ld_u32(ub + (size_t)(k + U) * 512u + (size_t)e * 128u, ur[u][e]);
         }
         unsigned w[4][MT];
         #pragma unroll
