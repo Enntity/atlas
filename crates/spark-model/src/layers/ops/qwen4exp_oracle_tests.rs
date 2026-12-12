@@ -223,6 +223,7 @@ fn make_site(g: &dyn GpuBackend, rng: &mut Rng, inject: bool) -> Site {
             },
             rank: RANK,
             fp8: None,
+            prefill_mx: None,
         },
         norm,
         down,

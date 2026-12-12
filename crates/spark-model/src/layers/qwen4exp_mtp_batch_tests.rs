@@ -144,6 +144,7 @@ fn head(gpu: &MockGpuBackend, c: &ModelConfig) -> (Qwen4ExpMtpHead, Calls) {
                 inject_w: DevicePtr::NULL,
                 rank: c.hc_lowrank,
                 fp8: None,
+                prefill_mx: None,
             }),
         }),
     };

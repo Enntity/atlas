@@ -156,7 +156,9 @@ pub(super) fn hc_pre_gemm(
     );
     // The fast arm's fused up+mix reads the `[hc_dim, rank]` copy too. Once
     // per call, not once per slab -- `up_wt` does not depend on `t0`.
-    if !call.lt || fast.as_ref().is_some_and(|k| k.reads_up_wt()) {
+    // Wave 2E MXFP8/FP8 prefill reads load-time quantized `up_t_fp8` directly.
+    let uses_mx = fast.is_some() && qwen4exp_prefill_hc::uses_prefill_mx(w, hidden_size, hc_mult);
+    if !uses_mx && (!call.lt || fast.as_ref().is_some_and(|k| k.reads_up_wt())) {
         let k_tr = gpu.kernel("hyper_connection", "hc_transpose_bf16")?;
         KernelLaunch::new(gpu, k_tr)
             .grid([(hc_dim as u32).div_ceil(32), rank.div_ceil(32), 1])

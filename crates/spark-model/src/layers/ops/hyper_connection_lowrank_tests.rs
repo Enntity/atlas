@@ -179,6 +179,7 @@ fn site_weights(g: &dyn GpuBackend, f: &Fixture, site: &str, inject: bool) -> Hc
         },
         rank: f.rank,
         fp8: None,
+        prefill_mx: None,
     }
 }
 

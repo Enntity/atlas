@@ -98,6 +98,29 @@ pub fn bf16_hw_active() -> bool {
     BF16_HW_ACTIVE.with(std::cell::Cell::get)
 }
 
+/// `ATLAS_QWEN4EXP_PREFILL_HC_MX8=1`: inside the BF16 highway scope, emit MXFP8
+/// `normed`, run `hc_low` on SM120 MXFP8 tensor cores, and run `hc_up_mix` on
+/// FP8 E4M3 `m16n8k32` tensor cores (eliminating `hc_transpose_bf16`).
+pub fn prefill_mx_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bf16_hw_requested()
+            && matches!(
+                std::env::var("ATLAS_QWEN4EXP_PREFILL_HC_MX8").as_deref(),
+                Ok("1") | Ok("true")
+            )
+    })
+}
+
+pub(super) fn uses_prefill_mx(w: &HcLowRank, hidden: u32, hc_mult: u32) -> bool {
+    bf16_hw_active()
+        && prefill_mx_requested()
+        && hidden == 2560
+        && hc_mult == 4
+        && w.rank.is_multiple_of(64)
+        && w.prefill_mx.is_some()
+}
+
 /// `ATLAS_QWEN4EXP_PREFILL_HC_CHECK=<n>`: slabs left to cross-check (`1` or
 /// `true` means 16). Synchronizing and allocating; diagnostic only.
 fn check_left() -> &'static std::sync::atomic::AtomicI64 {
@@ -305,6 +328,9 @@ pub(super) fn hc_slab_fast(
 }
 
 fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -> Result<()> {
+    if uses_prefill_mx(c.w, c.hidden, c.hc_mult) {
+        return slab_fast_mx(c, io, stream);
+    }
     let gpu = c.gpu;
     let ts = io.ts;
     let fused_inject = io.fold.is_some()
@@ -420,6 +446,144 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
     .arg_f32(1.0f32 / c.hc_mult as f32);
     match mx {
         Some(((_, pad), _)) => launch.arg_u32(pad).launch(stream),
+        None => launch.launch(stream),
+    }
+}
+
+/// Wave 2E MXFP8/FP8 prefill slab (inside the SP BF16 highway scope):
+///   1. BF16 highway post/stage + exact BF16 inject -> MXFP8 `normed_q`/`normed_sf`
+///      (10.3 KB/tok instead of 20 KB/tok, fits inside `c.normed` scratch);
+///   2. SM120 MXFP8 `down_mx8.gemm` -> `c.low` (`[ts, rank]` BF16);
+///   3. Fused `hc_silu_scale_fp8` -> `low_fp8`/`low_scale` inside `c.up_pre`;
+///   4. `hc_up_mix_fp8_nt[_mx]` (`m16n8k32.e4m3.e4m3`) reading `up_t_fp8` and
+///      `normed_q`/`normed_sf` -> `io.y` (+ optional MXFP8 `y_q`/`y_sf`).
+fn slab_fast_mx(c: &HcPrefillCall, io: &HcSlabIo, stream: u64) -> Result<()> {
+    let gpu = c.gpu;
+    let ts = io.ts;
+    let pmx = c
+        .w
+        .prefill_mx
+        .expect("uses_prefill_mx checked prefill_mx.is_some()");
+    let hc_dim = c.hc_dim() as usize;
+    let normed_q = c.normed;
+    let normed_sf = c.normed.offset((ts as usize * hc_dim).next_multiple_of(256));
+    let inject_w = if c.inject && !c.w.inject_w.is_null() {
+        c.w.inject_w
+    } else {
+        DevicePtr::NULL
+    };
+    match io.fold {
+        Some(f) => {
+            let k_hw = crate::layers::try_shipped_kernel(
+                gpu,
+                "hc_post_stage_inject",
+                "hc_post_stage_inject_bf16_hw_h2560_mx",
+            );
+            anyhow::ensure!(
+                k_hw.0 != 0,
+                "ATLAS_QWEN4EXP_PREFILL_HC_MX8: hc_post_stage_inject_bf16_hw_h2560_mx missing"
+            );
+            KernelLaunch::new(gpu, k_hw)
+                .grid([ts, 1, 1])
+                .block([320, 1, 1])
+                .arg_ptr(f.block_out)
+                .arg_ptr(io.streams)
+                .arg_ptr(f.inj)
+                .arg_ptr(c.w.norm_w)
+                .arg_ptr(inject_w)
+                .arg_ptr(normed_q)
+                .arg_ptr(normed_sf)
+                .arg_ptr(io.inj)
+                .arg_u32(c.hidden)
+                .arg_u32(c.hc_mult)
+                .arg_f32(c.eps)
+                .launch(stream)?;
+        }
+        None => {
+            let k_hw = crate::layers::try_shipped_kernel(
+                gpu,
+                "hc_post_stage_inject",
+                "hc_pre_stage_bf16_hw_h2560_mx",
+            );
+            anyhow::ensure!(
+                k_hw.0 != 0,
+                "ATLAS_QWEN4EXP_PREFILL_HC_MX8: hc_pre_stage_bf16_hw_h2560_mx missing"
+            );
+            KernelLaunch::new(gpu, k_hw)
+                .grid([ts, 1, 1])
+                .block([320, 1, 1])
+                .arg_ptr(io.streams)
+                .arg_ptr(c.w.norm_w)
+                .arg_ptr(inject_w)
+                .arg_ptr(normed_q)
+                .arg_ptr(normed_sf)
+                .arg_ptr(io.inj)
+                .arg_u32(c.hidden)
+                .arg_u32(c.hc_mult)
+                .arg_f32(c.eps)
+                .launch(stream)?;
+        }
+    }
+
+    // 2. low_pre = normed_mx x down_mx8^T  [ts, rank] BF16 on SM120 MXFP8 TCs.
+    pmx.down.gemm(
+        super::MxAct {
+            q: normed_q,
+            sf: normed_sf,
+        },
+        c.low,
+        ts as usize,
+        stream,
+    )?;
+
+    // 3. low_fp8, low_scale = quant_row_fp8(silu(low_pre / hc)).
+    let low_fp8 = c.up_pre;
+    let low_scale = c
+        .up_pre
+        .offset((ts as usize * c.rank() as usize).next_multiple_of(256));
+    let k_silu = crate::layers::try_shipped_kernel(gpu, "hc_post_stage_inject", "hc_silu_scale_fp8");
+    anyhow::ensure!(
+        k_silu.0 != 0,
+        "ATLAS_QWEN4EXP_PREFILL_HC_MX8: hc_silu_scale_fp8 missing"
+    );
+    KernelLaunch::new(gpu, k_silu)
+        .grid([ts, 1, 1])
+        .block([32, 1, 1])
+        .arg_ptr(c.low)
+        .arg_ptr(low_fp8)
+        .arg_ptr(low_scale)
+        .arg_u32(ts)
+        .arg_u32(c.rank())
+        .arg_f32(1.0f32 / c.hc_mult as f32)
+        .launch(stream)?;
+
+    // 4. y (+ optional MXFP8 y_q/y_sf) = mean_s sigmoid(low_fp8 x up_t_fp8^T) * normed_mx.
+    let k_name = if io.mx.is_some() {
+        "hc_up_mix_fp8_nt_mx"
+    } else {
+        "hc_up_mix_fp8_nt"
+    };
+    let k_up = gpu.kernel("hyper_connection", k_name)?;
+    let launch = KernelLaunch::new(gpu, k_up)
+        .grid([c.hidden / HUM_BD, ts.div_ceil(HUM_BM), 1])
+        .block([256, 1, 1])
+        .arg_ptr(low_fp8)
+        .arg_ptr(low_scale)
+        .arg_ptr(pmx.up_t_fp8)
+        .arg_ptr(pmx.up_t_scale)
+        .arg_ptr(normed_q)
+        .arg_ptr(normed_sf)
+        .arg_ptr(io.y);
+    let launch = match io.mx {
+        Some((act, _)) => launch.arg_ptr(act.q).arg_ptr(act.sf),
+        None => launch,
+    }
+    .arg_u32(ts)
+    .arg_u32(c.hidden)
+    .arg_u32(c.rank())
+    .arg_f32(1.0f32 / c.hc_mult as f32);
+    match io.mx {
+        Some((_, pad)) => launch.arg_u32(pad).launch(stream),
         None => launch.launch(stream),
     }
 }

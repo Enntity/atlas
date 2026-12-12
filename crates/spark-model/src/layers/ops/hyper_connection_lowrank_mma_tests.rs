@@ -114,6 +114,7 @@ fn hc_mma_rows_are_invariant_and_accurate() {
         inject_w: upload(g, &inject),
         rank: RANK,
         fp8: None,
+        prefill_mx: None,
     };
     let nx = upload(g, &normed);
     let (solo, got) = (Outs::new(g), Outs::new(g));

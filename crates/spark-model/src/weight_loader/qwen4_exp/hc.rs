@@ -28,7 +28,10 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 use spark_runtime::weights::WeightStore;
 
-use crate::layers::qwen3_attention::{HcFp8Pair, HcHeadWeights, HcLowRank, HcSiteWeights};
+use crate::layers::ops::{self, MxW8a8};
+use crate::layers::qwen3_attention::{
+    HcFp8Pair, HcHeadWeights, HcLowRank, HcPrefillMx, HcSiteWeights,
+};
 use crate::weight_map::{dense, dense_keep_f32};
 
 /// Flips every `input_mix_weight_up` from the checkpoint's `[hc*H, rank]` to
@@ -65,6 +68,12 @@ pub(super) struct UpTranspose<'a> {
     fp8_quant_up: KernelHandle,
     hidden: u32,
     fp8_cache: HashMap<u64, (DevicePtr, DevicePtr)>,
+    /// Optional MXFP8/FP8 prefill quantizers (`ATLAS_QWEN4EXP_PREFILL_HC_MX8=1`).
+    mx_quant_act: KernelHandle,
+    mx_quant_up_row: KernelHandle,
+    mx_down_cache: HashMap<u64, MxW8a8>,
+    mx_up_cache: HashMap<u64, (DevicePtr, DevicePtr)>,
+    mx_down_pinned: bool,
 }
 
 impl<'a> UpTranspose<'a> {
@@ -93,6 +102,32 @@ impl<'a> UpTranspose<'a> {
         } else {
             (KernelHandle(0), KernelHandle(0))
         };
+        let mx_on = matches!(
+            std::env::var("ATLAS_QWEN4EXP_PREFILL_HC_MX8").as_deref(),
+            Ok("1") | Ok("true")
+        );
+        let (mx_quant_act, mx_quant_up_row) =
+            if mx_on && config.hc_mult == 4 && hidden == 2560 && cols.is_multiple_of(64) {
+                let ka = crate::layers::try_kernel(gpu, ops::MXFP8_ACT_MODULE, ops::MX_QUANT_KERNEL);
+                let ku = crate::layers::try_shipped_kernel(
+                    gpu,
+                    "hc_post_stage_inject",
+                    "hc_quant_up_row_fp8",
+                );
+                if ka.0 != 0 && ku.0 != 0 {
+                    tracing::info!(
+                        "qwen4_exp mHC: ATLAS_QWEN4EXP_PREFILL_HC_MX8=1 active (MXFP8 down_w + row-FP8 up_t)"
+                    );
+                    (ka, ku)
+                } else {
+                    tracing::warn!(
+                        "qwen4_exp mHC: ATLAS_QWEN4EXP_PREFILL_HC_MX8=1 requested but quantizer kernels absent"
+                    );
+                    (KernelHandle(0), KernelHandle(0))
+                }
+            } else {
+                (KernelHandle(0), KernelHandle(0))
+            };
         Ok(Self {
             gpu,
             kernel: gpu.kernel("hyper_connection", "hc_transpose_bf16")?,
@@ -104,6 +139,11 @@ impl<'a> UpTranspose<'a> {
             fp8_quant_up,
             hidden,
             fp8_cache: HashMap::new(),
+            mx_quant_act,
+            mx_quant_up_row,
+            mx_down_cache: HashMap::new(),
+            mx_up_cache: HashMap::new(),
+            mx_down_pinned: false,
         })
     }
 
@@ -185,6 +225,87 @@ impl<'a> UpTranspose<'a> {
         }))
     }
 
+    /// Quantize `up_w` BEFORE `apply()` transposes it, while it is still in its
+    /// checkpoint `[hc*H, rank]` row-major layout (`ATLAS_QWEN4EXP_PREFILL_HC_MX8=1`).
+    fn quantize_prefill_up_t(&mut self, up_w_orig: DevicePtr) -> Result<Option<(DevicePtr, DevicePtr)>> {
+        if self.mx_quant_up_row.0 == 0 || self.mx_quant_act.0 == 0 {
+            return Ok(None);
+        }
+        if let Some(&pair) = self.mx_up_cache.get(&up_w_orig.0) {
+            return Ok(Some(pair));
+        }
+        let n_rows = self.rows; // hc*H = 10240
+        let rank = self.cols; // 320
+        let dst = self
+            .gpu
+            .alloc(n_rows as usize * rank as usize)
+            .context("qwen4_exp mHC prefill FP8 up_t alloc")?;
+        let scale = self
+            .gpu
+            .alloc(n_rows as usize * 4)
+            .context("qwen4_exp mHC prefill FP8 up_t_scale alloc")?;
+        let stream = self.gpu.default_stream();
+        KernelLaunch::new(self.gpu, self.mx_quant_up_row)
+            .grid([n_rows, 1, 1])
+            .block([32, 1, 1])
+            .arg_ptr(up_w_orig)
+            .arg_ptr(dst)
+            .arg_ptr(scale)
+            .arg_u32(n_rows)
+            .arg_u32(rank)
+            .launch(stream)?;
+        self.gpu.synchronize(stream)?;
+        self.mx_up_cache.insert(up_w_orig.0, (dst, scale));
+        Ok(Some((dst, scale)))
+    }
+
+    fn quantize_prefill_down_mx(&mut self, down_w: DevicePtr) -> Result<Option<MxW8a8>> {
+        if self.mx_quant_act.0 == 0 || self.mx_quant_up_row.0 == 0 {
+            return Ok(None);
+        }
+        if let Some(&mx) = self.mx_down_cache.get(&down_w.0) {
+            return Ok(Some(mx));
+        }
+        let n = self.cols as usize; // rank = 320
+        let k = self.rows as usize; // hc*H = 10240
+        let q = self
+            .gpu
+            .alloc(n * k)
+            .context("qwen4_exp mHC prefill MXFP8 down_q alloc")?;
+        let sf_bytes = ops::mx_lt_scale_bytes(n, k);
+        let sf = self
+            .gpu
+            .alloc(sf_bytes)
+            .context("qwen4_exp mHC prefill MXFP8 down_sf alloc")?;
+        let stream = self.gpu.default_stream();
+        self.gpu.memset_async(sf, 0, sf_bytes, stream)?;
+        ops::mxfp8_quant_act(
+            self.gpu,
+            self.mx_quant_act,
+            down_w,
+            k as u32,
+            q,
+            sf,
+            n as u32,
+            k as u32,
+            stream,
+        )?;
+        self.gpu.synchronize(stream)?;
+        let mut mx = MxW8a8 {
+            data: q,
+            sf,
+            n,
+            k,
+            pinned: true,
+        };
+        if !self.mx_down_pinned {
+            mx = mx.pinned_timed(2048, stream);
+            self.mx_down_pinned = true;
+        }
+        self.mx_down_cache.insert(down_w.0, mx);
+        Ok(Some(mx))
+    }
+
     /// Transpose `up_w` in place. Copy out to staging, transpose back over the
     /// original — the two layouts are the same byte count, so the weight keeps
     /// its address and nothing downstream has to be re-pointed.
@@ -231,6 +352,7 @@ fn load_site(
             .with_context(|| format!("qwen4_exp mHC: {prefix}.{name}.weight"))
     };
     let up_w = g("input_mix_weight_up")?;
+    let prefill_up_t = tr.quantize_prefill_up_t(up_w)?;
     tr.apply(up_w)
         .with_context(|| format!("qwen4_exp mHC: transposing {prefix}.input_mix_weight_up"))?;
     // `hc_norm` feeds kernels declared `const float*`: keep an F32 checkpoint
@@ -241,6 +363,14 @@ fn load_site(
         .with_context(|| format!("qwen4_exp mHC: {prefix}.hc_norm.weight"))?;
     let down_w = g("input_mix_weight_down")?;
     let fp8 = tr.quantize_site_fp8(down_w, up_w)?;
+    let prefill_mx = match (prefill_up_t, tr.quantize_prefill_down_mx(down_w)?) {
+        (Some((up_t_fp8, up_t_scale)), Some(down)) => Some(HcPrefillMx {
+            down,
+            up_t_fp8,
+            up_t_scale,
+        }),
+        _ => None,
+    };
     Ok(HcLowRank {
         norm_w,
         down_w,
@@ -252,6 +382,7 @@ fn load_site(
         },
         rank,
         fp8,
+        prefill_mx,
     })
 }
 

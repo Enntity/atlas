@@ -177,6 +177,18 @@ pub struct HcFp8Pair {
     pub up_scale: DevicePtr,
 }
 
+/// Optional MXFP8/FP8 prefill weights for a low-rank mHC site
+/// (`ATLAS_QWEN4EXP_PREFILL_HC_MX8=1`).
+#[derive(Clone, Copy)]
+pub struct HcPrefillMx {
+    /// `down_w` `[rank, 4*H]` quantized to MXFP8 with tiled UE8M0 scales.
+    pub down: crate::layers::ops::MxW8a8,
+    /// `up_w` in its original `[4*H, rank]` checkpoint layout quantized to E4M3.
+    pub up_t_fp8: DevicePtr,
+    /// Per-row FP32 scales `[4*H]` for `up_t_fp8`.
+    pub up_t_scale: DevicePtr,
+}
+
 /// Low-rank hyper-connection weights for one site (or the model-level mixer).
 /// Both share the `[T, hc_mult, H]` highway and `hc_mult`, so the presence of
 /// this struct — not the model name — is what selects the kernel.
@@ -211,6 +223,8 @@ pub struct HcLowRank {
     pub rank: usize,
     /// Optional per-row FP8 E4M3 copies (`ATLAS_QWEN4EXP_HC_FP8=1`).
     pub fp8: Option<HcFp8Pair>,
+    /// Optional MXFP8/FP8 prefill weights (`ATLAS_QWEN4EXP_PREFILL_HC_MX8=1`).
+    pub prefill_mx: Option<HcPrefillMx>,
 }
 
 /// Per-block Manifold-Constrained Hyper-Connection (mHC) parameters for one
