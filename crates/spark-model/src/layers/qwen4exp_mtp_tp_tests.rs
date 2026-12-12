@@ -191,6 +191,18 @@ fn both_ranks_issue_the_same_swaps_for_a_whole_propose() {
 }
 
 #[test]
+fn a_single_chain_swaps_hidden_and_logits_for_every_position() {
+    let head = Head::new();
+    let comm = Pair::new(0, 0);
+    let plan = Plan { n: 1, drafts: 7 };
+    head.propose(&comm, plan, plan.drafts).unwrap();
+    let sizes = comm.sizes();
+    assert_eq!(sizes, worker_sizes(plan, 0));
+    let pair = [HIDDEN * BF16, Split::new(VOCAB).unwrap().width() * BF16];
+    assert_eq!(sizes, pair.repeat(plan.drafts));
+}
+
+#[test]
 fn a_propose_that_stops_early_still_issues_every_swap() {
     let plan = Plan { n: 5, drafts: 3 };
     let want = worker_sizes(plan, 0);

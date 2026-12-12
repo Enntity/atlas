@@ -204,9 +204,28 @@ extern "C" __global__ void QSA_TC2_BOUNDS ATLAS_PREFILL_ENTRY(
     // each cached token. That is what makes the double-fill nearly free.
 #ifdef QSA_TC2_ROWPAIR
     // Here the half index selects the ROW; the only kv head is 0.
-    #define QSA_TC2_KEY_OFF(t, h_) qsa_tc2_key_off((t), topk_ratio, ratio, ratio_p2, \
+    // Resolve the page table once for each group of four selected keys.
+    // K and V share these offsets. A group cannot cross a page boundary
+    // when the page holds a whole number of groups. The last group is
+    // the incomplete causal tail, present only if it contains a live key.
+    // 8208 bytes per CTA, still two CTAs per SM for the lean TP2 kernel.
+    __shared__ unsigned long long group_base[2][513];
+    const bool cached = ratio == 4u && block_size % 4u == 0u && topk <= 512u;
+    if (cached) {
+        #pragma unroll
+        for (unsigned h = 0; h < 2; ++h) {
+            for (unsigned i = threadIdx.x; i * 4u < seq_len_h[h]; i += blockDim.x) {
+                group_base[h][i] = qsa_tc2_key_off(i * 4u, topk_ratio, ratio, ratio_p2,
+                    ratio_sh, ratio_mask, complete_h[h], block_size, bs_p2, bs_sh, bs_mask,
+                    list_h[h], block_table, page_stride, row_elems, 0u, head_dim);
+            }
+        }
+        __syncthreads();
+    }
+    #define QSA_TC2_KEY_OFF(t, h_) (cached ? group_base[(h_)][(t) >> 2] + ((t) & 3u) * HDIM \
+        : qsa_tc2_key_off((t), topk_ratio, ratio, ratio_p2, \
         ratio_sh, ratio_mask, complete_h[(h_)], block_size, bs_p2, bs_sh, bs_mask, \
-        list_h[(h_)], block_table, page_stride, row_elems, 0u, head_dim)
+        list_h[(h_)], block_table, page_stride, row_elems, 0u, head_dim))
 #else
     #define QSA_TC2_KEY_OFF(t, kvh_) qsa_tc2_key_off((t), topk_ratio, ratio, ratio_p2, \
         ratio_sh, ratio_mask, complete, block_size, bs_p2, bs_sh, bs_mask, \

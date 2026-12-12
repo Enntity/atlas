@@ -15,17 +15,24 @@
 //   for f in qsa_attn_tc2 qsa_attn_tc2r qsa_attn_tc qsa_indexer; do
 //     nvcc --ptx -arch=sm_121f -O3 --fmad=false -o $D/$f.ptx $K/$f.cu; done
 //   nvcc -O3 -std=c++17 -o $D/bench scripts/dev/qwen4exp_qsa_tc2r_bench.cu -lcuda
-//   $D/bench $D [first_pos=14000] [rows=2048]
+//   $D/bench $D [first_pos=14000] [rows=2048] [topk=512] [ratio=4] [page=16]
 #include "qwen4exp_ptx_harness.h"
 #include <random>
 
-static const unsigned HD = 256, BS = 16, RATIO = 4, TOPK = 512;
+static const unsigned HD = 256;
 
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s <ptx dir> [first_pos] [rows]\n", argv[0]); return 2; }
     std::string dir = argv[1];
     const unsigned F = argc > 2 ? atoi(argv[2]) : 14000;
     const unsigned R = argc > 3 ? atoi(argv[3]) : 2048;
+    const unsigned TOPK = argc > 4 ? atoi(argv[4]) : 512;
+    const unsigned RATIO = argc > 5 ? atoi(argv[5]) : 4;
+    const unsigned BS = argc > 6 ? atoi(argv[6]) : 16;
+    if (!BS || !RATIO || !TOPK || R < 2 || (F + 1) / RATIO < TOPK) {
+        fprintf(stderr, "need at least two rows and TOPK complete blocks\n");
+        return 2;
+    }
     init_driver();
     PtxModule m_tc2, m_tc2r, m_tc, m_idx;
     m_tc2.load(dir + "/qsa_attn_tc2.ptx");
@@ -198,7 +205,8 @@ int main(int argc, char** argv) {
     printf("  tc2   %8.3f ms  %6.2f TFLOP/s  (24 heads: 2x the work)\n", t_tc2, 2 * gflop / t_tc2);
     if (k_tc2r_lean) {
         float t = time_ms([&] { run_tc2rk(k_tc2r_lean, 0, R); });
-        printf("  tc2r lean %8.3f ms  %6.2f TFLOP/s  (%.2fx vs _g)\n", t, gflop / t, t_g / t);
+        printf("  tc2r lean %8.3f ms  %6.2f TFLOP/s  (%.2fx vs _g, %.3fx vs tc2r)\n",
+               t, gflop / t, t_g / t, t_tc2r / t);
     }
     if (k_tc2_lean) {
         float t = time_ms([&] { run_tc2k(k_tc2_lean, R); });

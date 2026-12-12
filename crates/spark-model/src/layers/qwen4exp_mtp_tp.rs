@@ -28,6 +28,9 @@
 //! worker builds its draft head from its own (full) LM head exactly as the
 //! head does: the same rows, the same NVFP4 copy.
 //!
+//! With `ATLAS_QWEN4EXP_MTP_SINGLE_TP=1` a lone row on the batched path
+//! can share the projection too. Serial verifies keep the serial proposal.
+//!
 //! Lockstep. Only a batched propose splits. The head announces it at its
 //! command loop (`EP_CMD_DRAFT_ASSIST`, the preamble word [`Plan::word`]: `n`
 //! rows, `drafts` positions), so the worker is at its idle receive; the worker
@@ -72,12 +75,20 @@ pub fn requested() -> Result<bool> {
     parse(std::env::var("ATLAS_QWEN4EXP_MTP_DRAFT_TP").ok().as_deref())
 }
 
-/// The value both ranks must agree on: the switch (bit 0), then what picks
-/// the draft head's rows and kernel: the NVFP4 copy (bit 1) and an id list
-/// (bit 2). 0 with the switch off. `--mtp-vocab` is agreed by the server.
+/// Split a lone request's draft projection and chain positions on device.
+/// The target verify and its per-row acceptance rule stay unchanged.
+pub(super) fn single_chain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_QWEN4EXP_MTP_SINGLE_TP").as_deref() == Ok("1"))
+}
+
+/// Both ranks agree on the split (bit 0), NVFP4 (bit 1), id list (bit 2)
+/// and single-request chains (bit 3). The server agrees on `--mtp-vocab`.
 pub fn parity_word() -> Result<u64> {
     Ok(if requested()? {
-        1 | (draft_head::nvfp4_requested() as u64) << 1 | (draft_head::list_requested() as u64) << 2
+        1 | (draft_head::nvfp4_requested() as u64) << 1
+            | (draft_head::list_requested() as u64) << 2
+            | (single_chain() as u64) << 3
     } else {
         0
     })
@@ -222,7 +233,7 @@ impl DraftTp {
 
 /// Whether `draft` serves every batched propose width (an id list does not).
 fn batchable(draft: &DraftHead, dense_batchm_k: KernelHandle) -> bool {
-    (2..=PROPOSE_BATCH_MAX).all(|n| draft.rows_batchable(n, dense_batchm_k))
+    (1..=PROPOSE_BATCH_MAX).all(|n| draft.rows_batchable(n, dense_batchm_k))
 }
 
 impl Qwen4ExpMtpHead {
@@ -268,7 +279,6 @@ impl Qwen4ExpMtpHead {
         (self.tp.is_some()
             && pair
             && !grammar
-            && n >= 2
             && comm.supports_peer_exchange_async()
             && self.batch_admits(n, drafts, ctx))
         .then(|| Plan { n, drafts }.word().ok())

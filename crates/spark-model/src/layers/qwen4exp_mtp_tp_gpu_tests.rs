@@ -61,7 +61,7 @@ fn qwen4exp_mtp_tp_gpu_shards_assemble_to_the_unsplit_head() {
     for nvfp4 in [false, true] {
         let draft = DraftHead::build_with(&lm_head, VOCAB, HIDDEN, 0, nvfp4, g).unwrap();
         let tp = [0, 1].map(|rank| DraftTp::new(&draft, HIDDEN, rank, g).unwrap());
-        for n in 2..=PROPOSE_BATCH_MAX {
+        for n in 1..=PROPOSE_BATCH_MAX {
             let bytes = n * VOCAB * BF16;
             g.memset(full, 0x55, bytes).unwrap();
             g.memset(joined, 0xAA, bytes).unwrap();

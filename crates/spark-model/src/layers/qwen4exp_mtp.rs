@@ -322,6 +322,10 @@ impl DraftProposer for Qwen4ExpMtpHead {
         self.tp_announce_word(comm, n, num_drafts, grammar, ctx)
     }
 
+    fn propose_batch_min(&self) -> usize {
+        self.min_rows()
+    }
+
     fn propose_batch_max(
         &self,
         buffers: &spark_runtime::buffers::BufferArena,

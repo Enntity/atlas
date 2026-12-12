@@ -262,3 +262,15 @@ fn one_body_pass_per_position_and_one_readback_per_call() {
     }
     assert_eq!(gpu.d2h_blocking_count() - d2h, 9);
 }
+
+#[test]
+fn single_chain_needs_both_split_head_and_opt_in() {
+    for (armed, split, expected) in [
+        (false, false, 2),
+        (true, false, 2),
+        (false, true, 2),
+        (true, true, 1),
+    ] {
+        assert_eq!(min_propose_rows(armed, split), expected);
+    }
+}

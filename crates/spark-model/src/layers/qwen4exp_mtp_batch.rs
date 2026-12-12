@@ -51,7 +51,7 @@ use crate::layers::ops::DENSE_GEMV_BATCHM_MAX_M;
 pub(super) const PROPOSE_BATCH_MAX: usize = DENSE_GEMV_BATCHM_MAX_M as usize;
 
 /// Draft positions one call carries (the slab holds one metadata header per
-/// position). qwen4_exp verifies at most 3; a deeper ask falls back.
+/// position). The exact lane verifies up to 7 drafts plus the input row.
 pub(super) const PROPOSE_BATCH_MAX_DRAFTS: usize = 8;
 
 // ── The slab: one device allocation per proposer ──
@@ -191,7 +191,17 @@ fn per_seq<T>(buf: &[u8], off: usize, rows: usize, n: usize, f: fn([u8; 4]) -> T
         .collect()
 }
 
+// A standalone chain can reuse the batched device loop and the peer's
+// projection. Keep the old path unless the split head is actually installed.
+fn min_propose_rows(armed: bool, split: bool) -> usize {
+    if armed && split { 1 } else { 2 }
+}
+
 impl Qwen4ExpMtpHead {
+    pub(super) fn min_rows(&self) -> usize {
+        min_propose_rows(draft_tp::single_chain(), self.tp.is_some())
+    }
+
     /// The widest batch [`DraftProposer::propose_batch`] runs in one drafter
     /// forward per position; 1 = per-sequence only. Every bound is a resolved
     /// kernel or an arena capacity, not an assumption.
@@ -234,10 +244,14 @@ impl Qwen4ExpMtpHead {
     /// body's multi-sequence decode needs for per-row parity with serial
     /// decode, and the confidence kernel when the stop is armed.
     pub(super) fn batch_admits(&self, n: usize, num_drafts: usize, ctx: &ForwardContext) -> bool {
+        // A width of one also means "cannot batch" (missing kernels,
+        // auxiliary drafter state, or the arena is too small).
+        let width = self.batch_width(ctx.buffers, ctx.config);
         ctx.levers.qwen4exp_batch_fast
             && (1..=PROPOSE_BATCH_MAX_DRAFTS).contains(&num_drafts)
             && (self.conf_stop <= 0.0 || self.argmax_batch_lp_k.0 != 0)
-            && (2..=self.batch_width(ctx.buffers, ctx.config)).contains(&n)
+            && width > 1
+            && (self.min_rows()..=width).contains(&n)
     }
 
     /// The batched propose. Allocates every drafter block the call writes,
