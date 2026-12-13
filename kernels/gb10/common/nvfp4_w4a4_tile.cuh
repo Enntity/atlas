@@ -154,6 +154,7 @@ __device__ __forceinline__ void w4_tile(
         asm volatile("cp.async.wait_group %0;" ::"n"(W4_STAGES - 1));
         __syncthreads();
         const unsigned int sb = MX8 ? (s / 2) % W4_STAGES : buf;
+        if (wm * 64 < rows_left) {
         #pragma unroll
         for (unsigned int kk = 0; kk < W4_BK / 64; ++kk) {
             const unsigned int j0 = 2 * kk, j1 = j0 + 1;
@@ -175,6 +176,7 @@ __device__ __forceinline__ void w4_tile(
             }
             #pragma unroll
             for (unsigned int mt = 0; mt < 4; ++mt) {
+                if (wm * 64 + mt * 16 >= rows_left) break;
                 const unsigned int ra = wm * 64 + mt * 16 + q;
                 // A: rows 0-7 / 8-15 of the m16 tile, chunks j0 then j1 (lanes 8m ..: rows
                 // 8 (m % 2) .., chunk m / 2) -> a0 (q, j0), a1 (q + 8, j0), a2 (q, j1), a3 (q + 8, j1)
@@ -190,6 +192,7 @@ __device__ __forceinline__ void w4_tile(
                     else w4_mma(acc[mt * 4 + j], a0, a1, a2, a3, b[j][0], b[j][1], sfa, sfb[j]);
                 }
             }
+        }
         }
         __syncthreads();   // every warp done with `buf` before it is refilled
     }

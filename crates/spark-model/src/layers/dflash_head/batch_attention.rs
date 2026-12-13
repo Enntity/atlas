@@ -11,6 +11,7 @@ impl BlockDiffusionDraftHead {
         &self,
         layer_idx: usize,
         batch_size: u32,
+        active_gamma: u32,
         max_kv_len: u32,
         serial_block_tables: Option<&[u64]>,
         serial_attention_args: Option<DevicePtr>,
@@ -27,8 +28,7 @@ impl BlockDiffusionDraftHead {
                 tables.len(),
                 batch_size
             );
-            let q_row_bytes = self
-                .gamma
+            let q_row_bytes = (active_gamma as usize)
                 .checked_mul(self.num_q_heads * self.head_dim)
                 .and_then(|n| n.checked_mul(2))
                 .ok_or_else(|| anyhow::anyhow!("DFlash serial attention row offset overflow"))?;
@@ -41,7 +41,7 @@ impl BlockDiffusionDraftHead {
                     v_pool,
                     self.batch_attn_out.offset(sequence * q_row_bytes),
                     DevicePtr(tables[sequence]),
-                    self.gamma as u32,
+                    active_gamma,
                     args_base.offset(sequence * 12),
                     self.num_q_heads as u32,
                     self.num_kv_heads as u32,
@@ -68,7 +68,7 @@ impl BlockDiffusionDraftHead {
             self.batch_cu_seqlens,
             self.batch_kv_lens,
             self.batch_attention_args,
-            self.gamma as u32,
+            active_gamma,
             max_kv_len,
             0,
             self.num_q_heads as u32,

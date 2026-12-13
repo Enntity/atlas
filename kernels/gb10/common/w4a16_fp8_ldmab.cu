@@ -43,12 +43,20 @@ __device__ __forceinline__ void cp_async_wait_all() {
 // (int32+scale -> direct f32 accumulate; fp8_gemm_t is unscaled, scale folded
 // into weights upstream) change. A is pre-quantized to e4m3 by the caller
 // (bf16_to_fp8), B is the pre-dequanted e4m3 weight. Grid (N/128,M/128) blk 256.
+#if __CUDA_ARCH__ >= 1200
+#define ATLAS_MMA_E4M3F(d, a0,a1,a2,a3, b0,b1) \
+    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 " \
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{0,0},{%10},{0,0};" \
+        : "+f"((d)[0]),"+f"((d)[1]),"+f"((d)[2]),"+f"((d)[3]) \
+        : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1),"r"(0x7fu))
+#else
 #define ATLAS_MMA_E4M3F(d, a0,a1,a2,a3, b0,b1) \
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 " \
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};" \
         : "=f"((d)[0]),"=f"((d)[1]),"=f"((d)[2]),"=f"((d)[3]) \
         : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1), \
           "f"((d)[0]),"f"((d)[1]),"f"((d)[2]),"f"((d)[3]))
+#endif
 
 extern "C" __global__
 __launch_bounds__(256, 2)

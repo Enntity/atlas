@@ -108,14 +108,23 @@ impl MoeLayer {
                 false,
                 stream,
             )?;
+        let buf_sizes = ctx.buffers.sizes();
+        let mut shared_input_fp8_ready = false;
         if !bf16_shared && has_shared && force_w8a8_sh {
             let shared_gate_out = ctx.buffers.ssm_deinterleaved();
             let shared_up_out = ctx.buffers.ssm_qkvz();
             let m_us: usize = n as usize;
             let a_fp8_bytes: usize = m_us * h as usize;
             let a_scale_bytes: usize = m_us * (h as usize / 128) * 4;
-            let input_fp8 = ctx.gpu.alloc(a_fp8_bytes)?;
-            let input_scale = ctx.gpu.alloc(a_scale_bytes)?;
+            let use_arena_sh_a = a_fp8_bytes <= buf_sizes.fp8_act
+                && a_scale_bytes <= buf_sizes.fp8_act_scale
+                && !ctx.buffers.fp8_act().is_null()
+                && !ctx.buffers.fp8_act_scale().is_null();
+            let (input_fp8, input_scale) = if use_arena_sh_a {
+                (ctx.buffers.fp8_act(), ctx.buffers.fp8_act_scale())
+            } else {
+                (ctx.gpu.alloc(a_fp8_bytes)?, ctx.gpu.alloc(a_scale_bytes)?)
+            };
             ops::per_token_group_quant_fp8(
                 ctx.gpu,
                 self.per_token_group_quant_fp8_k,
@@ -152,15 +161,30 @@ impl MoeLayer {
                 h,
                 stream,
             )?;
-            ctx.gpu.synchronize(stream)?;
-            ctx.gpu.free(input_fp8)?;
-            ctx.gpu.free(input_scale)?;
+            if use_arena_sh_a {
+                // Keep quantized input resident in arena `fp8_act` / `fp8_act_scale`
+                // so the routed W8A8 step below reuses the exact same bytes without
+                // re-quantizing or stalling the stream.
+                shared_input_fp8_ready = true;
+            } else {
+                ctx.gpu.synchronize(stream)?;
+                ctx.gpu.free(input_fp8)?;
+                ctx.gpu.free(input_scale)?;
+            }
             let shared_down_out = ctx.buffers.attn_output();
-            // Quant the post-silu intermediate (K=shared_inter)
+            // Quant the post-silu intermediate (K=shared_inter). Reuse
+            // `expert_up_out` as zero-sync scratch (dead until routed step 5).
             let a2_bytes: usize = m_us * shared_inter as usize;
             let a2_scale_bytes: usize = m_us * (shared_inter as usize / 128) * 4;
-            let down_in_fp8 = ctx.gpu.alloc(a2_bytes)?;
-            let down_in_scale = ctx.gpu.alloc(a2_scale_bytes)?;
+            let a2_scale_off = a2_bytes.div_ceil(256) * 256;
+            let use_arena_sh_a2 = a2_scale_off + a2_scale_bytes <= buf_sizes.expert_up_out
+                && !ctx.buffers.expert_up_out().is_null();
+            let (down_in_fp8, down_in_scale) = if use_arena_sh_a2 {
+                let base = ctx.buffers.expert_up_out();
+                (base, base.offset(a2_scale_off))
+            } else {
+                (ctx.gpu.alloc(a2_bytes)?, ctx.gpu.alloc(a2_scale_bytes)?)
+            };
             if self.fused_silu_quant_ok(shared_inter) {
                 // Nothing downstream reads the post-SiLU BF16 shared
                 // intermediate (no shared-expert LoRA fold), so skip the
@@ -212,9 +236,11 @@ impl MoeLayer {
                 shared_inter,
                 stream,
             )?;
-            ctx.gpu.synchronize(stream)?;
-            ctx.gpu.free(down_in_fp8)?;
-            ctx.gpu.free(down_in_scale)?;
+            if !use_arena_sh_a2 {
+                ctx.gpu.synchronize(stream)?;
+                ctx.gpu.free(down_in_fp8)?;
+                ctx.gpu.free(down_in_scale)?;
+            }
         } else if !bf16_shared && has_shared {
             let shared_gate_out = ctx.buffers.ssm_deinterleaved();
             let shared_up_out = ctx.buffers.ssm_qkvz();
@@ -480,7 +506,6 @@ impl MoeLayer {
         let force_w8a8 = ctx.dispatch.fp8_blockscaled_prefill
             && self.moe_w8a8_grouped_gemm_k.0 != 0
             && self.per_token_group_quant_fp8_k.0 != 0;
-        let buf_sizes = ctx.buffers.sizes();
         let fused_gu_opt_in = {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ON.get_or_init(|| {
@@ -523,16 +548,18 @@ impl MoeLayer {
             } else {
                 (ctx.gpu.alloc(a_fp8_bytes)?, ctx.gpu.alloc(a_scale_bytes)?)
             };
-            ops::per_token_group_quant_fp8(
-                ctx.gpu,
-                self.per_token_group_quant_fp8_k,
-                input,
-                input_fp8,
-                input_a_scale,
-                m as u32,
-                h,
-                stream,
-            )?;
+            if !(use_arena_a && shared_input_fp8_ready) {
+                ops::per_token_group_quant_fp8(
+                    ctx.gpu,
+                    self.per_token_group_quant_fp8_k,
+                    input,
+                    input_fp8,
+                    input_a_scale,
+                    m as u32,
+                    h,
+                    stream,
+                )?;
+            }
             if fused_gu_k.0 != 0 {
                 const FGU_M_TILE: u32 = 64;
                 const FGU_N_TILE: u32 = 128;

@@ -1288,11 +1288,21 @@ impl BlockDiffusionDraftHead {
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        let drafts: Vec<u32> = (1..self.gamma)
-            .chain(std::iter::once(0))
-            .map(|i| row_order[i])
-            .take(cap)
-            .collect();
+        let drafts: Vec<u32> = if self.dspark16.is_some() {
+            // `dspark16_run_head` writes verify-order drafts `[0..gamma_eff]` directly
+            // without the 1+N anchor-first shift.
+            let gamma_eff = self.gamma.saturating_sub(1).max(1);
+            row_order
+                .into_iter()
+                .take(gamma_eff.min(cap))
+                .collect()
+        } else {
+            (1..self.gamma)
+                .chain(std::iter::once(0))
+                .map(|i| row_order[i])
+                .take(cap)
+                .collect()
+        };
         let conf = self.host_draft_conf(scratch, drafts.len());
         Ok((drafts, conf))
     }

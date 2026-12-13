@@ -407,28 +407,31 @@ impl MoeLayer {
         num_experts: u32,
         rows_per_expert_grid: u32,
         total_expanded: u32,
+        scatter: Option<super::forward_prefill_w4a4::W4a4ScatterArgs>,
         ctx: &ForwardContext,
         stream: u64,
-    ) -> Result<bool> {
+    ) -> Result<(bool, bool)> {
         // K-major tables, or the checkpoint's under `_MOE_NODUP` (`nm`).
         let Some(([gp, up, dp], nm)) = self.q38_routed_tables(h, inter) else {
-            return Ok(false);
+            return Ok((false, false));
         };
         if !self.q38_routed_serves(h, inter, ctx) {
-            return Ok(false);
+            return Ok((false, false));
         }
         // _PREFILL_MOE_BF16 (the TC numerics) or _PREFILL_W4A4 instead.
         let dims = (h, inter, num_experts, rows_per_expert_grid);
-        if self.try_checkpoint_routed_prefill(
+        let (served, scattered) = self.try_checkpoint_routed_prefill(
             expert_input,
             expert_offsets,
             sorted_token_ids,
             [n, total_expanded],
             dims,
+            scatter,
             ctx,
             stream,
-        )? {
-            return Ok(true);
+        )?;
+        if served {
+            return Ok((true, scattered));
         }
         let gpu = ctx.gpu;
         let k_a8 = crate::layers::try_kernel(gpu, "moe_prefill_q38", "moe_q38_a_to_e4m3");
@@ -436,7 +439,7 @@ impl MoeLayer {
         let k_gu = crate::layers::try_kernel(gpu, "moe_prefill_q38", entry("moe_q38_gate_up_silu"));
         let k_dn = crate::layers::try_kernel(gpu, "moe_prefill_q38", entry("moe_q38_down"));
         if k_a8.0 == 0 || k_gu.0 == 0 || k_dn.0 == 0 {
-            return Ok(false);
+            return Ok((false, false));
         }
         // Scratch: the E4M3 input in `expert_up_out` ([n, h] bytes, inside its
         // [n * top_k, inter] BF16) and the E4M3 activation in
@@ -493,8 +496,8 @@ impl MoeLayer {
             *PENDING
                 .lock()
                 .map_err(|_| anyhow::anyhow!("q38 check lock"))? = Some(fast);
-            return Ok(false);
+            return Ok((false, false));
         }
-        Ok(true)
+        Ok((true, false))
     }
 }

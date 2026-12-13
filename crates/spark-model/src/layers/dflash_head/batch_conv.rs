@@ -24,6 +24,7 @@ impl BlockDiffusionDraftHead {
         conv: &super::Dflash2Conv,
         buf: DevicePtr,
         batch_size: u32,
+        active_gamma: u32,
         hidden: u32,
         ctx: &crate::layer::ForwardContext,
         stream: u64,
@@ -32,18 +33,18 @@ impl BlockDiffusionDraftHead {
             !self.batch_conv_delta.is_null() && !self.batch_conv_out.is_null(),
             "DFlash batched conv scratch is null"
         );
-        let row_elements = (self.gamma as u32)
+        let row_elements = active_gamma
             .checked_mul(hidden)
             .ok_or_else(|| anyhow::anyhow!("DFlash conv row elements overflow"))?;
         let row_bytes = row_elements as usize * 2;
-        let delta_row_bytes = (self.gamma)
+        let delta_row_bytes = (active_gamma as usize)
             .checked_mul(conv.delta_row_elems())
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| anyhow::anyhow!("DFlash conv delta row bytes overflow"))?;
         let gemm = |src, w: &crate::weight_map::DenseWeight, dst, m, n, k| {
             self.conv_delta_gemm(ctx.gpu, conv, src, w, dst, m, n, k, stream)
         };
-        let total_rows = batch_size * self.gamma as u32;
+        let total_rows = batch_size * active_gamma;
         let skinny_nvfp4 = matches!(conv.twin, Some(super::conv::ConvTwin::Nvfp4(_)))
             && total_rows <= Self::nvfp4_skinny_max_m()
             && super::twins::nvfp4_tc_supported(total_rows);
@@ -70,7 +71,7 @@ impl BlockDiffusionDraftHead {
                 self.batch_conv_delta,
                 self.batch_conv_out,
                 batch_size,
-                self.gamma as u32,
+                active_gamma,
                 stream,
             )?;
         } else {
@@ -78,14 +79,14 @@ impl BlockDiffusionDraftHead {
                 let buf_seq = buf.offset(sequence * row_bytes);
                 let delta_seq = self.batch_conv_delta.offset(sequence * delta_row_bytes);
                 let out_seq = self.batch_conv_out.offset(sequence * row_bytes);
-                conv.project_deltas(&gemm, buf_seq, delta_seq, self.gamma as u32)?;
+                conv.project_deltas(&gemm, buf_seq, delta_seq, active_gamma)?;
                 conv.apply_input(
                     ctx.gpu,
                     self.kernels.dflash2_conv,
                     buf_seq,
                     delta_seq,
                     out_seq,
-                    self.gamma as u32,
+                    active_gamma,
                     stream,
                 )?;
             }
@@ -105,6 +106,7 @@ impl BlockDiffusionDraftHead {
         conv: &super::Dflash2Conv,
         buf: DevicePtr,
         batch_size: u32,
+        active_gamma: u32,
         hidden: u32,
         ctx: &crate::layer::ForwardContext,
         stream: u64,
@@ -113,11 +115,11 @@ impl BlockDiffusionDraftHead {
             !self.batch_conv_delta.is_null() && !self.batch_conv_out.is_null(),
             "DFlash batched conv scratch is null"
         );
-        let row_elements = (self.gamma as u32)
+        let row_elements = active_gamma
             .checked_mul(hidden)
             .ok_or_else(|| anyhow::anyhow!("DFlash conv row elements overflow"))?;
         let row_bytes = row_elements as usize * 2;
-        let delta_row_bytes = (self.gamma)
+        let delta_row_bytes = (active_gamma as usize)
             .checked_mul(conv.delta_row_elems())
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| anyhow::anyhow!("DFlash conv delta row bytes overflow"))?;
@@ -128,7 +130,7 @@ impl BlockDiffusionDraftHead {
             self.batch_conv_delta.offset(conv.output_delta_offset()),
             self.batch_conv_out,
             batch_size,
-            self.gamma as u32,
+            active_gamma,
             stream,
         )?;
         let _ = delta_row_bytes;

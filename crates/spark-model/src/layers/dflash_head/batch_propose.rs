@@ -44,6 +44,18 @@ impl BlockDiffusionDraftHead {
         // serial-per-sequence or pinned-lane compute; this is only its validated
         // B×gamma input seam. Its capacity is the already-admitted call width,
         // so this does not widen propose_batch_max or allocate batch scratch.
+        // Causal `Q4-DSpark-16` with causal 2-tap conv: rows >= `num_drafts + 1`
+        // cannot influence rows `0..=num_drafts`, so shrink batched backbone width
+        // from `self.gamma` (16) to `num_drafts + 1` (e.g., 6 at C8 -> 2.7x faster).
+        let active_gamma = if self.dspark16.is_some()
+            && self.attn_causal()
+            && !native_authoritative
+            && parity_oracle.is_none()
+        {
+            (num_drafts + 1).min(self.gamma).max(2)
+        } else {
+            self.gamma
+        };
         let mut owners = Vec::with_capacity(n);
         let mut lifecycles = Vec::with_capacity(n);
         let mut block_table_ptrs = Vec::with_capacity(n);
@@ -82,14 +94,14 @@ impl BlockDiffusionDraftHead {
             batch_kv_lens.push(
                 dstate
                     .ctx_count_drafter
-                    .checked_add(self.gamma)
+                    .checked_add(active_gamma)
                     .ok_or_else(|| anyhow::anyhow!("DFlash batch KV length overflow"))?,
             );
         }
         let batch_slot_mapping = batch_execution::paged_slot_mapping(
             &batch_block_tables,
             &batch_ctx_counts,
-            self.gamma,
+            active_gamma,
             16,
         )?;
         let batch_slots_ready =
@@ -118,14 +130,14 @@ impl BlockDiffusionDraftHead {
         }
         let batch_slot_mapping = batch_slot_mapping.unwrap_or_default();
         // Row contract: the Lightning product pins LIGHTNING_SERVED_GAMMA;
-        // generic DFlash validates against its own configured gamma.
+        // generic DFlash validates against its active batched gamma.
         let expected_gamma = if native_authoritative {
             LIGHTNING_SERVED_GAMMA
         } else {
-            self.gamma
+            active_gamma
         };
         let batch_inputs = DsparkBatchInput::validate(
-            self.gamma,
+            active_gamma,
             expected_gamma,
             self.batch_capacity,
             &owners,
@@ -170,7 +182,7 @@ impl BlockDiffusionDraftHead {
             .collect();
         let cu_seqlens: Vec<i32> = (0..=n)
             .map(|sequence| {
-                i32::try_from(sequence * self.gamma)
+                i32::try_from(sequence * active_gamma)
                     .map_err(|_| anyhow::anyhow!("DFlash batch cu_seqlens overflow"))
             })
             .collect::<Result<_>>()?;
@@ -317,13 +329,13 @@ impl BlockDiffusionDraftHead {
             }
             if self.dspark16.is_some() {
                 anyhow::ensure!(!walked, "Q4-DSpark-16 has no rank-split batch");
-                let gamma_eff = num_drafts.min(self.gamma.saturating_sub(1)).max(1);
+                let gamma_eff = num_drafts.min(active_gamma.saturating_sub(1)).max(1);
                 let row_bytes = self.hidden_size * 2;
                 self.dspark16_upload_hist_batched(ctx.gpu, &dspark16_hists, stream)?;
                 self.batched_final_norm(batch_rows, ctx, stream)?;
                 ctx.gpu.copy_d2d_2d_async(
                     self.batch_norm.offset(row_bytes),
-                    self.gamma * row_bytes,
+                    active_gamma * row_bytes,
                     self.batch_query_embed,
                     gamma_eff * row_bytes,
                     gamma_eff * row_bytes,

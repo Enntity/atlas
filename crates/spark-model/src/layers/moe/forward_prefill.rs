@@ -417,7 +417,22 @@ impl MoeLayer {
         // 4-6. Routed grouped-GEMM phase (grid sizing → grouped gate+up
         // GEMM → SiLU → grouped down GEMM). Hoisted to forward_prefill_routed.rs
         // to keep this file under the 500 LoC cap; behavior identical.
-        let e4m3_scales = self.run_routed_grouped_gemm(
+        let w4a4_scatter = (!is_ep_prefill
+            && sp.is_none()
+            && !split
+            && !overlap_shared_reduce
+            && !defer_shared
+            && !defer_shared_hc
+            && self.lora.is_none()
+            && std::env::var_os("ATLAS_MOE_DUMP").is_none())
+        .then_some(super::forward_prefill_w4a4::W4a4ScatterArgs {
+            input,
+            topk_ids: indices_dev,
+            topk_weights: weights_dev,
+            top_k,
+            has_shared,
+        });
+        let (e4m3_scales, direct_scattered) = self.run_routed_grouped_gemm(
             expert_input,
             expert_offsets,
             sorted_token_ids,
@@ -430,10 +445,14 @@ impl MoeLayer {
             num_experts as usize,
             prerouted,
             quant_gather.is_some(),
+            w4a4_scatter,
             &mut t0,
             ctx,
             stream,
         )?;
+        if direct_scattered {
+            return Ok(());
+        }
         let expert_down_out = ctx.buffers.expert_down_out();
         self.forward_prefill_finish(
             input,

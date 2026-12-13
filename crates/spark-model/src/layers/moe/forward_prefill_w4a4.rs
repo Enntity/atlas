@@ -52,6 +52,28 @@ fn parse(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// `ATLAS_QWEN4EXP_PREFILL_W4A4_SCATTER`: direct SM120 128-bit BF16 atomic
+/// scatter from `moe_w4a4_down_scatter` into `moe_output`, bypassing
+/// `expert_down_out` and `moe_unpermute_reduce`. Default ON when W4A4 is active;
+/// set `=0` to revert to two-pass `moe_w4a4_down` + unpermute.
+pub(crate) fn direct_scatter_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        requested()
+            && std::env::var("ATLAS_QWEN4EXP_PREFILL_W4A4_SCATTER").as_deref() != Ok("0")
+    })
+}
+
+/// Optional direct-scatter arguments for single-GPU W4A4 prefill.
+#[derive(Clone, Copy)]
+pub(super) struct W4a4ScatterArgs {
+    pub input: DevicePtr,
+    pub topk_ids: DevicePtr,
+    pub topk_weights: DevicePtr,
+    pub top_k: u32,
+    pub has_shared: bool,
+}
+
 /// Rows of a CTA tile and the gate/up and down column tiles of the kernels.
 const W4_BM: u32 = 128;
 const W4_GU_COLS: u32 = 64;
@@ -84,9 +106,7 @@ impl MoeLayer {
     /// The routed arms that read the checkpoint's planes, ahead of the q38
     /// E4M3 chain: the BF16 TC kernels under `_PREFILL_MOE_BF16`; under the
     /// switch W4A4 where the layer has input scales, else the TC kernels,
-    /// which must then serve. `Ok(false)`, nothing launched: the q38 chain
-    /// runs. `[n, rows]` = the chunk's tokens and routed rows; `dims` =
-    /// (hidden, inter, num_experts, rows a grid row covers).
+    /// which must then serve. Returns `(served, direct_scattered)`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_checkpoint_routed_prefill(
         &self,
@@ -95,26 +115,28 @@ impl MoeLayer {
         sorted_token_ids: DevicePtr,
         rows: [u32; 2],
         dims: (u32, u32, u32, u32),
+        scatter: Option<W4a4ScatterArgs>,
         ctx: &ForwardContext,
         stream: u64,
-    ) -> Result<bool> {
+    ) -> Result<(bool, bool)> {
         let (w4a4, tcp) = (requested(), super::tcp_requested());
-        if !tcp
-            && w4a4
-            && self.try_w4a4_routed_prefill(
+        if !tcp && w4a4 {
+            let (served, scattered) = self.try_w4a4_routed_prefill(
                 expert_input,
                 expert_offsets,
                 sorted_token_ids,
                 rows,
                 dims,
+                scatter,
                 ctx,
                 stream,
-            )?
-        {
-            return Ok(true);
+            )?;
+            if served {
+                return Ok((true, scattered));
+            }
         }
         if !tcp && !w4a4 {
-            return Ok(false);
+            return Ok((false, false));
         }
         let served = self.tcp_routed_prefill(
             expert_input,
@@ -128,11 +150,11 @@ impl MoeLayer {
             served || !w4a4,
             "ATLAS_QWEN4EXP_PREFILL_W4A4: the target lacks qwen4exp_moe_tcp"
         );
-        Ok(served)
+        Ok((served, false))
     }
 
     /// The routed gate/up, SiLU and down of a prefill chunk on the W4A4
-    /// kernels; `Ok(false)`, nothing launched, when the layer has no input
+    /// kernels; `(false, false)`, nothing launched, when the layer has no input
     /// scales. `[n, rows]` = the chunk's tokens and routed rows; `dims` =
     /// (hidden, inter, num_experts, rows a grid row covers).
     #[allow(clippy::too_many_arguments)]
@@ -143,11 +165,12 @@ impl MoeLayer {
         sorted_token_ids: DevicePtr,
         [n, rows]: [u32; 2],
         (h, inter, num_experts, rows_per_expert_grid): (u32, u32, u32, u32),
+        scatter: Option<W4a4ScatterArgs>,
         ctx: &ForwardContext,
         stream: u64,
-    ) -> Result<bool> {
+    ) -> Result<(bool, bool)> {
         let Some(s) = &self.w4a4 else {
-            return Ok(false);
+            return Ok((false, false));
         };
         let gpu = ctx.gpu;
         let kernel = |name| crate::layers::try_kernel(gpu, "moe_prefill_w4a4", name);
@@ -212,6 +235,48 @@ impl MoeLayer {
             .arg_u32(inter)
             .arg_u32(h)
             .launch(stream)?;
+        let k_scatter = kernel("moe_w4a4_down_scatter");
+        let k_init_sh = kernel("moe_w4a4_init_shared_out");
+        if direct_scatter_requested()
+            && let Some(sc) = scatter
+            && k_scatter.0 != 0
+            && (!sc.has_shared || k_init_sh.0 != 0)
+        {
+            let moe_out = ctx.buffers.moe_output();
+            if sc.has_shared {
+                KernelLaunch::new(gpu, k_init_sh)
+                    .grid([n, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(moe_out)
+                    .arg_ptr(ctx.buffers.attn_output())
+                    .arg_ptr(sc.input)
+                    .arg_ptr(self.weights.shared_expert_gate.weight)
+                    .arg_u32(h)
+                    .arg_u32(n)
+                    .launch(stream)?;
+            } else {
+                gpu.memset_async(moe_out, 0, n as usize * h as usize * 2, stream)?;
+            }
+            KernelLaunch::new(gpu, k_scatter)
+                .grid([h / W4_DN_COLS, grid_m, num_experts])
+                .block([256, 1, 1])
+                .arg_ptr(act)
+                .arg_ptr(acts)
+                .arg_ptr(s.down.packed_ptrs)
+                .arg_ptr(s.down.scale_ptrs)
+                .arg_ptr(s.down.scale2_vals)
+                .arg_ptr(moe_out)
+                .arg_ptr(expert_offsets)
+                .arg_ptr(sorted_token_ids)
+                .arg_ptr(sc.topk_ids)
+                .arg_ptr(sc.topk_weights)
+                .arg_u32(num_experts)
+                .arg_u32(sc.top_k)
+                .arg_u32(h)
+                .arg_u32(inter)
+                .launch(stream)?;
+            return Ok((true, true));
+        }
         KernelLaunch::new(gpu, k_dn)
             .grid([h / W4_DN_COLS, grid_m, num_experts])
             .block([256, 1, 1])
@@ -226,7 +291,7 @@ impl MoeLayer {
             .arg_u32(h)
             .arg_u32(inter)
             .launch(stream)?;
-        Ok(true)
+        Ok((true, false))
     }
 }
 

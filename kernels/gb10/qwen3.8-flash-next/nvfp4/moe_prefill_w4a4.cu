@@ -218,3 +218,164 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_down(
         }
     }
 }
+
+// ── 3b. Initialize `moe_output` with gated shared-expert output before direct scatter ──
+// Grid: (num_tokens, 1, 1), Block: 256.
+extern "C" __global__ void moe_w4a4_init_shared_out(
+    __nv_bfloat16* __restrict__ output,
+    const __nv_bfloat16* __restrict__ shared_out,
+    const __nv_bfloat16* __restrict__ normed,
+    const __nv_bfloat16* __restrict__ gate_weight,
+    const unsigned int hidden_size,
+    const unsigned int num_tokens
+) {
+    __shared__ float s_dot[8];
+    const unsigned int tok = blockIdx.x;
+    if (tok >= num_tokens) return;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int wid = tid >> 5, lane = tid & 31u;
+    const __nv_bfloat16* my_normed = normed + (size_t)tok * hidden_size;
+    const __nv_bfloat16* my_shared = shared_out + (size_t)tok * hidden_size;
+    __nv_bfloat16* my_out = output + (size_t)tok * hidden_size;
+
+    float scale = 1.0f;
+    if (gate_weight != nullptr) {
+        float acc = 0.0f;
+        const unsigned int n8 = hidden_size >> 3;
+        const uint4* nv = reinterpret_cast<const uint4*>(my_normed);
+        const uint4* gv = reinterpret_cast<const uint4*>(gate_weight);
+        for (unsigned int i = tid; i < n8; i += 256) {
+            const uint4 nw = nv[i], gw = gv[i];
+            const __nv_bfloat162* nb = reinterpret_cast<const __nv_bfloat162*>(&nw);
+            const __nv_bfloat162* gb = reinterpret_cast<const __nv_bfloat162*>(&gw);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 nf = __bfloat1622float2(nb[k]);
+                const float2 gf = __bfloat1622float2(gb[k]);
+                acc = fmaf(nf.x, gf.x, fmaf(nf.y, gf.y, acc));
+            }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (lane == 0) s_dot[wid] = acc;
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < 8) ? s_dot[lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+            if (lane == 0) s_dot[0] = 1.0f / (1.0f + __expf(-tot));
+        }
+        __syncthreads();
+        scale = s_dot[0];
+    }
+
+    const unsigned int n8 = hidden_size >> 3;
+    const uint4* sv = reinterpret_cast<const uint4*>(my_shared);
+    uint4* ov = reinterpret_cast<uint4*>(my_out);
+    for (unsigned int i = tid; i < n8; i += 256) {
+        const uint4 sw = sv[i];
+        const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&sw);
+        uint4 out_w;
+        __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&out_w);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 sf = __bfloat1622float2(sb[k]);
+            ob[k] = __floats2bfloat162_rn(sf.x * scale, sf.y * scale);
+        }
+        ov[i] = out_w;
+    }
+}
+
+// ── 3c. Direct-scatter W4A4 down projection via SM120 128-bit BF16 atomic reduction ──
+// Eliminates the `[rows, H]` `expert_down_out` write + `moe_unpermute_reduce` read
+// (~86 GB LPDDR5X round-trip per 32K prefill on Qwen4-35B-A3B).
+// Grid: (N / 128, row tiles (strided), num_experts), Block 256.
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_down_scatter(
+    const unsigned char* __restrict__ act, const unsigned char* __restrict__ act_scale,
+    const unsigned long long* __restrict__ packed_ptrs,
+    const unsigned long long* __restrict__ scale_ptrs,
+    const float* __restrict__ alpha,
+    __nv_bfloat16* __restrict__ out,                                                    // [tokens, N]
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_token_ids,
+    const int* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    const unsigned int num_experts,
+    const unsigned int top_k,
+    const unsigned int N,
+    const unsigned int K
+) {
+    __shared__ __align__(16) W4Smem sm;
+    __shared__ int s_tok[W4_BM];
+    __shared__ float s_wt[W4_BM];
+    const unsigned int e = blockIdx.z;
+    if (e >= num_experts) return;
+    const int m_start = expert_offsets[e], M = expert_offsets[e + 1] - m_start;
+    const unsigned char* B = (const unsigned char*)packed_ptrs[e];
+    if (M <= 0 || B == nullptr) return;
+    const unsigned char* S = (const unsigned char*)scale_ptrs[e];
+    const float a = alpha[e];
+    const unsigned int n0 = blockIdx.x * 128;
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned int q = lane >> 2, c = lane & 3u, wm = warp & 1u, wn = warp >> 1;
+    for (unsigned int m0 = blockIdx.y * W4_BM; m0 < (unsigned int)M; m0 += gridDim.y * W4_BM) {
+        const unsigned int rows_left = (unsigned int)M - m0;
+        w4_rows(sm, nullptr, (unsigned int)m_start + m0, rows_left);
+        if (threadIdx.x < W4_BM) {
+            const unsigned int r = threadIdx.x;
+            if (r < rows_left) {
+                const int tok = sorted_token_ids[(size_t)m_start + m0 + r];
+                s_tok[r] = tok;
+                float w = 0.0f;
+                const int* ids = topk_ids + (size_t)tok * top_k;
+                const float* wts = topk_weights + (size_t)tok * top_k;
+                for (unsigned int k = 0; k < top_k; ++k) {
+                    if (ids[k] == (int)e) {
+                        w = wts[k];
+                        break;
+                    }
+                }
+                s_wt[r] = __fmul_rn(w, a);
+            } else {
+                s_tok[r] = 0;
+                s_wt[r] = 0.0f;
+            }
+        }
+        __syncthreads();
+        float acc[16][4];
+        w4_tile(sm, acc, act, act_scale, K, rows_left, B, S, n0, B, S, n0 + 64);
+        #pragma unroll
+        for (unsigned int i = 0; i < 16; ++i) {
+            const unsigned int col0 = n0 + w4_nt(wn, i & 3u) * 8;
+            #pragma unroll
+            for (unsigned int h = 0; h < 2; ++h) {
+                const unsigned int lr = wm * 64 + (i >> 2) * 16 + q + 8 * h;
+                const bool live = lr < rows_left;
+                const float aw = live ? s_wt[lr] : 0.0f;
+                const unsigned int u0 = w4_bf16x2(
+                    __fmul_rn(acc[i][2 * h], aw), __fmul_rn(acc[i][2 * h + 1], aw));
+                const unsigned int u1 = __shfl_xor_sync(0xffffffffu, u0, 1);
+                const unsigned int u2 = __shfl_xor_sync(0xffffffffu, u0, 2);
+                const unsigned int u3 = __shfl_xor_sync(0xffffffffu, u1, 2);
+                if (c == 0 && live) {
+                    const size_t tok = (size_t)s_tok[lr];
+                    __nv_bfloat16* dst = out + tok * N + col0;
+                    #if __CUDA_ARCH__ >= 900
+                    asm volatile(
+                        "red.relaxed.gpu.global.add.noftz.v4.bf16x2 [%0], {%1, %2, %3, %4};\n"
+                        :: "l"(dst), "r"(u0), "r"(u1), "r"(u2), "r"(u3) : "memory");
+                    #else
+                    atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst + 0),
+                              *reinterpret_cast<const __nv_bfloat162*>(&u0));
+                    atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst + 2),
+                              *reinterpret_cast<const __nv_bfloat162*>(&u1));
+                    atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst + 4),
+                              *reinterpret_cast<const __nv_bfloat162*>(&u2));
+                    atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst + 6),
+                              *reinterpret_cast<const __nv_bfloat162*>(&u3));
+                    #endif
+                }
+            }
+        }
+    }
+}

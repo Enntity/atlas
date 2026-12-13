@@ -144,7 +144,16 @@ impl BlockDiffusionDraftHead {
                 stream,
             )?;
             if let Some(ref conv) = layer.attention_conv {
-                self.staged_conv_prepare(conv, self.batch_norm, batch_size, hidden, ctx, stream)?;
+                let active_gamma = (batch_rows / batch_size.max(1)).max(1);
+                self.staged_conv_prepare(
+                    conv,
+                    self.batch_norm,
+                    batch_size,
+                    active_gamma,
+                    hidden,
+                    ctx,
+                    stream,
+                )?;
             }
         }
         if phases.project {
@@ -272,9 +281,11 @@ impl BlockDiffusionDraftHead {
             0,
             stream,
         )?;
+        let active_gamma = (batch_rows / batch_size.max(1)).max(1);
         self.run_staged_attention(
             layer_idx,
             batch_size,
+            active_gamma,
             max_kv_len,
             serial_block_tables,
             serial_attention_args,
@@ -335,8 +346,17 @@ impl BlockDiffusionDraftHead {
         if !phases.finish {
             return Ok(());
         }
+        let active_gamma = (batch_rows / batch_size.max(1)).max(1);
         if let Some(ref conv) = layer.attention_conv {
-            self.staged_conv_finish(conv, self.batch_attn_proj, batch_size, hidden, ctx, stream)?;
+            self.staged_conv_finish(
+                conv,
+                self.batch_attn_proj,
+                batch_size,
+                active_gamma,
+                hidden,
+                ctx,
+                stream,
+            )?;
         }
         crate::layers::ops::residual_add(
             ctx.gpu,
@@ -358,7 +378,15 @@ impl BlockDiffusionDraftHead {
             stream,
         )?;
         if let Some(ref conv) = layer.mlp_conv {
-            self.staged_conv_prepare(conv, self.batch_norm, batch_size, hidden, ctx, stream)?;
+            self.staged_conv_prepare(
+                conv,
+                self.batch_norm,
+                batch_size,
+                active_gamma,
+                hidden,
+                ctx,
+                stream,
+            )?;
         }
         Ok(())
     }
@@ -453,7 +481,16 @@ impl BlockDiffusionDraftHead {
             },
         ) = self.batched_layer(layer_idx, a.batch_rows)?;
         if let Some(ref conv) = layer.mlp_conv {
-            self.staged_conv_finish(conv, self.batch_mlp_down, batch_size, hidden, ctx, stream)?;
+            let active_gamma = (a.batch_rows / batch_size.max(1)).max(1);
+            self.staged_conv_finish(
+                conv,
+                self.batch_mlp_down,
+                batch_size,
+                active_gamma,
+                hidden,
+                ctx,
+                stream,
+            )?;
         }
         crate::layers::ops::residual_add(
             ctx.gpu,

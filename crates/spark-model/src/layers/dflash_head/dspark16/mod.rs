@@ -74,35 +74,38 @@ pub(super) fn dspark16_conf_m_enabled() -> bool {
     })
 }
 
-/// Choose the optimal draft count `k = best_m - 1` (`best_m in {4, 5, 6, 8, 10, 12, 16}`)
+/// Choose the optimal draft count `k = best_m - 1` (`best_m in {3, 4, 5, 6, 8, 10, 12, 16}`)
 /// maximizing expected tokens per millisecond `E[tokens(m)] / step_cost_ms(m)` using
 /// `Q4-DSpark-16`'s per-slot top-1 probabilities `probs[0..gamma_eff]`.
 #[must_use]
 pub(super) fn dspark16_select_conf_k(probs: &[f32], gamma_eff: usize) -> usize {
-    if gamma_eff <= 3 || probs.len() < gamma_eff {
+    if gamma_eff <= 2 || probs.len() < gamma_eff {
         return gamma_eff;
     }
     let is_qtip = crate::layers::moe::qtip_backend::qtip_moe_dir_from_env().is_some();
+    // Measured GB10 step latencies (ms) for M = 0..=16 (propose + target verify + commit):
+    // - QTIP 3.25-bpw: M=8 ~25.1ms, M=16 ~32.2ms (+0.89 ms/row)
+    // - Strict FP8:    M=8 ~43.5ms, M=16 ~55.5ms (+1.50 ms/row; M=3 ~29ms, M=4 ~32ms)
     const COST_QTIP: [f64; 17] = [
-        18.0, 18.0, 18.0, 18.4, 19.0, 19.5, 20.1, 20.7, 21.3, 22.4, 23.0, 23.6, 24.2, 24.8, 25.4,
-        26.0, 26.6,
+        19.0, 19.0, 19.8, 20.6, 21.5, 22.4, 23.3, 24.2, 25.1, 26.0, 26.9, 27.8, 28.7, 29.6, 30.5,
+        31.4, 32.3,
     ];
     const COST_FP8: [f64; 17] = [
-        22.0, 22.0, 22.0, 22.4, 23.1, 23.8, 24.5, 25.3, 26.2, 27.6, 28.4, 29.2, 30.0, 30.8, 31.6,
-        32.4, 33.2,
+        23.0, 23.0, 26.0, 29.0, 32.0, 35.0, 38.0, 41.0, 44.0, 45.5, 47.0, 48.5, 50.0, 51.5, 53.0,
+        54.5, 56.0,
     ];
     let costs = if is_qtip { &COST_QTIP } else { &COST_FP8 };
     let max_m = (gamma_eff + 1).min(16);
     let mut surv = 1.0f64;
     let mut exp_tok = 1.0f64;
     let mut best_rate = -1.0f64;
-    let mut best_m = 4usize.min(max_m);
+    let mut best_m = 3usize.min(max_m);
     for m in 2..=max_m {
         let p = f64::from(probs[m - 2].clamp(1e-4, 1.0));
         let q = (0.96 * p.powf(0.75)).min(1.0);
         surv *= q;
         exp_tok += surv;
-        if !matches!(m, 4 | 5 | 6 | 8 | 10 | 12 | 16) && m != max_m {
+        if !matches!(m, 3 | 4 | 5 | 6 | 8 | 10 | 12 | 16) && m != max_m {
             continue;
         }
         let rate = exp_tok / costs[m];
@@ -111,7 +114,7 @@ pub(super) fn dspark16_select_conf_k(probs: &[f32], gamma_eff: usize) -> usize {
             best_m = m;
         }
     }
-    best_m.saturating_sub(1).clamp(3.min(gamma_eff), gamma_eff)
+    best_m.saturating_sub(1).clamp(2.min(gamma_eff), gamma_eff)
 }
 
 /// Kernel handles loaded from `dspark16_head`.

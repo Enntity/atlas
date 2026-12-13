@@ -448,22 +448,80 @@ impl TransformerModel {
                     )
                     .map_err(|e| anyhow::anyhow!("Prefill-as-decode layer {i} failed: {e}"))?;
             } else {
-                let _crop = crate::layers::qwen3_attention::last_layer_crop::enter(
-                    (cfg!(atlas_hip) || self.config.model_type == "qwen4_exp")
-                        && i + 1 == self.layers.len()
-                        && proc_count > 1
-                        && seq.collect_prompt_logprobs.is_none()
-                        && !self.config.dflash_capture_layers.contains(&i)
-                        && !self.config.dflash_capture_hc4
-                        && passengers.is_none()
-                        && sp.is_none()
-                        && !probe_hp
-                        && !profile_now
-                        && std::env::var_os("ATLAS_NEMO_DUMP").is_none()
-                        && std::env::var_os("ATLAS_DUMP_HYPER_RMS").is_none()
-                        && !crate::layers::qwen4exp_mtp::qwen4exp_mtp_prompt::enabled(),
-                    is_last_chunk,
-                );
+                let crop_eligible = (cfg!(atlas_hip) || self.config.model_type == "qwen4_exp")
+                    && i + 1 == self.layers.len()
+                    && proc_count > 1
+                    && seq.collect_prompt_logprobs.is_none()
+                    && !self.config.dflash_capture_layers.contains(&i)
+                    && passengers.is_none()
+                    && sp.is_none()
+                    && !probe_hp
+                    && !profile_now
+                    && std::env::var_os("ATLAS_NEMO_DUMP").is_none()
+                    && std::env::var_os("ATLAS_DUMP_HYPER_RMS").is_none()
+                    && !crate::layers::qwen4exp_mtp::qwen4exp_mtp_prompt::enabled();
+                let crop_mode = if !crop_eligible {
+                    crate::layers::qwen3_attention::last_layer_crop::CropMode::Off
+                } else if !self.config.dflash_capture_hc4 {
+                    if is_last_chunk {
+                        crate::layers::qwen3_attention::last_layer_crop::CropMode::LastRows(1)
+                    } else {
+                        crate::layers::qwen3_attention::last_layer_crop::CropMode::SkipAll
+                    }
+                } else {
+                    let hc4_keep = seq
+                        .proposer_state
+                        .as_ref()
+                        .and_then(|ps| {
+                            ps.as_any()
+                                .downcast_ref::<crate::layers::DflashProposerState>()
+                        })
+                        .filter(|d| {
+                            d.max_ctx_len > 0 && !d.ctx_hc4_acc.is_null() && d.ctx_hc4_slot_bytes > 0
+                        })
+                        .map(|d| (d.max_ctx_len, d.ctx_acc_rows, d.ctx_prefill_base, d.ctx_prefill_origin));
+                    match hc4_keep {
+                        None => {
+                            if is_last_chunk {
+                                crate::layers::qwen3_attention::last_layer_crop::CropMode::LastRows(1)
+                            } else {
+                                crate::layers::qwen3_attention::last_layer_crop::CropMode::SkipAll
+                            }
+                        }
+                        Some((max_ctx, acc_rows, base, origin)) => {
+                            let remaining_after = tokens
+                                .len()
+                                .saturating_sub(chunk_start + chunk_len);
+                            if !is_last_chunk && remaining_after >= max_ctx {
+                                // Subsequent chunk(s) alone fill >= max_ctx_len, so every
+                                // row captured on this chunk is discarded before propose.
+                                crate::layers::qwen3_attention::last_layer_crop::CropMode::SkipAll
+                            } else if is_last_chunk {
+                                let plan = crate::model::dflash_ctx_window::plan_capture(
+                                    base,
+                                    origin.unwrap_or(effective_seq_len_start),
+                                    effective_seq_len_start,
+                                    proc_count,
+                                    acc_rows,
+                                    max_ctx,
+                                );
+                                let cap_rows = proc_count
+                                    .saturating_sub(plan.skip)
+                                    .min(acc_rows.saturating_sub(plan.first_row));
+                                let keep = cap_rows.max(1);
+                                if plan.skip + cap_rows == proc_count && keep <= proc_count / 2 {
+                                    crate::layers::qwen3_attention::last_layer_crop::CropMode::LastRows(keep)
+                                } else {
+                                    crate::layers::qwen3_attention::last_layer_crop::CropMode::Off
+                                }
+                            } else {
+                                crate::layers::qwen3_attention::last_layer_crop::CropMode::Off
+                            }
+                        }
+                    }
+                };
+                let _crop =
+                    crate::layers::qwen3_attention::last_layer_crop::enter_mode(crop_mode);
                 layer
                     .prefill(
                         hidden,

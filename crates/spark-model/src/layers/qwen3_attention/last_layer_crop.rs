@@ -26,7 +26,12 @@ use crate::layers::qwen3_attention::HcWeights;
 pub(crate) enum CropMode {
     Off,
     SkipAll,
-    LastRowOnly,
+    /// Run post-attention mHC + FFN + `hc_post` on ONLY the last `keep` rows
+    /// (`1 <= keep <= num_tokens / 2`). When `keep > 1`, copies the updated
+    /// `hc_streams[0..keep)` back to `hc_streams[num_tokens - keep..num_tokens)`
+    /// so post-layer HC4 capture sees bit-identical tail rows. Always writes
+    /// `hc_head` output for the final token into `hidden[num_tokens - 1]`.
+    LastRows(usize),
 }
 
 thread_local! {
@@ -41,16 +46,9 @@ impl Drop for CropGuard {
     }
 }
 
-/// Enter a scoped last-layer crop state for one `layer.prefill(...)` call.
-pub(crate) fn enter(eligible: bool, is_last_chunk: bool) -> CropGuard {
-    let next = if !eligible {
-        CropMode::Off
-    } else if is_last_chunk {
-        CropMode::LastRowOnly
-    } else {
-        CropMode::SkipAll
-    };
-    let prev = CROP_MODE.with(|c| c.replace(next));
+/// Enter a scoped last-layer crop state (`Off`, `SkipAll`, or `LastRows(keep)`).
+pub(crate) fn enter_mode(mode: CropMode) -> CropGuard {
+    let prev = CROP_MODE.with(|c| c.replace(mode));
     CropGuard(prev)
 }
 
@@ -60,15 +58,20 @@ pub(crate) fn skip_all() -> bool {
 }
 
 #[inline]
-pub(crate) fn last_row_only() -> bool {
-    CROP_MODE.with(|c| c.get() == CropMode::LastRowOnly)
+pub(crate) fn last_rows_keep() -> Option<usize> {
+    CROP_MODE.with(|c| match c.get() {
+        CropMode::LastRows(k) if k > 0 => Some(k),
+        _ => None,
+    })
 }
 
 impl Qwen3AttentionLayer {
-    /// Run layer `L-1`'s post-attention mHC + FFN/MoE + `hc_head` on ONLY row
-    /// `num_tokens - 1`, writing bit-identically into `hidden[num_tokens - 1]`.
+    /// Run layer `L-1`'s post-attention mHC + FFN/MoE + `hc_head` on ONLY the
+    /// last `keep` rows (`1 <= keep <= num_tokens / 2`), writing bit-identically
+    /// into `hidden[num_tokens - 1]` (and restoring `hc_streams[start..num_tokens)`
+    /// when `keep > 1` for post-layer HC4 capture).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn prefill_last_layer_tail_row(
+    pub(super) fn prefill_last_layer_tail_rows(
         &self,
         hc: &HcWeights,
         attn_out: DevicePtr,
@@ -77,6 +80,7 @@ impl Qwen3AttentionLayer {
         comb: DevicePtr,
         hidden: DevicePtr,
         num_tokens: usize,
+        keep: usize,
         h: usize,
         hc_mult: u32,
         eps: f32,
@@ -84,25 +88,37 @@ impl Qwen3AttentionLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        let start = num_tokens - keep;
         let last = num_tokens - 1;
         let hc_m = hc_mult as usize;
-        // Copy row `last` to row 0 so row-0 standard ops (`hc_pre_prefill_site`
-        // reads `ctx.buffers.hc_streams()` at offset 0) run cleanly on `n = 1`.
-        ctx.gpu
-            .copy_d2d_async(attn_out.offset(last * h * 2), attn_out, h * 2, stream)?;
+        let k_u32 = keep as u32;
+        // Copy rows `[start..num_tokens)` to `[0..keep)` so standard row-0 ops
+        // (`hc_pre_prefill_site` reads `ctx.buffers.hc_streams()` at offset 0)
+        // run cleanly on `n = keep`. Caller enforces `keep <= num_tokens / 2`
+        // so source and destination ranges are strictly disjoint.
         ctx.gpu.copy_d2d_async(
-            hc_streams.offset(last * hc_m * h * 4),
-            hc_streams,
-            hc_m * h * 4,
+            attn_out.offset(start * h * 2),
+            attn_out,
+            keep * h * 2,
             stream,
         )?;
-        ctx.gpu
-            .copy_d2d_async(post.offset(last * hc_m * 4), post, hc_m * 4, stream)?;
+        ctx.gpu.copy_d2d_async(
+            hc_streams.offset(start * hc_m * h * 4),
+            hc_streams,
+            keep * hc_m * h * 4,
+            stream,
+        )?;
+        ctx.gpu.copy_d2d_async(
+            post.offset(start * hc_m * 4),
+            post,
+            keep * hc_m * 4,
+            stream,
+        )?;
         if !comb.is_null() {
             ctx.gpu.copy_d2d_async(
-                comb.offset(last * hc_m * hc_m * 4),
+                comb.offset(start * hc_m * hc_m * 4),
                 comb,
-                hc_m * hc_m * 4,
+                keep * hc_m * hc_m * 4,
                 stream,
             )?;
         }
@@ -116,7 +132,7 @@ impl Qwen3AttentionLayer {
             post,
             comb,
             hc_streams,
-            1,
+            k_u32,
             h as u32,
             stream,
         )?;
@@ -124,7 +140,8 @@ impl Qwen3AttentionLayer {
         let ffn_norm = block_norm
             .then(|| self.hc_prefill_norm(&self.post_attn_norm, normed2, ctx))
             .flatten();
-        let ffn_normed = self.hc_pre_prefill_site(&hc.ffn, hc, hidden, 1, ffn_norm, ctx, stream)?;
+        let ffn_normed =
+            self.hc_pre_prefill_site(&hc.ffn, hc, hidden, k_u32, ffn_norm, ctx, stream)?;
         if block_norm && !ffn_normed {
             ops::rms_norm(
                 ctx.gpu,
@@ -132,16 +149,17 @@ impl Qwen3AttentionLayer {
                 hidden,
                 &self.post_attn_norm,
                 normed2,
-                1,
+                k_u32,
                 h as u32,
                 eps,
                 stream,
             )?;
         } else if !block_norm {
-            ctx.gpu.copy_d2d_async(hidden, normed2, h * 2, stream)?;
+            ctx.gpu
+                .copy_d2d_async(hidden, normed2, keep * h * 2, stream)?;
         }
         self.ffn
-            .forward_prefill(normed2, 1, ctx, stream)
+            .forward_prefill(normed2, keep, ctx, stream)
             .map_err(|e| anyhow::anyhow!("ffn.forward_prefill (last-layer crop) failed: {e}"))?;
         let dense_out = ctx.buffers.moe_output();
         ops::hc_post_site(
@@ -153,15 +171,16 @@ impl Qwen3AttentionLayer {
             post,
             comb,
             hc_streams,
-            1,
+            k_u32,
             h as u32,
             stream,
         )?;
+        let last_local_hc = hc_streams.offset((keep - 1) * hc_m * h * 4);
         if let Some(ref head) = hc.head {
             ops::hc_head_site(
                 ctx.gpu,
                 self.hc_head_k,
-                hc_streams,
+                last_local_hc,
                 head,
                 hc,
                 hidden.offset(last * h * 2),
@@ -173,11 +192,21 @@ impl Qwen3AttentionLayer {
             )?;
         } else if ctx.config.model_type == "glm5_next" {
             self.hc_contract_prefill(
-                hc_streams,
+                last_local_hc,
                 hidden.offset(last * h * 2),
                 1,
                 hc_mult,
                 ctx,
+                stream,
+            )?;
+        }
+        if keep > 1 {
+            // Restore updated tail rows back into `[start..num_tokens)` so
+            // post-layer HC4 capture reads them at their original positions.
+            ctx.gpu.copy_d2d_async(
+                hc_streams,
+                hc_streams.offset(start * hc_m * h * 4),
+                keep * hc_m * h * 4,
                 stream,
             )?;
         }

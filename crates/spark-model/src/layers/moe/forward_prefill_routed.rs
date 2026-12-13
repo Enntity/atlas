@@ -54,10 +54,12 @@ impl MoeLayer {
         // The NVFP4 input is already in place (`sp_quant_gather.rs`): the
         // K128W prequant path must serve, and does not quantize it again.
         quantized: bool,
+        // Optional direct-scatter args for single-GPU W4A4 prefill.
+        w4a4_scatter: Option<super::forward_prefill_w4a4::W4a4ScatterArgs>,
         t0: &mut Option<std::time::Instant>,
         ctx: &ForwardContext,
         stream: u64,
-    ) -> Result<Option<DevicePtr>> {
+    ) -> Result<(Option<DevicePtr>, bool)> {
         macro_rules! prof_step {
             ($label:expr) => {
                 if let Some(t) = t0.take() {
@@ -276,12 +278,12 @@ impl MoeLayer {
                 stream,
             )?;
             prof_step!("grouped_silu_down");
-            return Ok(None);
+            return Ok((None, false));
         }
         // ATLAS_QWEN4EXP_PREFILL_MOE: the whole chain below on the q38
         // kernels, byte for byte (`forward_prefill_q38.rs`).
-        if max_m_tiles > 0
-            && self.try_q38_routed_prefill(
+        if max_m_tiles > 0 {
+            let (served, scattered) = self.try_q38_routed_prefill(
                 expert_input,
                 expert_offsets,
                 sorted_token_ids,
@@ -291,12 +293,14 @@ impl MoeLayer {
                 num_experts,
                 grid_m_strided * 64,
                 total_expanded,
+                w4a4_scatter,
                 ctx,
                 stream,
-            )?
-        {
-            prof_step!("grouped_q38");
-            return Ok(None);
+            )?;
+            if served {
+                prof_step!("grouped_q38");
+                return Ok((None, scattered));
+            }
         }
         // Host expert_offsets from the CUTLASS gate_up, reused by down to skip
         // a second D2H + host-blocking synchronize.
@@ -604,7 +608,7 @@ impl MoeLayer {
                     stream,
                 )?;
                 prof_step!("grouped_silu_down");
-                return Ok(None);
+                return Ok((None, false));
             }
             // Feature-1: fold the routed-expert gate/up_proj LoRA deltas onto the
             // sorted `expert_gate_out`/`expert_up_out` BEFORE `silu_mul` consumes
@@ -882,6 +886,6 @@ impl MoeLayer {
         prof_step!("grouped_silu_down");
         super::forward_prefill_q38::finish_q38_check(ctx, total_expanded, h, stream)?;
 
-        Ok(e4m3_scales)
+        Ok((e4m3_scales, false))
     }
 }

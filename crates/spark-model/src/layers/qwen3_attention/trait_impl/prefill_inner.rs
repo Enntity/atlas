@@ -891,9 +891,10 @@ impl Qwen3AttentionLayer {
         if crate::layers::qwen3_attention::last_layer_crop::skip_all() {
             return Ok(());
         }
-        if crate::layers::qwen3_attention::last_layer_crop::last_row_only()
+        if let Some(keep) = crate::layers::qwen3_attention::last_layer_crop::last_rows_keep()
             && is_last_layer
             && num_tokens > 1
+            && keep <= num_tokens / 2
             && !diag_this
             && sp.is_none()
             && batched_meta.is_none()
@@ -902,8 +903,8 @@ impl Qwen3AttentionLayer {
             && self.post_attn_out_norm.is_none()
             && self.post_ffn_out_norm.is_none()
         {
-            return self.prefill_last_layer_tail_row(
-                hc, attn_out, hc_streams, post, comb, hidden, num_tokens, h, hc_mult, eps,
+            return self.prefill_last_layer_tail_rows(
+                hc, attn_out, hc_streams, post, comb, hidden, num_tokens, keep, h, hc_mult, eps,
                 block_norm, ctx, stream,
             );
         }
