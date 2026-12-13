@@ -12,6 +12,8 @@ use crate::weight_map::QuantizedWeight;
 
 /// Rows [`bf16_gemv_m32`] serves (two 16-row MMA fragments).
 pub const BF16_GEMV_MAX_M: u32 = 32;
+/// Single-pass row cap of `bf16_gemv_m32`, `bf16_gemv_m32_bn8`, and `bf16_gemv_m32_dual_bn8`.
+pub const BF16_GEMV_WIDE_M: u32 = 64;
 
 /// Small-M BF16 GEMV (`bf16_gemv_m32`, Ricursive target): `out[m, n]` (row
 /// stride `ldc`) = `act[m, k] . weight[n, k]^T` for `m <= BF16_GEMV_MAX_M`;
@@ -57,7 +59,7 @@ pub fn bf16_gemv_m32_bn(
     stream: u64,
 ) -> Result<()> {
     ensure!(
-        (1..=BF16_GEMV_MAX_M).contains(&m) && k.is_multiple_of(512) && ldc >= n,
+        (1..=BF16_GEMV_WIDE_M).contains(&m) && k.is_multiple_of(512) && ldc >= n,
         "bf16_gemv_m32: m={m} n={n} k={k} ldc={ldc} unsupported"
     );
     ensure!(
@@ -92,7 +94,7 @@ pub fn bf16_gemv_m32_dual_bn8(
     stream: u64,
 ) -> Result<()> {
     ensure!(
-        (1..=BF16_GEMV_MAX_M).contains(&m) && k.is_multiple_of(512) && ldc >= n,
+        (1..=BF16_GEMV_WIDE_M).contains(&m) && k.is_multiple_of(512) && ldc >= n,
         "bf16_gemv_m32_dual_bn8: m={m} n={n} k={k} ldc={ldc} unsupported"
     );
     KernelLaunch::new(gpu, kernel)

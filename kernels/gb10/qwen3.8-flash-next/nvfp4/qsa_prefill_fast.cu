@@ -393,34 +393,35 @@ qsa_topk_rows_radix(
         }
         __syncthreads();
 
+        unsigned int c = 0u;
+        unsigned int ws = 0u;
         if (t < 256u) {
-            const unsigned int c = hist[t];
-            unsigned int ws = c;
+            c = hist[t];
+            ws = c;
             #pragma unroll
             for (unsigned int off = 1u; off < 32u; off <<= 1) {
                 const unsigned int up = __shfl_up_sync(0xffffffffu, ws, off);
                 if (lane >= off) ws += up;
             }
             if (lane == 31u) warp_sums[warp] = ws;
-            __syncthreads();
-            if (warp == 0u) {
-                unsigned int w0 = (lane < 8u) ? warp_sums[lane] : 0u;
-                #pragma unroll
-                for (unsigned int off = 1u; off < 8u; off <<= 1) {
-                    const unsigned int up = __shfl_up_sync(0xffffffffu, w0, off);
-                    if (lane >= off) w0 += up;
-                }
-                if (lane < 8u) warp_sums[lane] = w0;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            unsigned int w0 = (lane < 8u) ? warp_sums[lane] : 0u;
+            #pragma unroll
+            for (unsigned int off = 1u; off < 8u; off <<= 1) {
+                const unsigned int up = __shfl_up_sync(0xffffffffu, w0, off);
+                if (lane >= off) w0 += up;
             }
-            __syncthreads();
+            if (lane < 8u) warp_sums[lane] = w0;
+        }
+        __syncthreads();
+        if (t < 256u) {
             const unsigned int p2 = (warp > 0u ? warp_sums[warp - 1u] : 0u) + (ws - c);
             if (p2 < rem && p2 + c >= rem) {
                 s_tbin = t;
                 s_tcount = c;
             }
-        } else {
-            __syncthreads();
-            __syncthreads();
         }
         __syncthreads();
         if (s_tbin < 256u) {

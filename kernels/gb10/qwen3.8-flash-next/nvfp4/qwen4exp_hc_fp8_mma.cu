@@ -869,6 +869,24 @@ extern "C" __global__ void __cluster_dims__(1, 3, 1) __launch_bounds__(128) hc_m
     }
 }
 
+extern "C" __global__ void __cluster_dims__(1, 3, 1) __launch_bounds__(128) hc_mma_finish_fp8_rows_cl3(
+    const float* __restrict__ normed,
+    const float* __restrict__ low,
+    const uint8_t* __restrict__ up_fp8,
+    const float* __restrict__ up_s,
+    __nv_bfloat16* __restrict__ y_out,
+    const unsigned hidden_size, const unsigned rank, const unsigned T
+) {
+    atlas_pdl_enter();
+    extern __shared__ __align__(16) unsigned char hcm8_smem[];
+    switch ((T + 7u) / 8u) {
+    case 5: hcm8_finish_cl3<5>(normed, low, up_fp8, up_s, y_out, hidden_size, rank, T, hcm8_smem); break;
+    case 6: hcm8_finish_cl3<6>(normed, low, up_fp8, up_s, y_out, hidden_size, rank, T, hcm8_smem); break;
+    case 7: hcm8_finish_cl3<7>(normed, low, up_fp8, up_s, y_out, hidden_size, rank, T, hcm8_smem); break;
+    default: hcm8_finish_cl3<8>(normed, low, up_fp8, up_s, y_out, hidden_size, rank, T, hcm8_smem); break;
+    }
+}
+
 // ── wide verify rows (33..=64/96 rows in ONE single FP8 pass) ─────────────
 extern "C" __global__ void __cluster_dims__(1, HCM_DN_CL, 1)
 __launch_bounds__(32 * HCM_ROWS_WM * HCM_DN_WK) hc_mma_down_fp8_rows(

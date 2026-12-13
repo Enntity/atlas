@@ -247,7 +247,7 @@ impl Qwen4ExpWideRows {
         };
         let mut first = 0u32;
         while first < m {
-            let rows = (m - first).min(super::BF16_GEMV_MAX_M);
+            let rows = (m - first).min(super::BF16_GEMV_WIDE_M);
             let a = input.offset(first as usize * k as usize * 2);
             let c = output.offset(first as usize * out_stride as usize * 2);
             super::bf16_gemv_m32_bn(
@@ -290,7 +290,7 @@ impl Qwen4ExpWideRows {
         }
         let mut first = 0u32;
         while first < m {
-            let rows = (m - first).min(super::BF16_GEMV_MAX_M);
+            let rows = (m - first).min(super::BF16_GEMV_WIDE_M);
             let a = input.offset(first as usize * k as usize * 2);
             let off = first as usize * out_stride as usize * 2;
             super::bf16_gemv_m32_dual_bn8(

@@ -114,7 +114,13 @@ impl Qwen3AttentionLayer {
                         )?
                     {
                         Ok(())
-                    } else if (!exact || (qwen4exp_w8a8::wide_fast() && m > ops::MXFP8_PROJ_MAX_GEMV_ROWS))
+                    } else if (!exact
+                        || (qwen4exp_w8a8::wide_fast()
+                            && m > if rt.decode_nvfp4.is_some() {
+                                64
+                            } else {
+                                ops::MXFP8_PROJ_MAX_GEMV_ROWS
+                            }))
                         && let Some(w) = &rt.w8a8
                         && w.project(ctx.gpu, ctx.buffers, proj, input, out, m, stream)?
                     {

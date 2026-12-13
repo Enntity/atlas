@@ -194,13 +194,17 @@ extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32(
                           min((unsigned)N, B16G_TOUCH_CTAS * B16G_BN), blockIdx.x, B16G_TOUCH_CTAS);
     if (M <= 16) {
         bf16_gemv_m32_impl<1>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
-    } else {
+    } else if (M <= 32) {
         bf16_gemv_m32_impl<2>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+    } else if (M <= 48) {
+        bf16_gemv_m32_impl<3>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+    } else {
+        bf16_gemv_m32_impl<4>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
     }
 }
 
 // Narrow-N (N <= 512: router, k/v, shared gate/up) exact twin with BN=8 (2x CTAs on 48 SMs,
-// bit-identical K reduction to bf16_gemv_m32) and MF=1 specialization for M <= 16.
+// bit-identical K reduction to bf16_gemv_m32) and MF=1..4 specialization for M <= 64.
 extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32_bn8(
     const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W,
     __nv_bfloat16* __restrict__ C, int M, int N, int K, int ldc, int qg_hd) {
@@ -209,8 +213,14 @@ extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32_bn8(
     if (M <= 16) {
         bf16_gemv_m32_impl<1, 8, B16G_KK, B16G_STAGES>(
             A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
-    } else {
+    } else if (M <= 32) {
         bf16_gemv_m32_impl<2, 8, B16G_KK, B16G_STAGES>(
+            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+    } else if (M <= 48) {
+        bf16_gemv_m32_impl<3, 8, B16G_KK, B16G_STAGES>(
+            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+    } else {
+        bf16_gemv_m32_impl<4, 8, B16G_KK, B16G_STAGES>(
             A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
     }
 }
@@ -232,8 +242,12 @@ extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32_dual_bn8(
     __nv_bfloat16* C = second ? C1 : C0;
     if (M <= 16) {
         bf16_gemv_m32_impl<1, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx);
-    } else {
+    } else if (M <= 32) {
         bf16_gemv_m32_impl<2, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx);
+    } else if (M <= 48) {
+        bf16_gemv_m32_impl<3, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx);
+    } else {
+        bf16_gemv_m32_impl<4, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx);
     }
 }
 

@@ -400,21 +400,43 @@ pub(super) fn hc_mma_fp8_wide_rows(
         .arg_u32(rank)
         .arg_u32(num_tokens)
         .launch(stream)?;
-    let nt = num_tokens.min(ROWS_FN_T).div_ceil(8);
-    let mix_smem = 4 * nt * 8 * FN_DW * 4;
-    KernelLaunch::new(gpu, k_fin)
-        .grid([hidden_size / FN_DW, 1, num_tokens.div_ceil(ROWS_FN_T)])
-        .block([128 * FN_WK, 1, 1])
-        .shared_mem(mix_smem)
-        .arg_ptr(normed)
-        .arg_ptr(low)
-        .arg_ptr(fp8.up_w)
-        .arg_ptr(fp8.up_scale)
-        .arg_ptr(y_out)
-        .arg_u32(hidden_size)
-        .arg_u32(rank)
-        .arg_u32(num_tokens)
-        .launch(stream)?;
+    let use_cl3 = hc_fin_cl3_enabled() && !hc_fp4() && hidden_size == 2048 && rank >= 48;
+    let k_fin_cl3 = if use_cl3 {
+        crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_mma_finish_fp8_rows_cl3")
+    } else {
+        spark_runtime::gpu::KernelHandle(0)
+    };
+    if k_fin_cl3.0 != 0 {
+        KernelLaunch::new(gpu, k_fin_cl3)
+            .grid([hidden_size / FN_DW, 3, 1])
+            .block([128, 1, 1])
+            .shared_mem(hc_mma_finish_cl3_smem(rank, num_tokens))
+            .arg_ptr(normed)
+            .arg_ptr(low)
+            .arg_ptr(fp8.up_w)
+            .arg_ptr(fp8.up_scale)
+            .arg_ptr(y_out)
+            .arg_u32(hidden_size)
+            .arg_u32(rank)
+            .arg_u32(num_tokens)
+            .launch(stream)?;
+    } else {
+        let nt = num_tokens.min(ROWS_FN_T).div_ceil(8);
+        let mix_smem = 4 * nt * 8 * FN_DW * 4;
+        KernelLaunch::new(gpu, k_fin)
+            .grid([hidden_size / FN_DW, 1, num_tokens.div_ceil(ROWS_FN_T)])
+            .block([128 * FN_WK, 1, 1])
+            .shared_mem(mix_smem)
+            .arg_ptr(normed)
+            .arg_ptr(low)
+            .arg_ptr(fp8.up_w)
+            .arg_ptr(fp8.up_scale)
+            .arg_ptr(y_out)
+            .arg_u32(hidden_size)
+            .arg_u32(rank)
+            .arg_u32(num_tokens)
+            .launch(stream)?;
+    }
     Ok(true)
 }
 
