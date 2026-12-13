@@ -99,6 +99,7 @@ impl Bf16SharedExpert {
 
 /// A shared expert kept outside the fused routed-expert kernels and run as
 /// its own gate/up → silu_mul → down chain over the same scratch contract.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SeparateSharedExpert {
     /// Checkpoint-native BF16 (Laguna).
