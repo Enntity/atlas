@@ -144,10 +144,10 @@ pub(super) fn try_launch_direct(
     k: u32,
     stream: u64,
 ) -> Result<bool> {
-    if m == 0 || m > 16 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
+    if m == 0 || m > FAST_CHUNK_ROWS || !k.is_multiple_of(k_chunk(Family::W4a16)) {
         return Ok(false);
     }
-    if k >= 1024 && !wide_k_enabled() {
+    if k >= 1024 && m <= 16 && !wide_k_enabled() {
         return Ok(false);
     }
     let Some(ks) = kernels(gpu) else {
@@ -186,10 +186,10 @@ pub(super) fn try_launch_dual_direct(
     k: u32,
     stream: u64,
 ) -> Result<bool> {
-    if m == 0 || m > 16 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
+    if m == 0 || m > FAST_CHUNK_ROWS || !k.is_multiple_of(k_chunk(Family::W4a16)) {
         return Ok(false);
     }
-    if k >= 1024 && !wide_k_enabled() {
+    if k >= 1024 && m <= 16 && !wide_k_enabled() {
         return Ok(false);
     }
     let Some(ks) = kernels(gpu) else {

@@ -400,9 +400,17 @@ pub(super) fn hc_mma_fp8_wide_rows(
         .arg_u32(rank)
         .arg_u32(num_tokens)
         .launch(stream)?;
-    let use_cl3 = hc_fin_cl3_enabled() && !hc_fp4() && hidden_size == 2048 && rank >= 48;
+    let use_cl3 = hc_fin_cl3_enabled()
+        && hidden_size == 2048
+        && rank >= 48
+        && (!hc_fp4() || num_tokens <= 48);
+    let cl3_name = if hc_fp4() {
+        "hc_mma_finish_fp4_rows_cl3"
+    } else {
+        "hc_mma_finish_fp8_rows_cl3"
+    };
     let k_fin_cl3 = if use_cl3 {
-        crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_mma_finish_fp8_rows_cl3")
+        crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", cl3_name)
     } else {
         spark_runtime::gpu::KernelHandle(0)
     };

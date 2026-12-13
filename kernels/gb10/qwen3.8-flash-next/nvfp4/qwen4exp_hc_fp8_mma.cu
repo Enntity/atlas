@@ -1701,6 +1701,23 @@ extern "C" __global__ void __cluster_dims__(1, 3, 1) __launch_bounds__(128) hc_m
     }
 }
 
+extern "C" __global__ void __cluster_dims__(1, 3, 1) __launch_bounds__(128) hc_mma_finish_fp4_rows_cl3(
+    const float* __restrict__ normed,
+    const float* __restrict__ low,
+    const uint8_t* __restrict__ up_fp4,
+    const float* __restrict__ up_s,
+    __nv_bfloat16* __restrict__ y_out,
+    const unsigned hidden_size, const unsigned rank, const unsigned T
+) {
+    atlas_pdl_enter();
+    extern __shared__ __align__(16) unsigned char hcm4_smem[];
+    if (T <= 40u) {
+        hcm4_finish_cl3<5>(normed, low, up_fp4, up_s, y_out, hidden_size, rank, T, hcm4_smem);
+    } else {
+        hcm4_finish_cl3<6>(normed, low, up_fp4, up_s, y_out, hidden_size, rank, T, hcm4_smem);
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(128) hc_mma_finish_fp4_rows(
     const float* __restrict__ normed,
     const float* __restrict__ low,
