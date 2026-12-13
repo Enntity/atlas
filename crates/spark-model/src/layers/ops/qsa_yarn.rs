@@ -119,8 +119,19 @@ pub fn qsa_qprep_rows_scaled(
     stream: u64,
 ) -> Result<()> {
     if inv_freq.is_null() {
+        let fast_qprep = super::qsa_prefill_fast_enabled()
+            && matches!(
+                std::env::var("ATLAS_QSA_PREFILL_FP8").as_deref(),
+                Ok("1") | Ok("true")
+            );
+        let k_use = if fast_qprep {
+            let k = crate::layers::try_kernel(gpu, "qsa_prefill_fast", "qsa_qprep_rows_fast");
+            if k.0 != 0 { k } else { kernel }
+        } else {
+            kernel
+        };
         return super::qsa_qprep_rows(
-            gpu, kernel, qk, q_norm_w, q_out, rows, first_pos, qkw, n_heads, hd, rot, theta, eps,
+            gpu, k_use, qk, q_norm_w, q_out, rows, first_pos, qkw, n_heads, hd, rot, theta, eps,
             stream,
         );
     }

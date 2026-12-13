@@ -303,17 +303,18 @@ extern "C" __global__ void qsa_qprep_rows(
     __syncthreads();
 
     float* out = q_out + ((size_t)r * n_heads + hh) * hd;
-    if (d < rot) {
-        const unsigned int half = rot >> 1;
-        const unsigned int j = (d < half) ? d : d - half;
-        const double inv_freq = exp(-2.0 * (double)j / (double)rot * log((double)theta));
+    const unsigned int half = rot >> 1;
+    if (d < half) {
+        const double inv_freq = exp(-2.0 * (double)d / (double)rot * log((double)theta));
         double s, c;
         sincos((double)pos * inv_freq, &s, &c);
-        const float x1 = stage[j];
-        const float x2 = stage[j + half];
-        out[d] = (d < half) ? (x1 * (float)c - x2 * (float)s)
-                            : (x2 * (float)c + x1 * (float)s);
-    } else {
+        const float cf = (float)c;
+        const float sf = (float)s;
+        const float x1 = stage[d];
+        const float x2 = stage[d + half];
+        out[d] = x1 * cf - x2 * sf;
+        out[d + half] = x2 * cf + x1 * sf;
+    } else if (d >= rot) {
         out[d] = stage[d];
     }
 }

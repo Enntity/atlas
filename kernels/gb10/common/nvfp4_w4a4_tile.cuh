@@ -134,7 +134,6 @@ __device__ __forceinline__ void w4_tile(
     static_assert(!MX8 || W4_BK == 128, "MX8: 64-byte stages");
     const unsigned int steps = K / (MX8 ? W4_ROW : W4_BK);   // a stage: W4_ROW bytes of a row
     const unsigned int kh = MX8 ? K : K / 2, ks = MX8 ? K / 32 : K / 16;   // bytes a row
-    const unsigned long long pol_ef = w4_pol_ef();
     const unsigned long long pol_el = w4_pol_el();
 
     auto issue = [&](unsigned int s, unsigned int buf) {
@@ -145,7 +144,9 @@ __device__ __forceinline__ void w4_tile(
                 const unsigned int r = i / W4_CHUNKS, j = i % W4_CHUNKS;
                 const bool valid = r < rows_left;
                 const unsigned char* src = A + (size_t)(valid ? sm.tok[r] : 0) * kh + kb + 16 * j;
-                w4_cp16(&sm.a[buf][r][16 * w4_swz(r, j)], src, valid, pol_ef);
+                const unsigned int d = (unsigned int)__cvta_generic_to_shared(&sm.a[buf][r][16 * w4_swz(r, j)]);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                             :: "r"(d), "l"(src), "r"(valid ? 16u : 0u));
             }
             #pragma unroll
             for (unsigned int i = tid; i < 128 * W4_CHUNKS; i += 256) {

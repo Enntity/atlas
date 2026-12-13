@@ -306,6 +306,20 @@ extern "C" __global__ void __launch_bounds__(256, 3) lm_head_q2_screen(
     }
 }
 
+extern "C" __global__ void __launch_bounds__(256, 2) lm_head_q2_screen_m32(
+    const __nv_bfloat16* __restrict__ X,
+    const uint32_t* __restrict__ codes,
+    const __half2* __restrict__ scales,
+    __nv_bfloat16* __restrict__ out,
+    int* __restrict__ row_max,
+    const unsigned rows,
+    const unsigned N,
+    const unsigned K,
+    const unsigned pitch
+) {
+    lm_head_q2_screen_tc<4>(X, codes, scales, out, row_max, rows, N, K, pitch);
+}
+
 // Grid: (ceil(N / 2048), rows, 1), Block: (256, 1, 1).
 extern "C" __global__ void lm_head_q2_filter(
     const __nv_bfloat16* __restrict__ out,

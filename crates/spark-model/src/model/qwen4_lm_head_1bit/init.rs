@@ -153,6 +153,7 @@ pub(crate) fn ensure_ready(
     draft_dir_hint: Option<&Path>,
     stream: u64,
 ) -> Result<()> {
+    super::super::qwen4_lm_head_q2::ensure_ready(gpu, lm_bf16, vocab_size, hidden, stream)?;
     if !enabled() {
         return Ok(());
     }

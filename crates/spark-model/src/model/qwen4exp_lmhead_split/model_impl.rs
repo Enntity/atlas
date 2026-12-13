@@ -284,6 +284,20 @@ impl TransformerModel {
 
     /// `lm_head` (single-row decode), split when admitted.
     pub(in crate::model) fn lm_head_tp(&self, normed: DevicePtr, stream: u64) -> Result<()> {
+        if self.plain_bf16_head()
+            && super::super::qwen4_lm_head_q2::try_project(
+                self.gpu.as_ref(),
+                normed,
+                self.lm_head_weight.weight,
+                self.buffers.logits(),
+                1,
+                self.config.vocab_size,
+                self.config.hidden_size,
+                stream,
+            )?
+        {
+            return Ok(());
+        }
         if !self.qwen4exp_split_head(normed, 1, HeadArith::Gemv, stream)? {
             self.lm_head(normed, stream)?;
         }
@@ -297,6 +311,20 @@ impl TransformerModel {
         rows: usize,
         stream: u64,
     ) -> Result<()> {
+        if self.plain_bf16_head()
+            && super::super::qwen4_lm_head_q2::try_project(
+                self.gpu.as_ref(),
+                normed,
+                self.lm_head_weight.weight,
+                self.buffers.logits(),
+                rows,
+                self.config.vocab_size,
+                self.config.hidden_size,
+                stream,
+            )?
+        {
+            return Ok(());
+        }
         // ATLAS_QWEN4EXP_BATCH_FAST: every row the single-row head's bytes.
         let exact = self.levers.qwen4exp_batch_fast;
         let arith = if exact {
@@ -329,6 +357,20 @@ impl TransformerModel {
         bf16: usize,
         stream: u64,
     ) -> Result<DevicePtr> {
+        if self.plain_bf16_head()
+            && super::super::qwen4_lm_head_q2::try_project(
+                self.gpu.as_ref(),
+                normed,
+                self.lm_head_weight.weight,
+                self.buffers.logits(),
+                padded_n,
+                self.config.vocab_size,
+                self.config.hidden_size,
+                stream,
+            )?
+        {
+            return Ok(self.buffers.logits());
+        }
         let exact = self.levers.qwen4exp_batch_fast;
         let arith = if exact {
             HeadArith::Gemv

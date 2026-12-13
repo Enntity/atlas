@@ -51,21 +51,35 @@ struct Tc3Fp8Smem {
     unsigned item[2];
 };
 
-__device__ __forceinline__ uint4 tc3_fp8_ld_ca(const void* p) {
+__device__ __forceinline__ unsigned long long tc3_fp8_pol_ef() {
+    unsigned long long p = 0ull;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+#endif
+    return p;
+}
+
+__device__ __forceinline__ uint4 tc3_fp8_ld_ef(const void* p, unsigned long long pol_ef) {
     uint4 v;
-    asm volatile("ld.global.ca.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p));
+                 : "l"(p), "l"(pol_ef));
+#else
+    (void)pol_ef;
+    v = *reinterpret_cast<const uint4*>(p);
+#endif
     return v;
 }
 
 __device__ __forceinline__ void tc3_fp8_load(
     Tc3Fp8Frag& f, float* sm_sc, const unsigned char* b, const float* s, unsigned t, unsigned lane
 ) {
+    const unsigned long long pol_ef = tc3_fp8_pol_ef();
 #pragma unroll
     for (unsigned sb = 0; sb < FP8_TC3_SB; sb++) {
-        f.w0[sb] = tc3_fp8_ld_ca(b + 128u * sb + 16u * t);
-        f.w1[sb] = tc3_fp8_ld_ca(b + 128u * sb + 64u + 16u * t);
+        f.w0[sb] = tc3_fp8_ld_ef(b + 128u * sb + 16u * t, pol_ef);
+        f.w1[sb] = tc3_fp8_ld_ef(b + 128u * sb + 64u + 16u * t, pol_ef);
     }
     if (lane < FP8_TC3_SB) {
         sm_sc[lane] = __ldg(s + lane);

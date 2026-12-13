@@ -354,20 +354,83 @@ qsa_topk_rows_radix(
 
     // Exactly one bin satisfies prefix < topk <= prefix + count.
     unsigned int p = block_base;
-    if (p < topk && p + c0 >= topk) { s_tbin = b0; s_tcount = c0; }
+    if (p < topk && p + c0 >= topk) { s_tbin = b0; s_tcount = c0; s_n_strict = p; }
     p += c0;
-    if (p < topk && p + c1 >= topk) { s_tbin = b0 + 1u; s_tcount = c1; }
+    if (p < topk && p + c1 >= topk) { s_tbin = b0 + 1u; s_tcount = c1; s_n_strict = p; }
     p += c1;
-    if (p < topk && p + c2 >= topk) { s_tbin = b0 + 2u; s_tcount = c2; }
+    if (p < topk && p + c2 >= topk) { s_tbin = b0 + 2u; s_tcount = c2; s_n_strict = p; }
     p += c2;
-    if (p < topk && p + c3 >= topk) { s_tbin = b0 + 3u; s_tcount = c3; }
+    if (p < topk && p + c3 >= topk) { s_tbin = b0 + 3u; s_tcount = c3; s_n_strict = p; }
     __syncthreads();
 
     const unsigned int tbin = s_tbin;
-    const unsigned int tcount = s_tcount;
+    unsigned int tcount = s_tcount;
+    unsigned int shift = 21u;
+    unsigned int thresh = tbin;
 
-    // Fallback to exact bitonic loop only if the threshold bin overflows 512 ties
-    // (pathological constant/quantized scores; almost never hit on real logits).
+    // Level-2 refinement: if the 11-bit MSB bin (only 2 mantissa bits!) holds
+    // > 512 entries (common in dense score tails at 32K-262K), histogram the
+    // next 8 mantissa bits `(d >> 13) & 255` (19-bit precision = 1024 bins/octave)
+    // to shrink the tie bucket to ~2-10 entries without bitonic fallback.
+    if (tbin < QSR_BINS && tcount > QSR_K) {
+        const unsigned int rem = topk - (s_n_strict);
+        if (t < 256u) hist[t] = 0u;
+        if (t == 0u) { s_tbin = 256u; s_tcount = 0u; }
+        __syncthreads();
+
+        auto add_sub = [&](float s) {
+            const unsigned int d = qsr_desc_u32(s);
+            if ((d >> 21) == tbin) {
+                add_bin((d >> 13) & 255u);
+            }
+        };
+        for (unsigned int q = t; q < n4; q += 512u) {
+            const float4 f = row4[q];
+            add_sub(f.x); add_sub(f.y); add_sub(f.z); add_sub(f.w);
+        }
+        for (unsigned int j = (n4 << 2) + t; j < complete; j += 512u) {
+            add_sub(row[j]);
+        }
+        __syncthreads();
+
+        if (t < 256u) {
+            const unsigned int c = hist[t];
+            unsigned int ws = c;
+            #pragma unroll
+            for (unsigned int off = 1u; off < 32u; off <<= 1) {
+                const unsigned int up = __shfl_up_sync(0xffffffffu, ws, off);
+                if (lane >= off) ws += up;
+            }
+            if (lane == 31u) warp_sums[warp] = ws;
+            __syncthreads();
+            if (warp == 0u) {
+                unsigned int w0 = (lane < 8u) ? warp_sums[lane] : 0u;
+                #pragma unroll
+                for (unsigned int off = 1u; off < 8u; off <<= 1) {
+                    const unsigned int up = __shfl_up_sync(0xffffffffu, w0, off);
+                    if (lane >= off) w0 += up;
+                }
+                if (lane < 8u) warp_sums[lane] = w0;
+            }
+            __syncthreads();
+            const unsigned int p2 = (warp > 0u ? warp_sums[warp - 1u] : 0u) + (ws - c);
+            if (p2 < rem && p2 + c >= rem) {
+                s_tbin = t;
+                s_tcount = c;
+            }
+        } else {
+            __syncthreads();
+            __syncthreads();
+        }
+        __syncthreads();
+        if (s_tbin < 256u) {
+            shift = 13u;
+            thresh = (tbin << 8) | s_tbin;
+            tcount = s_tcount;
+        }
+    }
+
+    // Fallback to exact bitonic loop only if even 19-bit bin overflows 512 ties.
     if (tbin >= QSR_BINS || tcount > QSR_K) {
         pool[t] = 0xFFFFFFFFFFFFFFFFull;
         __syncthreads();
@@ -387,17 +450,18 @@ qsa_topk_rows_radix(
         return;
     }
 
-    // Pass 2: collect all elements with bin < tbin into pool[0..n_strict)
-    // and bin == tbin into pool[512..512+n_tie) via warp-ballot compaction.
+    // Pass 2: collect all elements with (d >> shift) < thresh into pool[0..n_strict)
+    // and (d >> shift) == thresh into pool[512..512+n_tie) via warp-ballot compaction.
+    if (t == 0u) { s_n_strict = 0u; s_n_tie = 0u; }
     pool[t] = 0xFFFFFFFFFFFFFFFFull;
     pool[QSR_K + t] = 0xFFFFFFFFFFFFFFFFull;
     __syncthreads();
 
     auto collect_warp = [&](float s, unsigned int idx, bool valid) {
         const unsigned int d = valid ? qsr_desc_u32(s) : 0xFFFFFFFFu;
-        const unsigned int bin = d >> 21;
-        const bool is_strict = valid && (bin < tbin);
-        const bool is_tie = valid && (bin == tbin);
+        const unsigned int bin = d >> shift;
+        const bool is_strict = valid && (bin < thresh);
+        const bool is_tie = valid && (bin == thresh);
         const unsigned int smask = __ballot_sync(0xffffffffu, is_strict);
         if (smask) {
             const unsigned int leader = (unsigned int)(__ffs(smask) - 1);
@@ -453,5 +517,61 @@ qsa_topk_rows_radix(
     qsr_bitonic_sort_512(pool, t);
     if (t < topk) {
         lists[(size_t)r * topk + t] = (int)(unsigned int)(pool[t] & 0xFFFFFFFFull);
+    }
+}
+
+// 3. `qsa_qprep_rows_fast`: FP32 RoPE + 1-barrier warp reduction for Spark prefill
+// (eliminates 1/64-rate FP64 exp/log/sincos in `qsa_qprep_rows`, -41 ms at 32K).
+// Grid: (rows, n_heads, 1), Block: (hd, 1, 1), Shared: (hd + 32) * 4 bytes.
+extern "C" __global__ void qsa_qprep_rows_fast(
+    const __nv_bfloat16* __restrict__ qk,       // [rows, qkw]
+    const __nv_bfloat16* __restrict__ q_norm_w, // [hd]
+    float* __restrict__ q_out,                  // [rows, n_heads, hd]
+    const unsigned int first_pos,
+    const unsigned int qkw,
+    const unsigned int n_heads,
+    const unsigned int hd,
+    const unsigned int rot,
+    const float theta,
+    const float eps
+) {
+    const unsigned int r = blockIdx.x;
+    const unsigned int hh = blockIdx.y;
+    const unsigned int d = threadIdx.x;
+    const unsigned int pos = first_pos + r;
+
+    extern __shared__ float smem[];
+    float* stage = smem;
+    float* red = smem + hd;
+
+    const float x = __bfloat162float(qk[(size_t)r * qkw + (size_t)hh * hd + d]);
+    float sq = x * x;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_down_sync(0xffffffffu, sq, off);
+    }
+    const unsigned int lane = d & 31u;
+    const unsigned int warp = d >> 5;
+    if (lane == 0u) red[warp] = sq;
+    __syncthreads();
+    const unsigned int nwarps = (blockDim.x + 31u) >> 5;
+    float tot = 0.0f;
+    for (unsigned int w = 0u; w < nwarps; ++w) tot += red[w];
+    const float rms = rsqrtf(tot / (float)hd + eps);
+    stage[d] = x * rms * (1.0f + __bfloat162float(q_norm_w[d]));
+    __syncthreads();
+
+    float* out = q_out + ((size_t)r * n_heads + hh) * hd;
+    const unsigned int half = rot >> 1;
+    if (d < half) {
+        const float inv_freq = __expf(-2.0f * (float)d / (float)rot * __logf(theta));
+        float sf, cf;
+        __sincosf((float)pos * inv_freq, &sf, &cf);
+        const float x1 = stage[d];
+        const float x2 = stage[d + half];
+        out[d] = x1 * cf - x2 * sf;
+        out[d + half] = x2 * cf + x1 * sf;
+    } else if (d >= rot) {
+        out[d] = stage[d];
     }
 }

@@ -91,6 +91,7 @@ pub(crate) mod pinned_pack;
 pub(crate) mod pinned_upload;
 pub(crate) mod prefix_share;
 pub(crate) mod qwen4_lm_head_1bit;
+pub(crate) mod qwen4_lm_head_q2;
 pub(crate) mod qwen4exp_batch_fast;
 pub(crate) mod qwen4exp_exact_verify;
 pub(crate) mod qwen4exp_lmhead_split;

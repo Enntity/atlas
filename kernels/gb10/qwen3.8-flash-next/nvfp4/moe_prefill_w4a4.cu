@@ -251,6 +251,16 @@ __device__ __forceinline__ void w4_st_u64_ef(void* dst, unsigned int lo, unsigne
 #endif
 }
 
+__device__ __forceinline__ void w4_st_u128_ef(void* dst, uint4 v, unsigned long long pol_ef) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol_ef) : "memory");
+#else
+    (void)pol_ef;
+    *reinterpret_cast<uint4*>(dst) = v;
+#endif
+}
+
 // ── 3a-fp4. Compact per-16 E2M1 + UE8M0 down output (3.55x smaller than BF16) ──
 // Writes slot_q [rows, N/2] and slot_s [rows, N/16] inside existing expert_down_out,
 // cutting down-write + unpermute-read DRAM traffic from 86 GB -> 24 GB per 32K prefill.
@@ -536,7 +546,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_gate_up_silu_wl(
         w4_rows(sm, sorted_token_ids, (unsigned int)m_start + m0, rows_left);
         float acc[16][4];
         w4_tile(sm, acc, A, As, K, rows_left, Bg, Sg, n0, Bu, Su, n0);
-        const unsigned int grp = (n0 + 16u * wn) / 16u;
+        __syncthreads();
+        uint2* const s_act_q = reinterpret_cast<uint2*>(&sm);
+        unsigned char* const s_act_s = reinterpret_cast<unsigned char*>(&sm) + 4096u;
         #pragma unroll
         for (unsigned int mt = 0; mt < 4u; ++mt) {
             #pragma unroll
@@ -561,15 +573,27 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_gate_up_silu_wl(
                 const unsigned int pair = mine | (__shfl_xor_sync(0xffffffffu, mine, 1) << 8);
                 const unsigned int other = __shfl_xor_sync(0xffffffffu, pair, 2);
                 const unsigned int lr = wm * 64u + mt * 16u + q + 8u * h;
-                if (c == 0u && lr < rows_left) {
-                    const size_t row = (size_t)m_start + m0 + lr;
+                if (c == 0u) {
                     const unsigned int lo = (pair & 0xFFFFu) | (other << 16);
                     const unsigned int hi = (pair >> 16) | (other & 0xFFFF0000u);
-                    *reinterpret_cast<uint2*>(act + row * (N / 2u) + grp * 8u) = make_uint2(lo, hi);
-                    act_scale[row * (N / 16u) + grp] = (unsigned char)sf;
+                    s_act_q[lr * 4u + wn] = make_uint2(lo, hi);
+                    s_act_s[lr * 4u + wn] = (unsigned char)sf;
                 }
             }
         }
+        __syncthreads();
+        const unsigned int r_out = threadIdx.x >> 1;
+        const unsigned int c_out = threadIdx.x & 1u;
+        if (r_out < rows_left) {
+            const size_t row = (size_t)m_start + m0 + r_out;
+            const uint4 v = reinterpret_cast<const uint4*>(s_act_q)[threadIdx.x];
+            *reinterpret_cast<uint4*>(act + row * (N / 2u) + (size_t)(n0 >> 1) + (size_t)c_out * 16u) = v;
+            if (c_out == 0u) {
+                *reinterpret_cast<unsigned int*>(act_scale + row * (N / 16u) + (n0 >> 4)) =
+                    reinterpret_cast<const unsigned int*>(s_act_s)[r_out];
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -603,19 +627,18 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_down_fp4_wl(
         if ((int)m0 >= M || B == nullptr) continue;
         const unsigned char* S = (const unsigned char*)scale_ptrs[e];
         const float a = alpha[e];
-        const unsigned int grp0 = (n0 + 16u * wn) >> 4;
-        const unsigned int grp1 = (n0 + 64u + 16u * wn) >> 4;
         const unsigned int rows_left = (unsigned int)M - m0;
         w4_rows(sm, nullptr, (unsigned int)m_start + m0, rows_left);
         float acc[16][4];
         w4_tile(sm, acc, act, act_scale, K, rows_left, B, S, n0, B, S, n0 + 64u);
+        __syncthreads();
+        uint2* const s_sq = reinterpret_cast<uint2*>(&sm);
+        unsigned char* const s_ss = reinterpret_cast<unsigned char*>(&sm) + 8192u;
         #pragma unroll
         for (unsigned int mt = 0; mt < 4u; ++mt) {
             #pragma unroll
             for (unsigned int h = 0; h < 2u; ++h) {
                 const unsigned int lr = wm * 64u + mt * 16u + q + 8u * h;
-                const bool live = (lr < rows_left);
-                const size_t row = (size_t)m_start + m0 + lr;
                 #pragma unroll
                 for (unsigned int blk = 0; blk < 2u; ++blk) {
                     const unsigned int jb = blk * 2u;
@@ -640,15 +663,32 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_down_fp4_wl(
                     const unsigned int mine = b_lo | (b_hi << 16);
                     const unsigned int pair = mine | (__shfl_xor_sync(0xffffffffu, mine, 1) << 8);
                     const unsigned int other = __shfl_xor_sync(0xffffffffu, pair, 2);
-                    if (c == 0u && live) {
-                        const unsigned int grp = (blk == 0u) ? grp0 : grp1;
+                    if (c == 0u) {
+                        const unsigned int g_loc = blk * 4u + wn;
                         const unsigned int lo = (pair & 0xFFFFu) | (other << 16);
                         const unsigned int hi = (pair >> 16) | (other & 0xFFFF0000u);
-                        w4_st_u64_ef(slot_q + row * q_stride + (size_t)grp * 8u, lo, hi, pol_ef);
-                        slot_s[row * s_stride + grp] = (unsigned char)sf;
+                        s_sq[lr * 8u + g_loc] = make_uint2(lo, hi);
+                        s_ss[lr * 8u + g_loc] = (unsigned char)sf;
                     }
                 }
             }
         }
+        __syncthreads();
+        #pragma unroll
+        for (unsigned int pass = 0u; pass < 2u; ++pass) {
+            const unsigned int idx = pass * 256u + threadIdx.x;
+            const unsigned int r_out = idx >> 2;
+            const unsigned int c_out = idx & 3u;
+            if (r_out < rows_left) {
+                const size_t row = (size_t)m_start + m0 + r_out;
+                const uint4 v = reinterpret_cast<const uint4*>(s_sq)[idx];
+                w4_st_u128_ef(slot_q + row * q_stride + (size_t)(n0 >> 1) + (size_t)c_out * 16u, v, pol_ef);
+                if (c_out == 0u) {
+                    const uint2 sv = reinterpret_cast<const uint2*>(s_ss)[r_out];
+                    w4_st_u64_ef(slot_s + row * s_stride + (n0 >> 4), sv.x, sv.y, pol_ef);
+                }
+            }
+        }
+        __syncthreads();
     }
 }
