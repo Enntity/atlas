@@ -123,13 +123,10 @@ pub fn wide_kernel_name(family: Family, tiles: u32) -> String {
     format!("{}_w{tiles}", prefix(family))
 }
 
-/// `skinny_w4a16_x4` / `skinny_w4a16_x8`: two-output-tile wide kernels (NVFP4).
+/// `skinny_w4a16_x8`, `skinny_qg_x8`: the two-output-tile wide kernel (NVFP4
+/// families only).
 pub fn o2_kernel_name(family: Family) -> Option<String> {
     (family != Family::W8a16).then(|| format!("{}_x{O2_TILES}", prefix(family)))
-}
-
-pub fn o2_x4_kernel_name(family: Family) -> Option<String> {
-    (family != Family::W8a16).then(|| format!("{}_x4", prefix(family)))
 }
 
 /// K values a warp step of `family`'s kernel (`SkFam::KC`: four lanes'
@@ -155,7 +152,6 @@ pub struct SkinnyKernels {
     handles: [[KernelHandle; 2]; 3],
     wide: [[KernelHandle; 3]; 3],
     o2: [KernelHandle; 3],
-    o2_4: [KernelHandle; 3],
 }
 
 impl SkinnyKernels {
@@ -168,9 +164,6 @@ impl SkinnyKernels {
                 .map(|f| WIDE_TILES.map(|t| try_kernel(gpu, MODULE, &wide_kernel_name(f, t)))),
             o2: Family::ALL.map(|f| {
                 o2_kernel_name(f).map_or(KernelHandle(0), |name| try_kernel(gpu, MODULE, &name))
-            }),
-            o2_4: Family::ALL.map(|f| {
-                o2_x4_kernel_name(f).map_or(KernelHandle(0), |name| try_kernel(gpu, MODULE, &name))
             }),
         }
     }
@@ -205,10 +198,6 @@ impl SkinnyKernels {
     /// rows, output tiles a CTA)`, one wide launch when a wide kernel holds
     /// `m` rows (the two-tile one first), else [`row_groups`].
     fn launches(&self, family: Family, m: u32) -> Vec<(KernelHandle, u32, u32, u32)> {
-        let o2_4 = self.o2_4[family as usize];
-        if m > LAUNCH_ROWS && m <= 4 * TILE_ROWS && o2_4.0 != 0 && o2_requested() {
-            return vec![(o2_4, 0, m, 2)];
-        }
         let o2 = self.o2[family as usize];
         if m > LAUNCH_ROWS && m <= O2_TILES * TILE_ROWS && o2.0 != 0 && o2_requested() {
             return vec![(o2, 0, m, 2)];

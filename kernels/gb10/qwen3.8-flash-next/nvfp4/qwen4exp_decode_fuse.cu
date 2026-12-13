@@ -217,14 +217,26 @@ __device__ __forceinline__ unsigned long long qdf_pol_ef() {
     return p;
 }
 
-__device__ __forceinline__ uint4 qdf_ld128_ef(const void* src, unsigned long long pol_ef) {
-    uint4 v;
+__device__ __forceinline__ unsigned short qdf_ld16_ef(const void* src, unsigned long long pol_ef) {
+    unsigned short v;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("ld.global.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src), "l"(pol_ef));
+    asm volatile("ld.global.L2::cache_hint.L2::256B.u16 %0, [%1], %2;"
+                 : "=h"(v) : "l"(src), "l"(pol_ef));
 #else
     (void)pol_ef;
-    v = *reinterpret_cast<const uint4*>(src);
+    v = *reinterpret_cast<const unsigned short*>(src);
+#endif
+    return v;
+}
+
+__device__ __forceinline__ float qdf_ld32_ef(const void* src, unsigned long long pol_ef) {
+    float v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.L2::cache_hint.L2::256B.f32 %0, [%1], %2;"
+                 : "=f"(v) : "l"(src), "l"(pol_ef));
+#else
+    (void)pol_ef;
+    v = *reinterpret_cast<const float*>(src);
 #endif
     return v;
 }
@@ -243,44 +255,21 @@ template <bool H_BF16>
 __device__ __forceinline__ void qdf_h_load_all(const float* __restrict__ h_state,
                                                unsigned long long head,
                                                float (&H_reg)[QDF_D],
-                                               QdfTrSmem& s_tr) {
+                                               QdfTrSmem& /*s_tr*/) {
     const unsigned int tid = threadIdx.x;
-    const unsigned int w = tid >> 5;
-    const unsigned int lane = tid & 31u;
     const unsigned long long pol_ef = qdf_pol_ef();
     if constexpr (H_BF16) {
         const __nv_bfloat16* base = reinterpret_cast<const __nv_bfloat16*>(h_state) + head;
-        const unsigned int lr = lane >> 2;
-        const unsigned int lc = (lane & 3u) * 8u;
         #pragma unroll
-        for (unsigned int j0 = 0; j0 < QDF_D; j0 += 16u) {
-            const uint4 v0 = qdf_ld128_ef(base + (size_t)(j0 + lr) * QDF_D + w * 32u + lc, pol_ef);
-            const uint4 v1 = qdf_ld128_ef(base + (size_t)(j0 + lr + 8u) * QDF_D + w * 32u + lc, pol_ef);
-            *reinterpret_cast<uint4*>(&s_tr.u16[w][lr][lc]) = v0;
-            *reinterpret_cast<uint4*>(&s_tr.u16[w][lr + 8u][lc]) = v1;
-            __syncwarp();
-            #pragma unroll
-            for (unsigned int r = 0; r < 16u; ++r) {
-                H_reg[j0 + r] = __bfloat162float(__ushort_as_bfloat16(s_tr.u16[w][r][lane]));
-            }
-            __syncwarp();
+        for (unsigned int j = 0; j < QDF_D; ++j) {
+            const unsigned short raw = qdf_ld16_ef(base + (size_t)j * QDF_D + tid, pol_ef);
+            H_reg[j] = __bfloat162float(__ushort_as_bfloat16(raw));
         }
     } else {
         const float* base = h_state + head;
-        const unsigned int lr = lane >> 3;
-        const unsigned int lc = (lane & 7u) * 4u;
         #pragma unroll
-        for (unsigned int j0 = 0; j0 < QDF_D; j0 += 8u) {
-            const uint4 v0 = qdf_ld128_ef(base + (size_t)(j0 + lr) * QDF_D + w * 32u + lc, pol_ef);
-            const uint4 v1 = qdf_ld128_ef(base + (size_t)(j0 + lr + 4u) * QDF_D + w * 32u + lc, pol_ef);
-            *reinterpret_cast<uint4*>(&s_tr.f32[w][lr][lc]) = v0;
-            *reinterpret_cast<uint4*>(&s_tr.f32[w][lr + 4u][lc]) = v1;
-            __syncwarp();
-            #pragma unroll
-            for (unsigned int r = 0; r < 8u; ++r) {
-                H_reg[j0 + r] = s_tr.f32[w][r][lane];
-            }
-            __syncwarp();
+        for (unsigned int j = 0; j < QDF_D; ++j) {
+            H_reg[j] = qdf_ld32_ef(base + (size_t)j * QDF_D + tid, pol_ef);
         }
     }
 }
