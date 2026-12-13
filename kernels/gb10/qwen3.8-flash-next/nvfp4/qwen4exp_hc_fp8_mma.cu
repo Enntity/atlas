@@ -112,14 +112,14 @@ __device__ __forceinline__ uint2 hcm8_ld_s4(const void* p) {
     return w;
 }
 __device__ __forceinline__ void hcm8_ld_u32(const void* p, unsigned& w) {
-    asm("ld.global.nc.L1::no_allocate" HCM_LDW_HINT ".u32 %0, [%1];" : "=r"(w) : "l"(p));
+    asm("ld.global.ca" HCM_LDW_HINT ".u32 %0, [%1];" : "=r"(w) : "l"(p));
 }
 __device__ __forceinline__ void hcm8_ld_v2(const void* p, unsigned (&w)[2]) {
-    asm("ld.global.nc.L1::no_allocate" HCM_LDW_HINT ".v2.u32 {%0, %1}, [%2];"
+    asm("ld.global.ca" HCM_LDW_HINT ".v2.u32 {%0, %1}, [%2];"
         : "=r"(w[0]), "=r"(w[1]) : "l"(p));
 }
 __device__ __forceinline__ void hcm8_ld_v4(const void* p, unsigned (&w)[4]) {
-    asm("ld.global.nc.L1::no_allocate" HCM_LDW_HINT ".v4.u32 {%0, %1, %2, %3}, [%4];"
+    asm("ld.global.ca" HCM_LDW_HINT ".v4.u32 {%0, %1, %2, %3}, [%4];"
         : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3]) : "l"(p));
 }
 

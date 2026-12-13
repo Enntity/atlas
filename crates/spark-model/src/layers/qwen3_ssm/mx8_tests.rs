@@ -73,6 +73,8 @@ fn mx8(gpu: &MockGpuBackend, config: &ModelConfig) -> Mx8Gdn {
         out,
         qkvz_dec: None,
         out_dec: None,
+        qkvz_nvfp4: None,
+        out_nvfp4: None,
         kernels: Mxfp8ProjKernels::resolve(gpu).unwrap(),
         scratch: Mxfp8Scratch {
             ptr: gpu.alloc(bytes).unwrap(),

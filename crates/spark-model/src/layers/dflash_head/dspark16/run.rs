@@ -52,7 +52,21 @@ impl BlockDiffusionDraftHead {
             let chunk = (num_rows - done).min(ds.hc4_out_rows);
             let src = hc4_src.offset(done * hc4_dim * bf16);
             let dst = fc_dst.offset(done * h * bf16);
-            if let Some(fp8) = ds.fc_hc4_fp8.as_ref()
+            if let Some(q4) = ds.fc_hc4_nvfp4.as_ref()
+                && chunk <= ops::skinny_mma::MAX_ROWS as usize
+                && ops::skinny_mma::launch_w4a16_direct(
+                    gpu,
+                    q4,
+                    src,
+                    ds.hc4_out,
+                    chunk,
+                    h as u32,
+                    hc4_dim as u32,
+                    stream,
+                )?
+            {
+                // served by NVFP4 skinny_w4a16
+            } else if let Some(fp8) = ds.fc_hc4_fp8.as_ref()
                 && (chunk as u32) <= ops::BF16_GEMV_MAX_M
                 && self.kernels.fp8_gemv_m32.0 != 0
             {
@@ -182,8 +196,22 @@ impl BlockDiffusionDraftHead {
         let v_sub = ds.draft_vocab_size;
         let h = self.hidden_size;
 
-        // 1. 32K sub-vocabulary LM head.
-        if let Some(fp8) = ds.lm_head_fp8.as_ref()
+        // 1. 32K sub-vocabulary LM head (NVFP4 skinny_w4a16 -> FP8 -> BF16).
+        if let Some(q4) = ds.lm_head_nvfp4.as_ref()
+            && m <= ops::skinny_mma::MAX_ROWS as usize
+            && ops::skinny_mma::launch_w4a16_direct(
+                gpu,
+                q4,
+                norm_noise,
+                ds.base_logits_bf16,
+                m,
+                v_sub as u32,
+                h as u32,
+                stream,
+            )?
+        {
+            // served by NVFP4 skinny_w4a16
+        } else if let Some(fp8) = ds.lm_head_fp8.as_ref()
             && (m as u32) <= ops::BF16_GEMV_MAX_M
             && self.kernels.fp8_gemv_m32.0 != 0
         {

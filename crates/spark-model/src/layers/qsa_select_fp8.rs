@@ -78,7 +78,7 @@ impl QsaFp8Shadow {
         };
         let k_attn_q6 = if nkv > 1
             && (nq / nkv) <= 8
-            && std::env::var("ATLAS_QSA_FP8_Q6").as_deref() != Ok("0")
+            && std::env::var("ATLAS_QSA_FP8_Q6").as_deref() == Ok("1")
         {
             crate::layers::try_kernel(gpu, "qsa_attn_fp8", "qsa_prefill_attn_fp8_nkv_q6")
         } else {

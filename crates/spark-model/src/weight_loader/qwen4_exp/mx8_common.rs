@@ -11,7 +11,7 @@ use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use crate::layers::ops::qwen4exp_w8a8::{self, MxPrefill};
 use crate::layers::ops::{self, Mxfp8Proj, Mxfp8Scratch};
-use crate::weight_map::{dense_auto, free_loader_source};
+use crate::weight_map::{DenseWeight, QuantizedWeight, dense_auto, free_loader_source};
 
 /// Inputs per E8M0 scale.
 pub(super) const MX8_GROUP: usize = 32;
@@ -256,4 +256,106 @@ pub(crate) fn tiled_decode_copy(
         n: proj.n,
         k: proj.k,
     }))
+}
+
+/// Opt-in load-time NVFP4 decode twins (`ATLAS_QWEN4EXP_DENSE_DECODE_NVFP4`)
+/// built from the checkpoint's MXFP8 dense projections (`gdn`, `shared`, `attn`).
+/// Prefill keeps the native MXFP8 W8A8 weights untouched; decode/verify streams
+/// half the weight bytes via `skinny_w4a16`. Default OFF (never active in Strict).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DenseDecodeNvfp4 {
+    Off,
+    Gdn,
+    GdnShared,
+    GdnSharedQo,
+    All,
+}
+
+pub(crate) fn dense_decode_nvfp4_mode() -> DenseDecodeNvfp4 {
+    static MODE: std::sync::OnceLock<DenseDecodeNvfp4> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let m = match std::env::var("ATLAS_QWEN4EXP_DENSE_DECODE_NVFP4")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1" | "all" | "true") => DenseDecodeNvfp4::All,
+            Some("gdn+shared+qo") => DenseDecodeNvfp4::GdnSharedQo,
+            Some("gdn+shared") => DenseDecodeNvfp4::GdnShared,
+            Some("gdn") => DenseDecodeNvfp4::Gdn,
+            _ => DenseDecodeNvfp4::Off,
+        };
+        if m != DenseDecodeNvfp4::Off {
+            tracing::info!(
+                "qwen4_exp MXFP8: ATLAS_QWEN4EXP_DENSE_DECODE_NVFP4={m:?} active \
+                 (load-time NVFP4 decode twins over native MXFP8 weights)"
+            );
+        }
+        m
+    })
+}
+
+pub(crate) fn nvfp4_decode_gdn() -> bool {
+    dense_decode_nvfp4_mode() != DenseDecodeNvfp4::Off
+}
+
+pub(crate) fn nvfp4_decode_shared() -> bool {
+    matches!(
+        dense_decode_nvfp4_mode(),
+        DenseDecodeNvfp4::GdnShared | DenseDecodeNvfp4::GdnSharedQo | DenseDecodeNvfp4::All
+    )
+}
+
+pub(crate) fn nvfp4_decode_attn_proj(idx: usize) -> bool {
+    match dense_decode_nvfp4_mode() {
+        DenseDecodeNvfp4::All => true,
+        // idx 0 = q_proj, 1 = k_proj, 2 = v_proj, 3 = o_proj
+        DenseDecodeNvfp4::GdnSharedQo => idx == 0 || idx == 3,
+        _ => false,
+    }
+}
+
+/// Build an NVFP4 decode twin from an untiled MXFP8 projection by expanding it
+/// into `scratch` (BF16) and running `quantize_to_nvfp4`. Returns `Ok(None)` if
+/// the shape or kernels do not support `skinny_w4a16`.
+pub(crate) fn nvfp4_decode_copy(
+    gpu: &dyn GpuBackend,
+    proj: &Mxfp8Proj,
+    scratch: Mxfp8Scratch,
+) -> Result<Option<QuantizedWeight>> {
+    let (n, k) = (proj.n as usize, proj.k as usize);
+    if !n.is_multiple_of(16) || !k.is_multiple_of(256) || scratch.bytes < proj.bf16_bytes() {
+        return Ok(None);
+    }
+    let dequant_k = crate::layers::try_kernel(gpu, "mxfp8_proj", "mxfp8_proj_dequant");
+    let absmax_k = crate::layers::try_kernel(gpu, "quantize_nvfp4", "nvfp4_global_absmax");
+    let quant_k = crate::weight_loader::glm5_mode::weight_quantizer()
+        .ok()
+        .map(|name| crate::layers::try_kernel(gpu, "quantize_nvfp4", name))
+        .unwrap_or(spark_runtime::gpu::KernelHandle(0));
+    if dequant_k.0 == 0 || absmax_k.0 == 0 || quant_k.0 == 0 {
+        return Ok(None);
+    }
+    let stream = gpu.default_stream();
+    let chunks = u64::from(proj.n) * u64::from(proj.k / 16);
+    spark_runtime::kernel_args::KernelLaunch::new(gpu, dequant_k)
+        .grid([chunks.div_ceil(256) as u32, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(proj.w.data)
+        .arg_ptr(proj.w.scales)
+        .arg_ptr(scratch.ptr)
+        .arg_u32(proj.n)
+        .arg_u32(proj.k)
+        .launch(stream)?;
+    let qw = crate::weight_map::quantize_to_nvfp4(
+        &DenseWeight { weight: scratch.ptr },
+        n,
+        k,
+        gpu,
+        absmax_k,
+        quant_k,
+        stream,
+    )?;
+    gpu.synchronize(stream)?;
+    Ok(Some(qw))
 }

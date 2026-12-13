@@ -80,18 +80,19 @@ struct SkFam {
     static constexpr bool PREFETCH_A = FP8;
 };
 
-// Weight bytes stream once: no L1 allocation. Activations take the default
-// read-only path. Volatile keeps each load ahead of the previous chunk's
-// MMAs, so the next chunk is in flight while they run.
+// L1-allocating streaming loads (.ca.L2::256B): on GB10 (sm_121a),
+// L1::no_allocate caps streaming bandwidth at ~185-192 GB/s whereas
+// .ca.L2::256B reaches ~238 GB/s. Volatile keeps each load ahead of the
+// previous chunk's MMAs.
 __device__ __forceinline__ uint4 sk_ldw(const void* p) {
     uint4 v;
-    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+    asm volatile("ld.global.ca.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
 __device__ __forceinline__ unsigned sk_ldw32(const void* p) {
     unsigned v;
-    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    asm volatile("ld.global.ca.L2::256B.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
 }
 __device__ __forceinline__ float sk_ldf(const float* p) {

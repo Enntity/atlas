@@ -130,10 +130,28 @@ pub(super) fn build(
         config.fp8_kv_calibration_tokens,
         config,
     )?;
+    let mut nvfp4_pairs = [(DevicePtr::NULL, None); 4];
+    let mut any_nvfp4 = false;
+    for (i, p) in projs.iter().enumerate() {
+        let q = if mx8_common::nvfp4_decode_attn_proj(i) {
+            mx8_common::nvfp4_decode_copy(gpu, p, scratch)?
+        } else {
+            None
+        };
+        if q.is_some() {
+            any_nvfp4 = true;
+        }
+        nvfp4_pairs[i] = (p.w.data, q);
+    }
+    let decode_nvfp4 = any_nvfp4.then_some(nvfp4_pairs);
     let decode_tiled = if mx8_common::tiled_decode_enabled() {
         let mut pairs = [(DevicePtr::NULL, projs[0]); 4];
         let mut all_ok = true;
         for (i, p) in projs.iter().enumerate() {
+            if nvfp4_pairs[i].1.is_some() {
+                pairs[i] = (p.w.data, *p);
+                continue;
+            }
             match mx8_common::tiled_decode_copy(gpu, p)? {
                 Some(tp) => pairs[i] = (p.w.data, tp),
                 None => {
@@ -154,6 +172,7 @@ pub(super) fn build(
                 scratch,
                 w8a8: mx8_common::w8a8_prefill(gpu, projs.each_ref(), config)?,
                 decode_tiled,
+                decode_nvfp4,
             },
         )
         .with_context(|| format!("MXFP8 attention layer {layer_idx}"))?;

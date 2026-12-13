@@ -83,6 +83,7 @@ fn projections(gpu: &MockGpuBackend, config: &ModelConfig) -> ([Mxfp8Proj; 4], M
         },
         w8a8: None,
         decode_tiled: None,
+        decode_nvfp4: None,
     };
     (projs, rt)
 }

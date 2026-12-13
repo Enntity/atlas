@@ -16,7 +16,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 
 use crate::layers::ops;
 use crate::weight_loader::dflash_loader::{AldriseDSpark16Weights, WideEngram56Weights};
-use crate::weight_map::{DenseWeight, Fp8DenseWeight};
+use crate::weight_map::{DenseWeight, Fp8DenseWeight, QuantizedWeight};
 
 mod run;
 
@@ -83,16 +83,25 @@ pub(super) fn dspark16_select_conf_k(probs: &[f32], gamma_eff: usize) -> usize {
         return gamma_eff;
     }
     let is_qtip = crate::layers::moe::qtip_backend::qtip_moe_dir_from_env().is_some();
-    // Measured GB10 post-Wave-4 step latencies (ms) for M = 0..=16 (propose + target verify + commit):
-    // - QTIP 3.25-bpw: M=8 ~20.0ms, M=16 ~27.2ms (+0.90 ms/row)
-    // - Strict FP8:    M=8 ~37.5ms, M=16 ~51.5ms (+1.75 ms/row; M=3 ~27ms, M=4 ~29ms)
+    // Measured GB10 post-Wave-4/5 step latencies (ms) for M = 0..=16 (propose + target verify + commit).
+    // Optional env override `ATLAS_DSPARK16_CONF_BASE` / `ATLAS_DSPARK16_CONF_SLOPE` for live tuning.
+    static ENV_COST: std::sync::OnceLock<Option<(f64, f64)>> = std::sync::OnceLock::new();
+    let custom = *ENV_COST.get_or_init(|| {
+        let base = std::env::var("ATLAS_DSPARK16_CONF_BASE")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())?;
+        let slope = std::env::var("ATLAS_DSPARK16_CONF_SLOPE")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())?;
+        Some((base, slope))
+    });
     const COST_QTIP: [f64; 17] = [
-        14.0, 14.0, 14.8, 15.6, 16.5, 17.4, 18.2, 19.1, 20.0, 20.9, 21.8, 22.7, 23.6, 24.5, 25.4,
-        26.3, 27.2,
+        15.0, 15.0, 16.0, 16.7, 17.4, 18.1, 18.8, 19.5, 20.2, 20.9, 21.6, 22.3, 23.0, 23.7, 24.4,
+        25.1, 25.8,
     ];
     const COST_FP8: [f64; 17] = [
-        21.0, 21.0, 23.5, 26.0, 28.5, 31.0, 33.2, 35.4, 37.5, 39.2, 41.0, 42.8, 44.5, 46.2, 48.0,
-        49.8, 51.5,
+        23.0, 23.0, 25.0, 27.0, 29.0, 31.0, 32.8, 34.6, 36.4, 38.0, 39.6, 41.2, 42.8, 44.4, 46.0,
+        47.6, 49.2,
     ];
     let costs = if is_qtip { &COST_QTIP } else { &COST_FP8 };
     let max_m = (gamma_eff + 1).min(16);
@@ -108,7 +117,11 @@ pub(super) fn dspark16_select_conf_k(probs: &[f32], gamma_eff: usize) -> usize {
         if !matches!(m, 3 | 4 | 5 | 6 | 8 | 10 | 12 | 16) && m != max_m {
             continue;
         }
-        let rate = exp_tok / costs[m];
+        let step_ms = match custom {
+            Some((base, slope)) => base + slope * (m as f64),
+            None => costs[m],
+        };
+        let rate = exp_tok / step_ms;
         if rate > best_rate {
             best_rate = rate;
             best_m = m;
@@ -134,8 +147,10 @@ pub struct Dspark16Kernels {
 pub struct Dspark16Head {
     pub fc_hc4_bf16: Option<DenseWeight>,
     pub fc_hc4_fp8: Option<Fp8DenseWeight>,
+    pub fc_hc4_nvfp4: Option<QuantizedWeight>,
     pub lm_head_bf16: DenseWeight,
     pub lm_head_fp8: Option<Fp8DenseWeight>,
+    pub lm_head_nvfp4: Option<QuantizedWeight>,
     pub sub_ids: DevicePtr,
     pub sel_hidden_proj: DenseWeight,
     pub sel_pred_cb: DenseWeight,
@@ -238,6 +253,43 @@ impl Dspark16Head {
         let can_fp8 = has_fp8_gemm && quantize_fp8_k.0 != 0;
         let force_bf16_lm =
             std::env::var("ATLAS_DSPARK16_LM_HEAD_BF16").ok().as_deref() == Some("1");
+        let want_nvfp4_head = !force_bf16_lm
+            && std::env::var("ATLAS_DSPARK16_NVFP4_HEAD").ok().as_deref() != Some("0");
+        let (fc_hc4_nvfp4, lm_head_nvfp4) = if want_nvfp4_head {
+            let absmax_k = crate::layers::try_kernel(gpu, "quantize_nvfp4", "nvfp4_global_absmax");
+            let quant_k = crate::weight_loader::glm5_mode::weight_quantizer()
+                .ok()
+                .map(|name| crate::layers::try_kernel(gpu, "quantize_nvfp4", name))
+                .unwrap_or(KernelHandle(0));
+            if absmax_k.0 != 0 && quant_k.0 != 0 {
+                let fc_q4 = match weights.fc_hc4.as_ref() {
+                    Some(w) => Some(crate::weight_map::quantize_to_nvfp4(
+                        w,
+                        hidden_size,
+                        4 * hidden_size,
+                        gpu,
+                        absmax_k,
+                        quant_k,
+                        qstream,
+                    )?),
+                    None => None,
+                };
+                let lm_q4 = Some(crate::weight_map::quantize_to_nvfp4(
+                    &weights.lm_head,
+                    weights.draft_vocab_size,
+                    hidden_size,
+                    gpu,
+                    absmax_k,
+                    quant_k,
+                    qstream,
+                )?);
+                (fc_q4, lm_q4)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         let fc_hc4_fp8 = match weights.fc_hc4.as_ref() {
             Some(w) if can_fp8 => Some(w.quantize_to_fp8(
                 gpu,
@@ -307,12 +359,14 @@ impl Dspark16Head {
         let probs_pinned = gpu.alloc_host_pinned(probs_pinned_bytes)?;
 
         tracing::info!(
-            "ALDRISE Q4-DSpark-16 head ready: draft_vocab={}, full_vocab={}, fc_hc4={} (fp8={}), \
-             lm_head_fp8={}, engram56={}, max_batch={}, max_out_rows={}, n_blks={}",
+            "ALDRISE Q4-DSpark-16 head ready: draft_vocab={}, full_vocab={}, fc_hc4={} (nvfp4={}, fp8={}), \
+             lm_head (nvfp4={}, fp8={}), engram56={}, max_batch={}, max_out_rows={}, n_blks={}",
             v_sub,
             weights.full_vocab_size,
             weights.fc_hc4.is_some(),
+            fc_hc4_nvfp4.is_some(),
             fc_hc4_fp8.is_some(),
+            lm_head_nvfp4.is_some(),
             lm_head_fp8.is_some(),
             weights.engram.is_some(),
             max_batch,
@@ -323,8 +377,10 @@ impl Dspark16Head {
         Ok(Self {
             fc_hc4_bf16: weights.fc_hc4,
             fc_hc4_fp8,
+            fc_hc4_nvfp4,
             lm_head_bf16: weights.lm_head,
             lm_head_fp8,
+            lm_head_nvfp4,
             sub_ids: weights.sub_ids,
             sel_hidden_proj: weights.sel_hidden_proj,
             sel_pred_cb: weights.sel_pred_cb,

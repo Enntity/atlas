@@ -444,6 +444,87 @@ pub fn try_w8a16(
     launch_w8a16(gpu, ks, input, parts, (m, k), c_stride, stream).map(|()| true)
 }
 
+/// Self-resolving `SkinnyKernels` cache usable independently of `ATLAS_SKINNY_MMA=1`
+/// (e.g., for NVFP4 decode twins in `qwen4_exp` dense projections and `Q4-DSpark-16` head).
+static DIRECT_KERNELS: OnceLock<SkinnyKernels> = OnceLock::new();
+
+fn direct_kernels(gpu: &dyn GpuBackend) -> Option<&'static SkinnyKernels> {
+    let ks = DIRECT_KERNELS.get_or_init(|| SkinnyKernels::resolve(gpu));
+    ks.complete().then_some(ks)
+}
+
+/// Execute `out[m, n] = input[m, k] @ w^T` via `skinny_w4a16_*` for any `m >= 1`
+/// (chunked in `<= MAX_ROWS` pieces) without requiring `ATLAS_SKINNY_MMA=1`.
+/// Returns `Ok(false)` if the target does not ship `skinny_mma` or `k % 256 != 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_w4a16_direct(
+    gpu: &dyn GpuBackend,
+    w: &QuantizedWeight,
+    input: DevicePtr,
+    out: DevicePtr,
+    m: usize,
+    n: u32,
+    k: u32,
+    stream: u64,
+) -> Result<bool> {
+    if m == 0 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
+        return Ok(false);
+    }
+    let Some(ks) = direct_kernels(gpu) else {
+        return Ok(false);
+    };
+    for first in (0..m).step_by(MAX_ROWS as usize) {
+        let rows = (m - first).min(MAX_ROWS as usize) as u32;
+        launch_w4a16(
+            gpu,
+            ks,
+            input.offset(first * k as usize * 2),
+            &[(w, out.offset(first * n as usize * 2), n)],
+            (rows, k),
+            n,
+            stream,
+        )?;
+    }
+    Ok(true)
+}
+
+/// Dual-weight variant of [`launch_w4a16_direct`]: computes `out0[m, n]` and
+/// `out1[m, n]` from a single pass over `input[m, k]` (e.g. shared gate + up).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_w4a16_dual_direct(
+    gpu: &dyn GpuBackend,
+    w0: &QuantizedWeight,
+    w1: &QuantizedWeight,
+    input: DevicePtr,
+    out0: DevicePtr,
+    out1: DevicePtr,
+    m: usize,
+    n: u32,
+    k: u32,
+    stream: u64,
+) -> Result<bool> {
+    if m == 0 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
+        return Ok(false);
+    }
+    let Some(ks) = direct_kernels(gpu) else {
+        return Ok(false);
+    };
+    for first in (0..m).step_by(MAX_ROWS as usize) {
+        let rows = (m - first).min(MAX_ROWS as usize) as u32;
+        let off = first * n as usize * 2;
+        launch_w4a16(
+            gpu,
+            ks,
+            input.offset(first * k as usize * 2),
+            &[(w0, out0.offset(off), n), (w1, out1.offset(off), n)],
+            (rows, k),
+            n,
+            stream,
+        )?;
+    }
+    Ok(true)
+}
+
 /// The resolved kernels and the handles of the kernels they replace.
 #[derive(Debug)]
 pub struct Skinny {

@@ -15,7 +15,7 @@ use super::Qwen3AttentionLayer;
 use crate::layer::ForwardContext;
 use crate::layers::ops::qwen4exp_w8a8::{self, MxPrefill};
 use crate::layers::ops::{self, Mxfp8ProjKernels, Mxfp8Scratch};
-use crate::weight_map::{Mxfp8Proj, QuantWeight};
+use crate::weight_map::{Mxfp8Proj, QuantWeight, QuantizedWeight};
 
 /// Kernels and the prefill expansion scratch for MXFP8 projections, and
 /// under `ATLAS_QWEN4EXP_PREFILL_W8A8=1` the W8A8 GEMMs of q/k/v/o that
@@ -28,6 +28,9 @@ pub struct Mx8AttnRt {
     /// Optional chunk-tiled decode copies (`ATLAS_QWEN4EXP_MXFP8_TILED=1`),
     /// keyed by the untiled `Mxfp8Weight::data` pointer.
     pub decode_tiled: Option<[(DevicePtr, Mxfp8Proj); 4]>,
+    /// Optional load-time NVFP4 decode twins (`ATLAS_QWEN4EXP_DENSE_DECODE_NVFP4`),
+    /// keyed by the untiled `Mxfp8Weight::data` pointer.
+    pub decode_nvfp4: Option<[(DevicePtr, Option<QuantizedWeight>); 4]>,
 }
 
 impl Qwen3AttentionLayer {
@@ -98,6 +101,23 @@ impl Qwen3AttentionLayer {
                     {
                         Ok(())
                     } else if exact {
+                        if let Some(qw) = rt.decode_nvfp4.as_ref().and_then(|pairs| {
+                            pairs
+                                .iter()
+                                .find(|(k, _)| *k == proj.w.data)
+                                .and_then(|(_, q)| q.as_ref())
+                        }) && ops::skinny_mma::launch_w4a16_direct(
+                            ctx.gpu,
+                            qw,
+                            input,
+                            out,
+                            m,
+                            proj.n,
+                            proj.k,
+                            stream,
+                        )? {
+                            return Ok(());
+                        }
                         let dec_proj = rt
                             .decode_tiled
                             .as_ref()

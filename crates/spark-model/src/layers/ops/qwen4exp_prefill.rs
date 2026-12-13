@@ -94,7 +94,7 @@ pub fn try_qsa_prefill_attn_lean(
         if s.rows >= 4
             && s.ratio == 4
             && s.topk <= 512
-            && std::env::var("ATLAS_QSA_GQA8_Q4").as_deref() != Ok("0")
+            && std::env::var("ATLAS_QSA_GQA8_Q4").as_deref() == Ok("1")
         {
             let k4 =
                 crate::layers::try_shipped_kernel(gpu, "qsa_attn_gqa8", "qsa_prefill_attn_gqa8_q4");

@@ -17,6 +17,7 @@ use super::Qwen3SsmLayer;
 use crate::layer::ForwardContext;
 use crate::layers::ops::qwen4exp_w8a8::{self, MxPrefill};
 use crate::layers::ops::{self, Mxfp8Proj, Mxfp8ProjKernels, Mxfp8Scratch};
+use crate::weight_map::QuantizedWeight;
 
 /// The MXFP8 `[Q|K|V|Z]` input projection (rows of `in_proj_qkv` then
 /// `in_proj_z`, sequential) and `out_proj`, with the kernels that read them,
@@ -29,6 +30,9 @@ pub struct Mx8Gdn {
     /// Optional chunk-tiled decode copies (`ATLAS_QWEN4EXP_MXFP8_TILED=1`).
     pub qkvz_dec: Option<Mxfp8Proj>,
     pub out_dec: Option<Mxfp8Proj>,
+    /// Optional load-time NVFP4 decode twins (`ATLAS_QWEN4EXP_DENSE_DECODE_NVFP4`).
+    pub qkvz_nvfp4: Option<QuantizedWeight>,
+    pub out_nvfp4: Option<QuantizedWeight>,
     pub kernels: Mxfp8ProjKernels,
     pub scratch: Mxfp8Scratch,
     pub w8a8: Option<MxPrefill<2>>,
@@ -76,6 +80,21 @@ impl Qwen3SsmLayer {
         prefill: bool,
         stream: u64,
     ) -> Result<()> {
+        if !prefill
+            && let Some(qw) = mx8.qkvz_nvfp4.as_ref()
+            && ops::skinny_mma::launch_w4a16_direct(
+                ctx.gpu,
+                qw,
+                act,
+                dst,
+                m,
+                mx8.qkvz.n,
+                mx8.qkvz.k,
+                stream,
+            )?
+        {
+            return Ok(());
+        }
         let proj = if !prefill {
             mx8.qkvz_dec.as_ref().unwrap_or(&mx8.qkvz)
         } else {
@@ -96,6 +115,21 @@ impl Qwen3SsmLayer {
         prefill: bool,
         stream: u64,
     ) -> Result<()> {
+        if !prefill
+            && let Some(qw) = mx8.out_nvfp4.as_ref()
+            && ops::skinny_mma::launch_w4a16_direct(
+                ctx.gpu,
+                qw,
+                act,
+                dst,
+                m,
+                mx8.out.n,
+                mx8.out.k,
+                stream,
+            )?
+        {
+            return Ok(());
+        }
         let proj = if !prefill {
             mx8.out_dec.as_ref().unwrap_or(&mx8.out)
         } else {

@@ -99,6 +99,25 @@ impl SideLane {
     }
 }
 
+/// Process-wide transient scratch for NVFP4 shared-expert dual `[gate, up]`
+/// projections (`SIDE_ROWS * inter * 2 * 2` bytes), allocated once at load time
+/// so decode/CUDA-graph capture never calls `cudaMalloc`.
+fn nvfp4_gu_scratch(gpu: &dyn GpuBackend, inter: usize) -> Result<DevicePtr> {
+    static SCRATCH: std::sync::Mutex<Option<(DevicePtr, usize)>> = std::sync::Mutex::new(None);
+    let need = SIDE_ROWS * inter * 2 * 2;
+    let mut guard = SCRATCH
+        .lock()
+        .map_err(|_| anyhow::anyhow!("shared nvfp4 scratch lock"))?;
+    if let Some((ptr, bytes)) = *guard
+        && bytes >= need
+    {
+        return Ok(ptr);
+    }
+    let ptr = gpu.alloc(need)?;
+    *guard = Some((ptr, need));
+    Ok(ptr)
+}
+
 /// One layer's MXFP8 shared expert; see the module docs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Mxfp8SharedExpert {
@@ -108,6 +127,15 @@ pub(crate) struct Mxfp8SharedExpert {
     down: Mxfp8Proj,
     /// Optional chunk-tiled decode copy of `down` (`ATLAS_QWEN4EXP_MXFP8_TILED=1`).
     down_dec: Option<crate::weight_map::Mxfp8Weight>,
+    /// Optional load-time NVFP4 decode twins (`ATLAS_QWEN4EXP_DENSE_DECODE_NVFP4`):
+    /// `(gate_q4, up_q4, gu_scratch, silu_mul_k)`.
+    gu_nvfp4: Option<(
+        crate::weight_map::QuantizedWeight,
+        crate::weight_map::QuantizedWeight,
+        DevicePtr,
+        KernelHandle,
+    )>,
+    down_nvfp4: Option<crate::weight_map::QuantizedWeight>,
     /// The W8A8 prefill operands over the same bytes (gate/up, down).
     w8a8: Option<(MxW8a8, MxW8a8)>,
     /// Under EP (see the module docs).
@@ -174,12 +202,75 @@ impl Mxfp8SharedExpert {
         } else {
             None
         };
-        let down_dec = crate::weight_loader::qwen4_exp::mx8_common::tiled_decode_copy(gpu, &down)?
-            .map(|p| p.w);
+        let (gu_nvfp4, down_nvfp4) =
+            if crate::weight_loader::qwen4_exp::mx8_common::nvfp4_decode_shared() {
+                let silu_k = crate::layers::try_kernel(gpu, "moe_silu_mul", "moe_silu_mul");
+                let tmp_bytes = inter * hidden * 2;
+                let tmp = gpu.alloc(tmp_bytes)?;
+                let tmp_scratch = ops::Mxfp8Scratch {
+                    ptr: tmp,
+                    bytes: tmp_bytes,
+                };
+                let gate_p = Mxfp8Proj {
+                    w: crate::weight_map::Mxfp8Weight {
+                        data: gate_up.w.data,
+                        scales: gate_up.w.scales,
+                        tiled: false,
+                    },
+                    n: inter as u32,
+                    k: hidden as u32,
+                };
+                let up_p = Mxfp8Proj {
+                    w: crate::weight_map::Mxfp8Weight {
+                        data: gate_up.w.data.offset(inter * hidden),
+                        scales: gate_up.w.scales.offset(inter * (hidden / ops::MXFP8_BLOCK)),
+                        tiled: false,
+                    },
+                    n: inter as u32,
+                    k: hidden as u32,
+                };
+                let built = (|| {
+                    let gq = crate::weight_loader::qwen4_exp::mx8_common::nvfp4_decode_copy(
+                        gpu,
+                        &gate_p,
+                        tmp_scratch,
+                    )?;
+                    let uq = crate::weight_loader::qwen4_exp::mx8_common::nvfp4_decode_copy(
+                        gpu,
+                        &up_p,
+                        tmp_scratch,
+                    )?;
+                    let dq = crate::weight_loader::qwen4_exp::mx8_common::nvfp4_decode_copy(
+                        gpu,
+                        &down,
+                        tmp_scratch,
+                    )?;
+                    let gu = match (gq, uq) {
+                        (Some(g), Some(u)) if silu_k.0 != 0 => {
+                            let buf = nvfp4_gu_scratch(gpu, inter)?;
+                            Some((g, u, buf, silu_k))
+                        }
+                        _ => None,
+                    };
+                    Ok::<_, anyhow::Error>((gu, dq))
+                })();
+                let _ = gpu.free(tmp);
+                built?
+            } else {
+                (None, None)
+            };
+        let down_dec = if down_nvfp4.is_some() {
+            None
+        } else {
+            crate::weight_loader::qwen4_exp::mx8_common::tiled_decode_copy(gpu, &down)?
+                .map(|p| p.w)
+        };
         Ok(Self {
             gate_up,
             down,
             down_dec,
+            gu_nvfp4,
+            down_nvfp4,
             w8a8,
             side,
             split,
@@ -201,17 +292,59 @@ impl Mxfp8SharedExpert {
         stream: u64,
     ) -> Result<()> {
         let (h, i) = (self.hidden, self.inter);
-        ops::mxfp8_swiglu_rows(
-            gpu,
-            &self.k.swiglu,
-            &self.gate_up.w,
-            input,
-            act,
-            rows,
-            i,
-            h,
-            stream,
-        )?;
+        let mut gu_done = false;
+        if let Some((gate_q, up_q, gu_buf, silu_k)) = self.gu_nvfp4 {
+            gu_done = true;
+            for first in (0..rows).step_by(SIDE_ROWS) {
+                let chunk = (rows - first).min(SIDE_ROWS);
+                let g_out = gu_buf;
+                let u_out = gu_buf.offset(chunk * i * 2);
+                if !ops::skinny_mma::launch_w4a16_dual_direct(
+                    gpu,
+                    &gate_q,
+                    &up_q,
+                    input.offset(first * h * 2),
+                    g_out,
+                    u_out,
+                    chunk,
+                    i as u32,
+                    h as u32,
+                    stream,
+                )? {
+                    gu_done = false;
+                    break;
+                }
+                ops::moe_silu_mul(
+                    gpu,
+                    silu_k,
+                    g_out,
+                    u_out,
+                    act.offset(first * i * 2),
+                    (chunk * i) as u32,
+                    stream,
+                )?;
+            }
+        }
+        if !gu_done {
+            ops::mxfp8_swiglu_rows(
+                gpu,
+                &self.k.swiglu,
+                &self.gate_up.w,
+                input,
+                act,
+                rows,
+                i,
+                h,
+                stream,
+            )?;
+        }
+        if let Some(down_q) = self.down_nvfp4.as_ref()
+            && ops::skinny_mma::launch_w4a16_direct(
+                gpu, down_q, act, out, rows, h as u32, i as u32, stream,
+            )?
+        {
+            return Ok(());
+        }
         let down_w = self.down_dec.as_ref().unwrap_or(&self.down.w);
         for first in (0..rows).step_by(32) {
             let m = (rows - first).min(32) as u32;

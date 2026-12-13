@@ -346,7 +346,7 @@ pub(super) fn hc_post_stage(
     eps: f32,
     stream: u64,
 ) -> Result<()> {
-    let (k, split) = if num_tokens <= 6 {
+    let (k, split) = if num_tokens <= 2 {
         (kernel(&HC_POST_STAGE, gpu, "hc_post_stage_vec"), HC_SPLIT)
     } else if num_tokens <= 12 {
         let k4 = kernel(&HC_POST_STAGE_4BLK, gpu, "hc_post_stage_vec_4blk");

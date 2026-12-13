@@ -205,14 +205,32 @@ pub(super) fn build(
         n: h as u32,
         k: local_z as u32,
     };
-    let qkvz_dec = mx8_common::tiled_decode_copy(gpu, &qkvz)?;
-    let out_dec = mx8_common::tiled_decode_copy(gpu, &out)?;
+    let (qkvz_nvfp4, out_nvfp4) = if mx8_common::nvfp4_decode_gdn() {
+        (
+            mx8_common::nvfp4_decode_copy(gpu, &qkvz, scratch)?,
+            mx8_common::nvfp4_decode_copy(gpu, &out, scratch)?,
+        )
+    } else {
+        (None, None)
+    };
+    let qkvz_dec = if qkvz_nvfp4.is_some() {
+        None
+    } else {
+        mx8_common::tiled_decode_copy(gpu, &qkvz)?
+    };
+    let out_dec = if out_nvfp4.is_some() {
+        None
+    } else {
+        mx8_common::tiled_decode_copy(gpu, &out)?
+    };
     layer
         .set_mx8_projections(Mx8Gdn {
             qkvz,
             out,
             qkvz_dec,
             out_dec,
+            qkvz_nvfp4,
+            out_nvfp4,
             kernels: Mxfp8ProjKernels::resolve(gpu)?,
             scratch,
             w8a8: mx8_common::w8a8_prefill(gpu, [&qkvz, &out], config)?,
