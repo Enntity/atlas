@@ -121,7 +121,7 @@ fn qwen4_ratio_dispatches_the_r2_kernels() {
             gdn_verify_defer_rows(&gpu, &rows, nk, nv, 128, 128, 4, 1e-6, 1e-6, false, 0).unwrap()
         );
         let l = gpu.launches_snapshot();
-        let h = |name| spark_runtime::gpu::mock::kernel_handle_for("qwen4exp_decode_fuse", name).0;
+        let h = |name| gpu.kernel("qwen4exp_decode_fuse", name).unwrap().0;
         assert_eq!(l[0].func, h("qwen4exp_gdn_commit_layers_r2"), "{l:?}");
         assert_eq!(l[1].func, h("qwen4exp_gdn_verify_defer_rows_r2"), "{l:?}");
         // Clusters of 2 over `nv` value-head blocks, one GDN_D-thread block each.
@@ -139,7 +139,7 @@ fn flash_next_ratio_dispatches_the_r3_kernels() {
     let rows = defer_rows(&seqs);
     assert!(gdn_verify_defer_rows(&gpu, &rows, 16, 48, 128, 128, 4, 1e-6, 1e-6, false, 0).unwrap());
     let l = gpu.launches_snapshot();
-    let h = |name| spark_runtime::gpu::mock::kernel_handle_for("qwen4exp_decode_fuse", name).0;
+    let h = |name| gpu.kernel("qwen4exp_decode_fuse", name).unwrap().0;
     assert_eq!(l[0].func, h("qwen4exp_gdn_commit_layers"), "{l:?}");
     assert_eq!(l[1].func, h("qwen4exp_gdn_verify_defer_rows"), "{l:?}");
 }
