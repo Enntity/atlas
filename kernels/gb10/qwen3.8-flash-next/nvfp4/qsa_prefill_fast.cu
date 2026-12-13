@@ -266,6 +266,9 @@ qsa_topk_rows_radix(
     __shared__ unsigned int warp_sums[16];
     __shared__ unsigned int s_tbin;
     __shared__ unsigned int s_tcount;
+    __shared__ unsigned int s_l1_strict;
+    __shared__ unsigned int s_sub_bin;
+    __shared__ unsigned int s_sub_count;
     __shared__ unsigned int s_n_strict;
     __shared__ unsigned int s_n_tie;
 
@@ -299,7 +302,15 @@ qsa_topk_rows_radix(
     // using warp-aggregated SMEM atomics (__match_any_sync) to eliminate bank contention.
     #pragma unroll
     for (unsigned int i = 0; i < QSR_BINS / 512u; ++i) hist[t + i * 512u] = 0u;
-    if (t == 0u) { s_tbin = QSR_BINS; s_tcount = 0u; s_n_strict = 0u; s_n_tie = 0u; }
+    if (t == 0u) {
+        s_tbin = QSR_BINS;
+        s_tcount = 0u;
+        s_l1_strict = 0u;
+        s_sub_bin = 256u;
+        s_sub_count = 0u;
+        s_n_strict = 0u;
+        s_n_tie = 0u;
+    }
     __syncthreads();
 
     const unsigned int lane = t & 31u;
@@ -354,13 +365,13 @@ qsa_topk_rows_radix(
 
     // Exactly one bin satisfies prefix < topk <= prefix + count.
     unsigned int p = block_base;
-    if (p < topk && p + c0 >= topk) { s_tbin = b0; s_tcount = c0; s_n_strict = p; }
+    if (p < topk && p + c0 >= topk) { s_tbin = b0; s_tcount = c0; s_l1_strict = p; }
     p += c0;
-    if (p < topk && p + c1 >= topk) { s_tbin = b0 + 1u; s_tcount = c1; s_n_strict = p; }
+    if (p < topk && p + c1 >= topk) { s_tbin = b0 + 1u; s_tcount = c1; s_l1_strict = p; }
     p += c1;
-    if (p < topk && p + c2 >= topk) { s_tbin = b0 + 2u; s_tcount = c2; s_n_strict = p; }
+    if (p < topk && p + c2 >= topk) { s_tbin = b0 + 2u; s_tcount = c2; s_l1_strict = p; }
     p += c2;
-    if (p < topk && p + c3 >= topk) { s_tbin = b0 + 3u; s_tcount = c3; s_n_strict = p; }
+    if (p < topk && p + c3 >= topk) { s_tbin = b0 + 3u; s_tcount = c3; s_l1_strict = p; }
     __syncthreads();
 
     const unsigned int tbin = s_tbin;
@@ -373,9 +384,8 @@ qsa_topk_rows_radix(
     // next 8 mantissa bits `(d >> 13) & 255` (19-bit precision = 1024 bins/octave)
     // to shrink the tie bucket to ~2-10 entries without bitonic fallback.
     if (tbin < QSR_BINS && tcount > QSR_K) {
-        const unsigned int rem = topk - (s_n_strict);
+        const unsigned int rem = topk - s_l1_strict;
         if (t < 256u) hist[t] = 0u;
-        if (t == 0u) { s_tbin = 256u; s_tcount = 0u; }
         __syncthreads();
 
         auto add_sub = [&](float s) {
@@ -419,15 +429,15 @@ qsa_topk_rows_radix(
         if (t < 256u) {
             const unsigned int p2 = (warp > 0u ? warp_sums[warp - 1u] : 0u) + (ws - c);
             if (p2 < rem && p2 + c >= rem) {
-                s_tbin = t;
-                s_tcount = c;
+                s_sub_bin = t;
+                s_sub_count = c;
             }
         }
         __syncthreads();
-        if (s_tbin < 256u) {
+        if (s_sub_bin < 256u) {
             shift = 13u;
-            thresh = (tbin << 8) | s_tbin;
-            tcount = s_tcount;
+            thresh = (tbin << 8) | s_sub_bin;
+            tcount = s_sub_count;
         }
     }
 
