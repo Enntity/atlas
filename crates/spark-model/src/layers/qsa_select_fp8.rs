@@ -94,7 +94,9 @@ impl QsaFp8Shadow {
             let v_bytes = k_bytes;
             let meta_bytes = (nkv as usize * 8 * 4).next_multiple_of(256);
             let need = k_bytes + v_bytes + meta_bytes;
-            let base = gpu.op_cache().scratch(gpu, "qsa_prefill_fp8_shadow", need)?;
+            let base = gpu
+                .op_cache()
+                .scratch(gpu, "qsa_prefill_fp8_shadow", need)?;
             let k_fp8 = base;
             let v_fp8 = k_fp8.offset(k_bytes);
             let amax_bits = v_fp8.offset(v_bytes);
@@ -156,14 +158,12 @@ impl QsaFp8Shadow {
         } else {
             KernelHandle(0)
         };
-        let k_attn_q6 = if nkv > 1
-            && gqa <= 8
-            && std::env::var("ATLAS_QSA_FP8_Q6").as_deref() == Ok("1")
-        {
-            crate::layers::try_kernel(gpu, "qsa_attn_fp8", "qsa_prefill_attn_fp8_nkv_q6")
-        } else {
-            KernelHandle(0)
-        };
+        let k_attn_q6 =
+            if nkv > 1 && gqa <= 8 && std::env::var("ATLAS_QSA_FP8_Q6").as_deref() == Ok("1") {
+                crate::layers::try_kernel(gpu, "qsa_attn_fp8", "qsa_prefill_attn_fp8_nkv_q6")
+            } else {
+                KernelHandle(0)
+            };
         if k_conv.0 == 0 || k_attn.0 == 0 {
             return Ok(None);
         }
@@ -172,7 +172,9 @@ impl QsaFp8Shadow {
         let v_bytes = (nkv as usize * n_blocks * 256 * 4).next_multiple_of(256);
         let s_bytes = (nkv as usize * total_pad * 4).next_multiple_of(256);
         let need = k_bytes + v_bytes + 2 * s_bytes;
-        let base = gpu.op_cache().scratch(gpu, "qsa_prefill_fp8_shadow", need)?;
+        let base = gpu
+            .op_cache()
+            .scratch(gpu, "qsa_prefill_fp8_shadow", need)?;
         let k_fp8 = base;
         let v_fp8 = k_fp8.offset(k_bytes);
         let k_scale = v_fp8.offset(v_bytes);
@@ -232,9 +234,11 @@ impl QsaFp8Shadow {
             let tiles = rows.div_ceil(4);
             let entries_bytes = (tiles as usize * T4_CAP * 4).next_multiple_of(256);
             let counts_bytes = (tiles as usize * 4).next_multiple_of(256);
-            let plan = gpu
-                .op_cache()
-                .scratch(gpu, "qsa_prefill_fp8_t4_plan", entries_bytes + counts_bytes)?;
+            let plan = gpu.op_cache().scratch(
+                gpu,
+                "qsa_prefill_fp8_t4_plan",
+                entries_bytes + counts_bytes,
+            )?;
             let entries = plan;
             let counts = plan.offset(entries_bytes);
             KernelLaunch::new(gpu, self.k_plan_t4)

@@ -1,35 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! QSA decode at long context: two exact switches and the batched-rows
-//! selection (`kernels/gb10/qwen3.8-flash-next/nvfp4/qsa_decode_rows.cu`).
-//!
-//! `ATLAS_QWEN4EXP_QSA_TOPK_WIDE=1` (default off): the device radix top-k
-//! serves every width. Without it, a selection over more than
-//! `QSA_SELECT_MAX_BLOCKS` (16384 blocks = 65,536 tokens) took the host arm —
-//! a D2H of the scores, a host sort and an H2D, i.e. a stream drain — once per
-//! attention layer per decode ROW: 12 x (K+1) drains a verify step, ~1.07 ms of
-//! host sort each at 77K (`scripts/dev/qwen4exp_qsa_decode_bench.cu`). The
-//! kernel never had a width bound (scores are re-read from global memory per
-//! pass); only the dispatch did. Same selection by construction, and pinned
-//! against the host sort by the bench and `ATLAS_QSA_TOPK_VERIFY=1`.
-//!
-//! `ATLAS_QWEN4EXP_QSA_DECODE_ROWS=1` (default off): the R rows of one
-//! sequence that a verify step serves past the bound (`multi_seq/qsa_rows.rs`)
-//! select and attend in one launch per stage instead of R: q prep
-//! (`qsa_qprep_rows`), scores (`qsa_score_rows_dec`), top-k
-//! (`qsa_select_topk_radix_rows`) and the selected-set attention straight from
-//! the paged cache (`qsa_sparse_decode_attn`, no gather). Every stage is
-//! bit-identical, row for row, to what the serial `decode_select` + bs=1
-//! attention computes (the bench checks each byte), and the ingest stays
-//! per row, in row order, through the same projection and pooling — so the
-//! indexer state after the step is the serial state and verify equals serial
-//! decode. The single-row `decode_select` also scores with
-//! `qsa_score_rows_dec` under this switch (bit-identical to `qsa_score`,
-//! 10.5 vs 68 us at 77K). One layer's QSA work for 4 rows at 77K: 5.14 ms
-//! (host arm) -> 0.77 ms (device radix, per row) -> 0.14 ms (this path).
-
-//!
-//! `ATLAS_QWEN4EXP_MTP_INDEX_SHARE=1`: `qsa_draft_share.rs`.
+//! QSA decode at long context (`kernels/gb10/qwen3.8-flash-next/nvfp4/qsa_decode_rows.cu`):
+//! - `ATLAS_QWEN4EXP_QSA_TOPK_WIDE=1`: device radix top-k at every context width.
+//! - `ATLAS_QWEN4EXP_QSA_DECODE_ROWS=1`: batched per-sequence QSA ingest (`bf16_gemv_m32_bn8`),
+//!   qprep, scoring, radix top-k, and sparse paged attention (`qsa_sparse_decode_attn_gqa8[_splitk]`).
+//! - `ATLAS_QWEN4EXP_MTP_INDEX_SHARE=1`: `qsa_draft_share.rs`.
 
 use std::sync::atomic::AtomicU64;
 
@@ -42,6 +17,8 @@ use crate::layers::ops;
 
 /// Most rows one batched selection serves; wider runs split.
 pub const QSA_ROWS_MAX: usize = 16;
+/// Max Split-K partial slots in `RowsScratch::splitk_buf` (~2.1 MiB/layer).
+const QSA_SPLITK_MAX_SLOTS: usize = 256;
 /// `QSD_MAX_SEL` in qsa_decode_rows.cu: the widest selection a row stages.
 const QSA_SPARSE_MAX_SEL: usize = 4096;
 /// Selection slots past `budget + ratio` that a shared draft selection may
@@ -67,6 +44,7 @@ pub(super) struct RowsPath {
     k_sparse_attn_gqa8: KernelHandle,
     k_sparse_attn_gqa8_splitk: KernelHandle,
     k_sparse_attn_gqa8_reduce: KernelHandle,
+    k_bf16_gemv_bn8: KernelHandle,
     scratch: Mutex<RowsScratch>,
 }
 
@@ -157,9 +135,10 @@ impl RowsPath {
         } else {
             [KernelHandle(0); 6]
         };
+        let k_bf16_gemv_bn8 = crate::layers::try_kernel(gpu, "bf16_gemv_m32", "bf16_gemv_m32_bn8");
         let scratch = if decode_rows {
-            let splitk_bytes = (64 * 8 * 256 * 4usize).next_multiple_of(256)
-                + (64 * 16 * 4usize).next_multiple_of(256);
+            let splitk_bytes = (QSA_SPLITK_MAX_SLOTS * 8 * 256 * 4usize).next_multiple_of(256)
+                + (QSA_SPLITK_MAX_SLOTS * 16 * 4usize).next_multiple_of(256);
             RowsScratch {
                 q: gpu.alloc(QSA_ROWS_MAX * n_heads * hd * 4)?,
                 sel: gpu.alloc(QSA_ROWS_MAX * sel_cap * 4)?,
@@ -190,28 +169,61 @@ impl RowsPath {
             k_sparse_attn_gqa8,
             k_sparse_attn_gqa8_splitk,
             k_sparse_attn_gqa8_reduce,
+            k_bf16_gemv_bn8,
             scratch: Mutex::new(scratch),
         })
     }
 }
 
 impl QsaIndexer {
+    /// Row-invariant BF16 QSA `qk_proj` for `1..=BF16_GEMV_WIDE_M` rows (`bf16_gemv_m32_bn8`
+    /// when available, else cuBLAS).
+    pub(super) fn project_qk_rows(
+        &self,
+        normed: DevicePtr,
+        rows: usize,
+        out: DevicePtr,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        let qkw = self.qk_width() as u32;
+        if self.rows.k_bf16_gemv_bn8.0 != 0
+            && (1..=ops::BF16_GEMV_WIDE_M as usize).contains(&rows)
+            && self.hidden.is_multiple_of(512)
+        {
+            let shape = [rows as u32, qkw, self.hidden];
+            ops::bf16_gemv_m32_bn(
+                gpu,
+                self.rows.k_bf16_gemv_bn8,
+                normed,
+                self.qk_proj_w,
+                out,
+                shape,
+                qkw,
+                0,
+                8,
+                stream,
+            )
+        } else {
+            ops::cublas_bf16_proj_dense(
+                normed,
+                self.qk_proj_w,
+                out,
+                rows as u32,
+                qkw,
+                self.hidden,
+                stream,
+            )
+        }
+    }
+
     /// `ATLAS_QWEN4EXP_QSA_DECODE_ROWS`: whether the batched rows path is on.
     pub fn decode_rows_on(&self) -> bool {
         self.rows.decode_rows
     }
 
-    /// Ingest `rows` consecutive positions of ONE sequence (row `i` at
-    /// `first_pos + i`, its attention input at `normed + i * row_bytes`) and
-    /// select for every row with one launch per stage. Every row must be
-    /// ACTIVE (`is_active_at(first_pos)`; activity is monotone in position).
-    ///
-    /// The ingest is `decode_select`'s, per row and in row order (the same
-    /// M=1 projection, raw-key park and pooling), so the state afterwards is
-    /// the serial state. Selection then reads, for row `i`, exactly the
-    /// blocks complete at its position — pooled keys never change once
-    /// pooled, so pooling the later rows' blocks first changes nothing row
-    /// `i` reads.
+    /// Ingest `rows` consecutive active positions of ONE sequence and select for
+    /// every row with one launch per stage (row-invariant with `decode_select`).
     #[allow(clippy::too_many_arguments)]
     pub fn decode_select_rows(
         &self,
@@ -240,28 +252,37 @@ impl QsaIndexer {
         );
         let hd = self.hd as usize;
         let qkw = self.qk_width();
-        for i in 0..rows {
-            let pos = first_pos + i;
-            self.reserve(st, pos + 1, gpu, stream)?;
-            let qk_row = self.qk_scratch.offset(i * qkw * 2);
-            ops::cublas_bf16_proj_dense(
-                normed.offset(i * row_bytes),
-                self.qk_proj_w,
-                qk_row,
-                1,
-                qkw as u32,
-                self.hidden,
-                stream,
-            )?;
-            self.raw_room(st, 1, gpu, stream)?;
-            gpu.copy_d2d_async(
-                qk_row.offset(self.n_heads as usize * hd * 2),
-                self.raw_slot(st, pos),
+        if row_bytes == self.hidden as usize * 2 {
+            self.reserve(st, first_pos + rows, gpu, stream)?;
+            self.project_qk_rows(normed, rows, self.qk_scratch, gpu, stream)?;
+            self.raw_room(st, rows, gpu, stream)?;
+            gpu.copy_d2d_2d_async(
+                self.qk_scratch.offset(self.n_heads as usize * hd * 2),
+                qkw * 2,
+                self.raw_slot(st, first_pos),
                 hd * 2,
+                hd * 2,
+                rows,
                 stream,
             )?;
-            st.ingested = pos + 1;
+            st.ingested = first_pos + rows;
             self.pool_new_blocks(st, gpu, stream)?;
+        } else {
+            for i in 0..rows {
+                let pos = first_pos + i;
+                self.reserve(st, pos + 1, gpu, stream)?;
+                let qk_row = self.qk_scratch.offset(i * qkw * 2);
+                self.project_qk_rows(normed.offset(i * row_bytes), 1, qk_row, gpu, stream)?;
+                self.raw_room(st, 1, gpu, stream)?;
+                gpu.copy_d2d_async(
+                    qk_row.offset(self.n_heads as usize * hd * 2),
+                    self.raw_slot(st, pos),
+                    hd * 2,
+                    stream,
+                )?;
+                st.ingested = pos + 1;
+                self.pool_new_blocks(st, gpu, stream)?;
+            }
         }
 
         let complete_last = (first_pos + rows) / self.ratio as usize;
@@ -398,18 +419,16 @@ impl QsaIndexer {
             && std::env::var("ATLAS_QSA_DECODE_GQA8").as_deref() != Ok("0")
         {
             let ctas = sel.rows * nkv;
-            let split_k = if ctas <= 8 {
-                8u32
-            } else if ctas <= 16 {
-                4u32
-            } else if ctas <= 32 {
-                2u32
-            } else {
-                1u32
+            let split_k = match ctas {
+                0..=8 => 16u32,
+                9..=16 => 8,
+                17..=32 => 4,
+                33..=64 => 2,
+                _ => 1,
             };
             let splitk_buf = self.rows.scratch.lock().splitk_buf;
             if split_k > 1
-                && (sel.rows as usize * nkv as usize * split_k as usize) <= 64
+                && (sel.rows as usize * nkv as usize * split_k as usize) <= QSA_SPLITK_MAX_SLOTS
                 && !splitk_buf.is_null()
                 && self.rows.k_sparse_attn_gqa8_splitk.0 != 0
                 && self.rows.k_sparse_attn_gqa8_reduce.0 != 0

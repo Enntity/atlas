@@ -21,6 +21,7 @@ const SWIGLU_CTA_OUTPUTS: u32 = 8;
 struct FastTier {
     t1: KernelHandle,
     t2: KernelHandle,
+    t3: KernelHandle,
     w4: KernelHandle,
     w8: KernelHandle,
     block: u32,
@@ -32,6 +33,7 @@ impl FastTier {
         Self {
             t1: k("t1"),
             t2: k("t2"),
+            t3: k("t3"),
             w4: k("w4"),
             w8: k("w8"),
             block,
@@ -47,6 +49,8 @@ impl FastTier {
             self.t1
         } else if rows <= 16 {
             self.t2
+        } else if rows <= 24 && self.t3.0 != 0 {
+            self.t3
         } else if rows <= 32 {
             self.w4
         } else {
@@ -144,10 +148,10 @@ pub(super) fn try_launch_direct(
     k: u32,
     stream: u64,
 ) -> Result<bool> {
-    if m == 0 || m > 16 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
+    if m == 0 || m > 32 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
         return Ok(false);
     }
-    if k >= 1024 && !wide_k_enabled() {
+    if k >= 1024 && m <= 16 && !wide_k_enabled() {
         return Ok(false);
     }
     let Some(ks) = kernels(gpu) else {
@@ -186,10 +190,10 @@ pub(super) fn try_launch_dual_direct(
     k: u32,
     stream: u64,
 ) -> Result<bool> {
-    if m == 0 || m > 16 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
+    if m == 0 || m > 32 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
         return Ok(false);
     }
-    if k >= 1024 && !wide_k_enabled() {
+    if k >= 1024 && m <= 16 && !wide_k_enabled() {
         return Ok(false);
     }
     let Some(ks) = kernels(gpu) else {

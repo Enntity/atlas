@@ -781,7 +781,7 @@ __device__ __forceinline__ void sk_run_fast(const __nv_bfloat16* __restrict__ A,
         const unsigned w1[8] = {cur.w1[0].x, cur.w1[0].y, cur.w1[0].z, cur.w1[0].w,
                                 cur.w1[1].x, cur.w1[1].y, cur.w1[1].z, cur.w1[1].w};
         const unsigned kb = ch * 256u + 64u * c;
-        if constexpr (NT <= 2) {
+        if constexpr (NT <= 4) {
             const __nv_bfloat16* a_ptr[NT];
             bool a_ok[NT];
 #pragma unroll
@@ -845,15 +845,19 @@ __device__ __forceinline__ void sk_run_fast(const __nv_bfloat16* __restrict__ A,
         if (8u * tp >= M) break;
         if constexpr (NW > 1) {
 #pragma unroll
-            for (int tt = 0; tt < STEP; tt++)
+            for (int tt = 0; tt < STEP; tt++) {
+                if (tp + tt < NT) {
 #pragma unroll
-                for (int i = 0; i < 4; i++) s_red[warp][4 * tt + i][lane] = acc[tp + tt][i];
+                    for (int i = 0; i < 4; i++) s_red[warp][4 * tt + i][lane] = acc[tp + tt][i];
+                }
+            }
             __syncthreads();
         }
         if (warp == 0u) {
             if constexpr (SWIGLU) {
 #pragma unroll
-                for (int tt = 0; tt < STEP; tt++)
+                for (int tt = 0; tt < STEP; tt++) {
+                    if (tp + tt >= NT) break;
 #pragma unroll
                     for (int k2 = 0; k2 < 2; k2++) {
                         float vg = 0.0f, vu = 0.0f;
@@ -875,9 +879,11 @@ __device__ __forceinline__ void sk_run_fast(const __nv_bfloat16* __restrict__ A,
                             p0.C[(unsigned long long)m * c_stride + r0] = __float2bfloat16_rn(silu * u_val);
                         }
                     }
+                }
             } else {
 #pragma unroll
-                for (int tt = 0; tt < STEP; tt++)
+                for (int tt = 0; tt < STEP; tt++) {
+                    if (tp + tt >= NT) break;
 #pragma unroll
                     for (int i = 0; i < 4; i++) {
                         const unsigned n = i < 2 ? r0 : r0 + 8u;
@@ -893,6 +899,7 @@ __device__ __forceinline__ void sk_run_fast(const __nv_bfloat16* __restrict__ A,
                             p.C[(unsigned long long)m * c_stride + p.col(n)] =
                                 __float2bfloat16_rn(__fmul_rn(v, p.fscale));
                     }
+                }
             }
         }
         if constexpr (NW > 1 && NT > 2) __syncthreads();
@@ -907,12 +914,15 @@ __device__ __forceinline__ void sk_w4a16_fast_entry(SK_W4_PARAMS) {
     sk_run_fast<NT, NW, SWIGLU>(A, M, K, c_stride, p0, p1);
 }
 
-// 4-warp fast kernels for K >= 1024 (128 threads, >=4 CTAs/SM -> 16-24 warps/SM)
+// 4-warp fast kernels for K >= 1024 (128 threads, >=3-4 CTAs/SM -> 12-24 warps/SM)
 extern "C" __global__ void __launch_bounds__(128, 4) skinny_w4a16_fast_t1(SK_W4_PARAMS) {
     sk_w4a16_fast_entry<1, 4, false>(SK_W4_ARGS);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) skinny_w4a16_fast_t2(SK_W4_PARAMS) {
     sk_w4a16_fast_entry<2, 4, false>(SK_W4_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(128, 3) skinny_w4a16_fast_t3(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<3, 4, false>(SK_W4_ARGS);
 }
 extern "C" __global__ void __launch_bounds__(128, 2) skinny_w4a16_fast_w4(SK_W4_PARAMS) {
     sk_w4a16_fast_entry<4, 4, false>(SK_W4_ARGS);
@@ -928,6 +938,9 @@ extern "C" __global__ void __launch_bounds__(32, 8) skinny_w4a16_fast_k1_t1(SK_W
 extern "C" __global__ void __launch_bounds__(32, 8) skinny_w4a16_fast_k1_t2(SK_W4_PARAMS) {
     sk_w4a16_fast_entry<2, 1, false>(SK_W4_ARGS);
 }
+extern "C" __global__ void __launch_bounds__(32, 6) skinny_w4a16_fast_k1_t3(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<3, 1, false>(SK_W4_ARGS);
+}
 extern "C" __global__ void __launch_bounds__(32, 4) skinny_w4a16_fast_k1_w4(SK_W4_PARAMS) {
     sk_w4a16_fast_entry<4, 1, false>(SK_W4_ARGS);
 }
@@ -941,6 +954,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) skinny_w4a16_swiglu_fast_t1
 }
 extern "C" __global__ void __launch_bounds__(128, 4) skinny_w4a16_swiglu_fast_t2(SK_W4_PARAMS) {
     sk_w4a16_fast_entry<2, 4, true>(SK_W4_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(128, 3) skinny_w4a16_swiglu_fast_t3(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<3, 4, true>(SK_W4_ARGS);
 }
 extern "C" __global__ void __launch_bounds__(128, 2) skinny_w4a16_swiglu_fast_w4(SK_W4_PARAMS) {
     sk_w4a16_fast_entry<4, 4, true>(SK_W4_ARGS);

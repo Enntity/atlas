@@ -378,18 +378,9 @@ impl QsaIndexer {
         self.reserve(st, pos + 1, gpu, stream)?;
 
         let hd = self.hd as usize;
-        let qkw = self.qk_width();
         // qk GEMV for this token; row 0 of the scratch.
-        ops::cublas_bf16_proj_dense(
-            normed,
-            self.qk_proj_w,
-            self.qk_scratch,
-            1,
-            qkw as u32,
-            self.hidden,
-            stream,
-        )
-        .context("QSA qk projection (decode)")?;
+        self.project_qk_rows(normed, 1, self.qk_scratch, gpu, stream)
+            .context("QSA qk projection (decode)")?;
         self.raw_room(st, 1, gpu, stream)?;
         gpu.copy_d2d_async(
             self.qk_scratch.offset(self.n_heads as usize * hd * 2),

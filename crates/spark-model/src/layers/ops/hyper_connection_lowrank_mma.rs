@@ -1,26 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ATLAS_QWEN4EXP_HC_MMA=1`: the decode-shaped mHC collapse's down and
-//! finish on tensor cores (`hc_mma_down` + `hc_mma_finish`,
-//! kernels/gb10/qwen3.8-flash-next/nvfp4/qwen4exp_hc_mma.cu) for every
-//! 1..=32-row collapse the vectorized split path serves, the serial T = 1
-//! decode included.
-//!
-//! NOT bit-identical to the FP32 `_vec*` kernels: this is exactness
-//! contract (b), a new numerics baseline that is ROW-INVARIANT -- a row's
-//! `low`, `inj` and `y` bytes are the same whatever rows share its launch and
-//! wherever it sits among them (scripts/dev/qwen4exp_hc_mma_bench.cu `check`
-//! byte-compares every row of T = 1..32 batches at three offsets against the
-//! row alone; `hc_mma_tests` repeats it from Rust). So speculative verify
-//! still equals serial decode bitwise when both run under the switch, and the
-//! model-quality question is answered by greedy + quality probes, not here.
-//! Error against FP64 is ~10x the FP32 kernels' (activations enter as
-//! hi + lo bf16 pairs, ~16 bits) and well inside one bf16 ulp of `y`.
-//!
-//! Applies only through `hc_pre_vec` (so only with `ATLAS_QWEN4EXP_HC_FAST`),
-//! after its stage; whether it applies depends on the model shape alone,
-//! never on the row count, so every width of one model takes the same
-//! arithmetic.
+//! `ATLAS_QWEN4EXP_HC_MMA=1`: decode/verify-shaped row-invariant tensor-core
+//! mHC collapse (`hc_mma_down` + `hc_mma_finish`, BF16/FP8/NVFP4) across
+//! `1..=64` rows, applied through `hc_pre_vec` after `hc_pre_stage_vec`.
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
@@ -170,7 +152,7 @@ fn hc_mma_finish_cl3_smem(rank: u32, num_tokens: u32) -> u32 {
 fn hc_fin_cl3_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !cfg!(atlas_hip) && std::env::var("ATLAS_QWEN4EXP_HC_FIN_CL3").as_deref() != Ok("0")
+        !cfg!(atlas_hip) && std::env::var("ATLAS_QWEN4EXP_HC_FIN_CL3").as_deref() == Ok("1")
     })
 }
 
@@ -202,9 +184,17 @@ pub(super) fn hc_mma_launch(
         && let Some(fp8) = w.fp8
     {
         let (dn_name, fin_cl3_name, fin_name) = if hc_fp4() {
-            ("hc_mma_down_fp4", "hc_mma_finish_fp4_cl3", "hc_mma_finish_fp4")
+            (
+                "hc_mma_down_fp4",
+                "hc_mma_finish_fp4_cl3",
+                "hc_mma_finish_fp4",
+            )
         } else {
-            ("hc_mma_down_fp8", "hc_mma_finish_fp8_cl3", "hc_mma_finish_fp8")
+            (
+                "hc_mma_down_fp8",
+                "hc_mma_finish_fp8_cl3",
+                "hc_mma_finish_fp8",
+            )
         };
         let k_down = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", dn_name);
         let k_fin_cl3 = if use_cl3 {
@@ -350,12 +340,25 @@ pub(super) fn hc_mma_fp8_wide_rows(
         return Ok(false);
     }
     let k_stage = crate::layers::try_kernel(gpu, "hyper_connection", "hc_pre_stage_vec");
-    let (dn_name, fin_name) = if hc_fp4() {
-        ("hc_mma_down_fp4_rows", "hc_mma_finish_fp4_rows")
+    let (dn_m64, dn_name, fin_name) = if hc_fp4() {
+        (
+            "hc_mma_down_fp4_m64",
+            "hc_mma_down_fp4_rows",
+            "hc_mma_finish_fp4_rows",
+        )
     } else {
-        ("hc_mma_down_fp8_rows", "hc_mma_finish_fp8_rows")
+        (
+            "hc_mma_down_fp8_m64",
+            "hc_mma_down_fp8_rows",
+            "hc_mma_finish_fp8_rows",
+        )
     };
-    let k_down = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", dn_name);
+    let k_down_m64 = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", dn_m64);
+    let k_down = if k_down_m64.0 != 0 {
+        k_down_m64
+    } else {
+        crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", dn_name)
+    };
     let k_fin = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", fin_name);
     if k_stage.0 == 0 || k_down.0 == 0 || k_fin.0 == 0 {
         return Ok(false);
@@ -374,17 +377,20 @@ pub(super) fn hc_mma_fp8_wide_rows(
         .arg_u32(hc_mult)
         .arg_f32(norm_eps)
         .launch(stream)?;
-    const ROWS_WM: u32 = 7;
-    const ROWS_DN_T: u32 = 96;
+    let (dn_wm, dn_t) = if k_down_m64.0 != 0 {
+        (DN_WM, HC_MMA_MAX_T)
+    } else {
+        (7u32, 96u32)
+    };
     const ROWS_FN_T: u32 = 64;
     let rows = rank + if inj_out.is_null() { 0 } else { hc_mult };
     KernelLaunch::new(gpu, k_down)
         .grid([
-            rows.div_ceil(16).div_ceil(ROWS_WM),
+            rows.div_ceil(16).div_ceil(dn_wm),
             DN_CL,
-            num_tokens.div_ceil(ROWS_DN_T),
+            num_tokens.div_ceil(dn_t),
         ])
-        .block([32 * ROWS_WM * DN_WK, 1, 1])
+        .block([32 * dn_wm * DN_WK, 1, 1])
         .arg_ptr(normed)
         .arg_ptr(fp8.down_w)
         .arg_ptr(fp8.down_scale)
@@ -414,37 +420,35 @@ pub(super) fn hc_mma_fp8_wide_rows(
     } else {
         spark_runtime::gpu::KernelHandle(0)
     };
-    if k_fin_cl3.0 != 0 {
-        KernelLaunch::new(gpu, k_fin_cl3)
-            .grid([hidden_size / FN_DW, 3, 1])
-            .block([128, 1, 1])
-            .shared_mem(hc_mma_finish_cl3_smem(rank, num_tokens))
-            .arg_ptr(normed)
-            .arg_ptr(low)
-            .arg_ptr(fp8.up_w)
-            .arg_ptr(fp8.up_scale)
-            .arg_ptr(y_out)
-            .arg_u32(hidden_size)
-            .arg_u32(rank)
-            .arg_u32(num_tokens)
-            .launch(stream)?;
+    let (fin_k, fin_grid, fin_blk, fin_smem) = if k_fin_cl3.0 != 0 {
+        (
+            k_fin_cl3,
+            [hidden_size / FN_DW, 3, 1],
+            128,
+            hc_mma_finish_cl3_smem(rank, num_tokens),
+        )
     } else {
         let nt = num_tokens.min(ROWS_FN_T).div_ceil(8);
-        let mix_smem = 4 * nt * 8 * FN_DW * 4;
-        KernelLaunch::new(gpu, k_fin)
-            .grid([hidden_size / FN_DW, 1, num_tokens.div_ceil(ROWS_FN_T)])
-            .block([128 * FN_WK, 1, 1])
-            .shared_mem(mix_smem)
-            .arg_ptr(normed)
-            .arg_ptr(low)
-            .arg_ptr(fp8.up_w)
-            .arg_ptr(fp8.up_scale)
-            .arg_ptr(y_out)
-            .arg_u32(hidden_size)
-            .arg_u32(rank)
-            .arg_u32(num_tokens)
-            .launch(stream)?;
-    }
+        (
+            k_fin,
+            [hidden_size / FN_DW, 1, num_tokens.div_ceil(ROWS_FN_T)],
+            128 * FN_WK,
+            4 * nt * 8 * FN_DW * 4,
+        )
+    };
+    KernelLaunch::new(gpu, fin_k)
+        .grid(fin_grid)
+        .block([fin_blk, 1, 1])
+        .shared_mem(fin_smem)
+        .arg_ptr(normed)
+        .arg_ptr(low)
+        .arg_ptr(fp8.up_w)
+        .arg_ptr(fp8.up_scale)
+        .arg_ptr(y_out)
+        .arg_u32(hidden_size)
+        .arg_u32(rank)
+        .arg_u32(num_tokens)
+        .launch(stream)?;
     Ok(true)
 }
 

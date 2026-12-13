@@ -889,6 +889,35 @@ extern "C" __global__ void __cluster_dims__(1, 3, 1) __launch_bounds__(128) hc_m
 
 // ── wide verify rows (33..=64/96 rows in ONE single FP8 pass) ─────────────
 extern "C" __global__ void __cluster_dims__(1, HCM_DN_CL, 1)
+__launch_bounds__(32 * HCM_DN_WM * HCM_DN_WK) hc_mma_down_fp8_m64(
+    const float* __restrict__ normed,
+    const uint8_t* __restrict__ down_fp8,
+    const uint16_t* __restrict__ down_s,
+    const __nv_bfloat16* __restrict__ inject_w,
+    float* __restrict__ low_out,
+    float* __restrict__ inj_out,
+    const unsigned hidden_size, const unsigned hc, const unsigned rank, const unsigned T
+) {
+    atlas_pdl_enter();
+    __shared__ float s_red[HCM_DN_WM * 16u * HCM_MAX_T];
+    __shared__ float s_wk[(HCM_DN_WK > 1 ? HCM_DN_WK - 1 : 1) * HCM_DN_WM * 16u * HCM_MAX_T];
+    const unsigned K = hc * hidden_size;
+    const unsigned g0 = blockIdx.z * HCM_MAX_T;
+    const unsigned Tg = min(HCM_MAX_T, T - g0);
+    normed += (size_t)g0 * K;
+    low_out += (size_t)g0 * rank;
+    if (inj_out != nullptr) inj_out += (size_t)g0 * hc;
+#define HCM8_DOWN_M(NT_) hcm8_down<NT_>(normed, down_fp8, down_s, inject_w, low_out, inj_out, K, hc, rank, Tg, s_red, s_wk)
+    switch ((Tg + 7u) / 8u) {
+    case 1: HCM8_DOWN_M(1); break;
+    case 2: HCM8_DOWN_M(2); break;
+    case 3: HCM8_DOWN_M(3); break;
+    default: HCM8_DOWN_M(4); break;
+    }
+#undef HCM8_DOWN_M
+}
+
+extern "C" __global__ void __cluster_dims__(1, HCM_DN_CL, 1)
 __launch_bounds__(32 * HCM_ROWS_WM * HCM_DN_WK) hc_mma_down_fp8_rows(
     const float* __restrict__ normed,
     const uint8_t* __restrict__ down_fp8,
@@ -1347,6 +1376,35 @@ __launch_bounds__(32 * HCM_DN_WM * HCM_DN_WK) hc_mma_down_fp4(
     default: HCM4_DOWN(4); break;
     }
 #undef HCM4_DOWN
+}
+
+extern "C" __global__ void __cluster_dims__(1, HCM_DN_CL, 1)
+__launch_bounds__(32 * HCM_DN_WM * HCM_DN_WK) hc_mma_down_fp4_m64(
+    const float* __restrict__ normed,
+    const uint8_t* __restrict__ down_fp4,
+    const uint16_t* __restrict__ down_s,
+    const __nv_bfloat16* __restrict__ inject_w,
+    float* __restrict__ low_out,
+    float* __restrict__ inj_out,
+    const unsigned hidden_size, const unsigned hc, const unsigned rank, const unsigned T
+) {
+    atlas_pdl_enter();
+    __shared__ float s_red[HCM_DN_WM * 16u * HCM_MAX_T];
+    __shared__ float s_wk[(HCM_DN_WK > 1 ? HCM_DN_WK - 1 : 1) * HCM_DN_WM * 16u * HCM_MAX_T];
+    const unsigned K = hc * hidden_size;
+    const unsigned g0 = blockIdx.z * HCM_MAX_T;
+    const unsigned Tg = min(HCM_MAX_T, T - g0);
+    normed += (size_t)g0 * K;
+    low_out += (size_t)g0 * rank;
+    if (inj_out != nullptr) inj_out += (size_t)g0 * hc;
+#define HCM4_DOWN_M(NT_) hcm4_down<NT_>(normed, down_fp4, down_s, inject_w, low_out, inj_out, K, hc, rank, Tg, s_red, s_wk)
+    switch ((Tg + 7u) / 8u) {
+    case 1: HCM4_DOWN_M(1); break;
+    case 2: HCM4_DOWN_M(2); break;
+    case 3: HCM4_DOWN_M(3); break;
+    default: HCM4_DOWN_M(4); break;
+    }
+#undef HCM4_DOWN_M
 }
 
 extern "C" __global__ void __cluster_dims__(1, HCM_DN_CL, 1)
