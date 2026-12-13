@@ -154,6 +154,36 @@ pub(super) fn hc_pre_gemm(
         fold.is_none() || fast.is_some(),
         "hc_pre_gemm: a folded hc_post needs the fast prefill arm"
     );
+
+    // ATLAS_QWEN4EXP_PREFILL_W8A8: a layer armed this collapse to write `y`'s
+    // MXFP8 image too, which the fused up+mix or cluster MXFP8 kernel does in
+    // its epilogue. Taken either way, so a target never outlives the collapse.
+    let raw_mx = super::qwen4exp_w8a8::take_target(num_tokens, hidden_size);
+    let mx_full = raw_mx
+        .map(|t| Ok::<_, anyhow::Error>((t.slab(0)?, t.inner_pad())))
+        .transpose()?;
+    if super::qwen4exp_hc_cluster_mx::try_launch(
+        gpu,
+        streams,
+        w,
+        y_out,
+        inj_out,
+        num_tokens,
+        hidden_size,
+        hc_mult,
+        norm_eps,
+        inject,
+        fold,
+        mx_full,
+        stream,
+    )? {
+        crate::layers::qwen4exp_sp_pipe::slab_done(num_tokens as usize, stream)?;
+        if raw_mx.is_some() {
+            super::qwen4exp_w8a8::mark_produced();
+        }
+        return Ok(());
+    }
+
     // The fast arm's fused up+mix reads the `[hc_dim, rank]` copy too. Once
     // per call, not once per slab -- `up_wt` does not depend on `t0`.
     // Wave 2E MXFP8/FP8 prefill reads load-time quantized `up_t_fp8` directly.
@@ -170,11 +200,7 @@ pub(super) fn hc_pre_gemm(
             .launch(stream)?;
     }
 
-    // ATLAS_QWEN4EXP_PREFILL_W8A8: a layer armed this collapse to write `y`'s
-    // MXFP8 image too, which the fused up+mix does in its epilogue. Taken
-    // either way, so a target never outlives the collapse it was armed for.
-    let mx = super::qwen4exp_w8a8::take_target(num_tokens, hidden_size)
-        .filter(|_| fast.as_ref().is_some_and(|k| k.emits_mx()));
+    let mx = raw_mx.filter(|_| fast.as_ref().is_some_and(|k| k.emits_mx()));
 
     let hw_elem = if qwen4exp_prefill_hc::bf16_hw_active() {
         2

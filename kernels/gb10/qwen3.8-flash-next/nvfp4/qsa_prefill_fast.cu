@@ -183,12 +183,42 @@ __device__ __forceinline__ unsigned long long qsr_rank_key(float s, unsigned int
     return ((unsigned long long)qsr_desc_u32(s) << 32) | (unsigned long long)idx;
 }
 
+__device__ __forceinline__ unsigned long long qsr_shfl_xor_u64(unsigned long long v, unsigned int mask_lane) {
+    const unsigned int lo = __shfl_xor_sync(0xffffffffu, (unsigned int)v, mask_lane);
+    const unsigned int hi = __shfl_xor_sync(0xffffffffu, (unsigned int)(v >> 32), mask_lane);
+    return ((unsigned long long)hi << 32) | (unsigned long long)lo;
+}
+
+__device__ __forceinline__ void qsr_warp_bitonic_stage(
+    unsigned long long& v, unsigned int t, unsigned int k, unsigned int j_start
+) {
+    const bool up = ((t & k) == 0u);
+    #pragma unroll
+    for (unsigned int j = j_start; j > 0u; j >>= 1) {
+        const unsigned long long partner = qsr_shfl_xor_u64(v, j);
+        const bool is_hi = ((t & j) != 0u);
+        const bool want_max = (up == is_hi);
+        v = want_max ? ((v > partner) ? v : partner) : ((v < partner) ? v : partner);
+    }
+}
+
 __device__ __forceinline__ void qsr_bitonic_sort_512(unsigned long long* arr, unsigned int t) {
-    for (unsigned int k = 2u; k <= QSR_K; k <<= 1) {
-        for (unsigned int j = k >> 1; j > 0u; j >>= 1) {
+    // Stages k = 2, 4, 8, 16, 32 are purely intra-warp (0 __syncthreads).
+    unsigned long long v = arr[t];
+    qsr_warp_bitonic_stage(v, t, 2u, 1u);
+    qsr_warp_bitonic_stage(v, t, 4u, 2u);
+    qsr_warp_bitonic_stage(v, t, 8u, 4u);
+    qsr_warp_bitonic_stage(v, t, 16u, 8u);
+    qsr_warp_bitonic_stage(v, t, 32u, 16u);
+    arr[t] = v;
+    __syncthreads();
+
+    // Stages k = 64, 128, 256, 512: cross-warp in SMEM (j >= 32), then intra-warp in registers.
+    for (unsigned int k = 64u; k <= QSR_K; k <<= 1) {
+        const bool up = ((t & k) == 0u);
+        for (unsigned int j = k >> 1; j >= 32u; j >>= 1) {
             const unsigned int ixj = t ^ j;
             if (ixj > t) {
-                const bool up = ((t & k) == 0u);
                 const unsigned long long a = arr[t];
                 const unsigned long long b = arr[ixj];
                 if ((a > b) == up) {
@@ -198,7 +228,27 @@ __device__ __forceinline__ void qsr_bitonic_sort_512(unsigned long long* arr, un
             }
             __syncthreads();
         }
+        unsigned long long w = arr[t];
+        qsr_warp_bitonic_stage(w, t, k, 16u);
+        arr[t] = w;
+        __syncthreads();
     }
+}
+
+__device__ __forceinline__ void qsr_bitonic_merge_512_asc(unsigned long long* arr, unsigned int t) {
+    for (unsigned int j = QSR_K >> 1; j >= 32u; j >>= 1) {
+        const unsigned int ixj = t ^ j;
+        if (ixj > t) {
+            const unsigned long long x = arr[t];
+            const unsigned long long y = arr[ixj];
+            if (x > y) { arr[t] = y; arr[ixj] = x; }
+        }
+        __syncthreads();
+    }
+    unsigned long long w = arr[t];
+    qsr_warp_bitonic_stage(w, t, QSR_K, 16u);
+    arr[t] = w;
+    __syncthreads();
 }
 
 // Grid: (rows, 1, 1), Block: (512, 1, 1). topk <= 512.
@@ -239,37 +289,42 @@ qsa_topk_rows_radix(
             __syncthreads();
             pool[t] = (a < b) ? a : b;
             __syncthreads();
-            for (unsigned int j2 = QSR_K >> 1; j2 > 0u; j2 >>= 1) {
-                const unsigned int ixj = t ^ j2;
-                if (ixj > t) {
-                    const unsigned long long x = pool[t];
-                    const unsigned long long y = pool[ixj];
-                    if (x > y) { pool[t] = y; pool[ixj] = x; }
-                }
-                __syncthreads();
-            }
+            qsr_bitonic_merge_512_asc(pool, t);
         }
         if (t < topk) lists[(size_t)r * topk + t] = (int)(unsigned int)(pool[t] & 0xFFFFFFFFull);
         return;
     }
 
-    // Pass 1: 11-bit MSB histogram of descending rank key (bin 0 = largest score).
+    // Pass 1: 11-bit MSB histogram of descending rank key (bin 0 = largest score),
+    // using warp-aggregated SMEM atomics (__match_any_sync) to eliminate bank contention.
     #pragma unroll
     for (unsigned int i = 0; i < QSR_BINS / 512u; ++i) hist[t + i * 512u] = 0u;
+    if (t == 0u) { s_tbin = QSR_BINS; s_tcount = 0u; s_n_strict = 0u; s_n_tie = 0u; }
     __syncthreads();
+
+    const unsigned int lane = t & 31u;
+    const unsigned int warp = t >> 5;
+    const unsigned int lt_mask = (1u << lane) - 1u;
+    auto add_bin = [&](unsigned int bin) {
+        const unsigned int active = __activemask();
+        const unsigned int mask = __match_any_sync(active, bin);
+        if (lane == (unsigned int)(__ffs(mask) - 1)) {
+            atomicAdd(&hist[bin], (unsigned int)__popc(mask));
+        }
+    };
 
     const bool aligned4 = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
     const unsigned int n4 = aligned4 ? (complete >> 2) : 0u;
     const float4* row4 = reinterpret_cast<const float4*>(row);
     for (unsigned int q = t; q < n4; q += 512u) {
         const float4 f = row4[q];
-        atomicAdd(&hist[qsr_desc_u32(f.x) >> 21], 1u);
-        atomicAdd(&hist[qsr_desc_u32(f.y) >> 21], 1u);
-        atomicAdd(&hist[qsr_desc_u32(f.z) >> 21], 1u);
-        atomicAdd(&hist[qsr_desc_u32(f.w) >> 21], 1u);
+        add_bin(qsr_desc_u32(f.x) >> 21);
+        add_bin(qsr_desc_u32(f.y) >> 21);
+        add_bin(qsr_desc_u32(f.z) >> 21);
+        add_bin(qsr_desc_u32(f.w) >> 21);
     }
     for (unsigned int j = (n4 << 2) + t; j < complete; j += 512u) {
-        atomicAdd(&hist[qsr_desc_u32(row[j]) >> 21], 1u);
+        add_bin(qsr_desc_u32(row[j]) >> 21);
     }
     __syncthreads();
 
@@ -277,8 +332,6 @@ qsa_topk_rows_radix(
     const unsigned int b0 = t << 2;
     const unsigned int c0 = hist[b0], c1 = hist[b0 + 1u], c2 = hist[b0 + 2u], c3 = hist[b0 + 3u];
     const unsigned int sum4 = c0 + c1 + c2 + c3;
-    const unsigned int lane = t & 31u;
-    const unsigned int warp = t >> 5;
     unsigned int wscan = sum4;
     #pragma unroll
     for (unsigned int off = 1u; off < 32u; off <<= 1) {
@@ -298,9 +351,6 @@ qsa_topk_rows_radix(
     }
     __syncthreads();
     const unsigned int block_base = (warp > 0u ? warp_sums[warp - 1u] : 0u) + (wscan - sum4);
-
-    if (t == 0u) { s_tbin = QSR_BINS; s_tcount = 0u; s_n_strict = 0u; s_n_tie = 0u; }
-    __syncthreads();
 
     // Exactly one bin satisfies prefix < topk <= prefix + count.
     unsigned int p = block_base;
@@ -331,47 +381,63 @@ qsa_topk_rows_radix(
             __syncthreads();
             pool[t] = (a < b) ? a : b;
             __syncthreads();
-            for (unsigned int j2 = QSR_K >> 1; j2 > 0u; j2 >>= 1) {
-                const unsigned int ixj = t ^ j2;
-                if (ixj > t) {
-                    const unsigned long long x = pool[t];
-                    const unsigned long long y = pool[ixj];
-                    if (x > y) { pool[t] = y; pool[ixj] = x; }
-                }
-                __syncthreads();
-            }
+            qsr_bitonic_merge_512_asc(pool, t);
         }
         if (t < topk) lists[(size_t)r * topk + t] = (int)(unsigned int)(pool[t] & 0xFFFFFFFFull);
         return;
     }
 
     // Pass 2: collect all elements with bin < tbin into pool[0..n_strict)
-    // and bin == tbin into pool[512..512+n_tie).
+    // and bin == tbin into pool[512..512+n_tie) via warp-ballot compaction.
     pool[t] = 0xFFFFFFFFFFFFFFFFull;
     pool[QSR_K + t] = 0xFFFFFFFFFFFFFFFFull;
     __syncthreads();
 
-    auto collect = [&](float s, unsigned int idx) {
-        const unsigned int d = qsr_desc_u32(s);
+    auto collect_warp = [&](float s, unsigned int idx, bool valid) {
+        const unsigned int d = valid ? qsr_desc_u32(s) : 0xFFFFFFFFu;
         const unsigned int bin = d >> 21;
-        if (bin < tbin) {
-            const unsigned int pos = atomicAdd(&s_n_strict, 1u);
-            if (pos < QSR_K) pool[pos] = ((unsigned long long)d << 32) | (unsigned long long)idx;
-        } else if (bin == tbin) {
-            const unsigned int pos = atomicAdd(&s_n_tie, 1u);
-            if (pos < QSR_K) pool[QSR_K + pos] = ((unsigned long long)d << 32) | (unsigned long long)idx;
+        const bool is_strict = valid && (bin < tbin);
+        const bool is_tie = valid && (bin == tbin);
+        const unsigned int smask = __ballot_sync(0xffffffffu, is_strict);
+        if (smask) {
+            const unsigned int leader = (unsigned int)(__ffs(smask) - 1);
+            unsigned int base = 0u;
+            if (lane == leader) base = atomicAdd(&s_n_strict, (unsigned int)__popc(smask));
+            base = __shfl_sync(0xffffffffu, base, leader);
+            if (is_strict) {
+                const unsigned int pos = base + (unsigned int)__popc(smask & lt_mask);
+                if (pos < QSR_K) pool[pos] = ((unsigned long long)d << 32) | (unsigned long long)idx;
+            }
+        }
+        const unsigned int tmask = __ballot_sync(0xffffffffu, is_tie);
+        if (tmask) {
+            const unsigned int leader = (unsigned int)(__ffs(tmask) - 1);
+            unsigned int base = 0u;
+            if (lane == leader) base = atomicAdd(&s_n_tie, (unsigned int)__popc(tmask));
+            base = __shfl_sync(0xffffffffu, base, leader);
+            if (is_tie) {
+                const unsigned int pos = base + (unsigned int)__popc(tmask & lt_mask);
+                if (pos < QSR_K) pool[QSR_K + pos] = ((unsigned long long)d << 32) | (unsigned long long)idx;
+            }
         }
     };
-    for (unsigned int q = t; q < n4; q += 512u) {
-        const float4 f = row4[q];
+    const unsigned int n4_pad = (n4 + 511u) & ~511u;
+    for (unsigned int q = t; q < n4_pad; q += 512u) {
+        const bool ok = (q < n4);
+        const float4 f = ok ? row4[q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         const unsigned int j0 = q << 2;
-        collect(f.x, j0);
-        collect(f.y, j0 + 1u);
-        collect(f.z, j0 + 2u);
-        collect(f.w, j0 + 3u);
+        collect_warp(f.x, j0, ok);
+        collect_warp(f.y, j0 + 1u, ok);
+        collect_warp(f.z, j0 + 2u, ok);
+        collect_warp(f.w, j0 + 3u, ok);
     }
-    for (unsigned int j = (n4 << 2) + t; j < complete; j += 512u) {
-        collect(row[j], j);
+    const unsigned int tail_base = n4 << 2;
+    const unsigned int tail_n = complete - tail_base;
+    const unsigned int tail_pad = (tail_n + 511u) & ~511u;
+    for (unsigned int off = t; off < tail_pad; off += 512u) {
+        const bool ok = (off < tail_n);
+        const unsigned int j = tail_base + off;
+        collect_warp(ok ? row[j] : 0.0f, j, ok);
     }
     __syncthreads();
 

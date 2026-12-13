@@ -34,6 +34,9 @@ use crate::layers::qwen3_attention::{
 };
 use crate::weight_map::{dense, dense_keep_f32};
 
+#[path = "hc_cluster_prep.rs"]
+mod cluster_prep;
+
 /// Flips every `input_mix_weight_up` from the checkpoint's `[hc*H, rank]` to
 /// the `[rank, hc*H]` the collapse kernels read.
 ///
@@ -75,6 +78,7 @@ pub(super) struct UpTranspose<'a> {
     mx_down_cache: HashMap<u64, MxW8a8>,
     mx_up_cache: HashMap<u64, (DevicePtr, DevicePtr)>,
     mx_down_pinned: bool,
+    cluster_prep: cluster_prep::HcClusterPrep,
 }
 
 impl<'a> UpTranspose<'a> {
@@ -159,6 +163,7 @@ impl<'a> UpTranspose<'a> {
             mx_down_cache: HashMap::new(),
             mx_up_cache: HashMap::new(),
             mx_down_pinned: false,
+            cluster_prep: cluster_prep::HcClusterPrep::new(gpu, config.hc_mult, hidden, cols),
         })
     }
 
@@ -388,6 +393,7 @@ fn load_site(
     };
     let up_w = g("input_mix_weight_up")?;
     let prefill_up_t = tr.quantize_prefill_up_t(up_w)?;
+    let cluster_up = tr.cluster_prep.prep_up(tr.gpu, up_w)?;
     tr.apply(up_w)
         .with_context(|| format!("qwen4_exp mHC: transposing {prefix}.input_mix_weight_up"))?;
     // `hc_norm` feeds kernels declared `const float*`: keep an F32 checkpoint
@@ -397,12 +403,20 @@ fn load_site(
         .map(|d| d.weight)
         .with_context(|| format!("qwen4_exp mHC: {prefix}.hc_norm.weight"))?;
     let down_w = g("input_mix_weight_down")?;
+    let inject_w = if with_inject {
+        g("block_inject_weight")?
+    } else {
+        DevicePtr::NULL
+    };
     let fp8 = tr.quantize_site_fp8(down_w, up_w)?;
+    let cluster_folded = tr.cluster_prep.prep_folded(tr.gpu, down_w, inject_w, norm_w)?;
     let prefill_mx = match (prefill_up_t, tr.quantize_prefill_down_mx(down_w)?) {
         (Some((up_t_fp8, up_t_scale)), Some(down)) => Some(HcPrefillMx {
             down,
             up_t_fp8,
             up_t_scale,
+            cluster_folded,
+            cluster_up,
         }),
         _ => None,
     };
@@ -410,11 +424,7 @@ fn load_site(
         norm_w,
         down_w,
         up_w,
-        inject_w: if with_inject {
-            g("block_inject_weight")?
-        } else {
-            DevicePtr::NULL
-        },
+        inject_w,
         rank,
         fp8,
         prefill_mx,

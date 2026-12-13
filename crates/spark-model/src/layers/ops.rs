@@ -284,6 +284,8 @@ mod qwen4exp_moe_rows;
 mod qwen4exp_moe_tc3;
 #[path = "ops/qwen4exp_prefill.rs"]
 pub mod qwen4exp_prefill;
+#[path = "ops/qwen4exp_hc_cluster_mx.rs"]
+pub mod qwen4exp_hc_cluster_mx;
 #[path = "ops/qwen4exp_prefill_hc.rs"]
 pub mod qwen4exp_prefill_hc;
 #[path = "ops/qwen4exp_prefill_seam.rs"]

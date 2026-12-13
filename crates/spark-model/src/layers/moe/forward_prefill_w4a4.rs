@@ -75,6 +75,16 @@ pub(crate) fn slot_fp4_requested() -> bool {
     })
 }
 
+/// `ATLAS_QWEN4EXP_PREFILL_W4A4_WL`: compacted 1D worklist dispatch for W4A4
+/// gate_up and down_fp4 (eliminates empty CTAs and hot-expert tail stall;
+/// bit-identical). Default ON; set `=0` to fall back to the 3D strided grid.
+fn worklist_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("ATLAS_QWEN4EXP_PREFILL_W4A4_WL").as_deref() != Ok("0")
+    })
+}
+
 /// Byte offset of the UE8M0 scale plane inside `expert_down_out` when
 /// `moe_w4a4_down_fp4` packs `[rows, h]` into `[rows, h/2]` + `[rows, h/16]`.
 pub(super) fn slot_fp4_scale_offset(rows: u32, h: u32) -> usize {
@@ -263,28 +273,78 @@ impl MoeLayer {
             .arg_f32(s.g1)
             .arg_u32(groups)
             .launch(stream)?;
-        // The kernels stride over row tiles, so any grid computes every row.
+        let wl_off = scales_at(scales_at(a_bytes) + a_bytes / 8);
+        let max_m_tiles = (rows / W4_BM + num_experts).max(1);
+        let (gu_nt, dn_nt) = (inter / W4_GU_COLS, h / W4_DN_COLS);
+        let wl_max = max_m_tiles * gu_nt.max(dn_nt);
+        let wl_fit = worklist_requested()
+            && self.moe_build_tile_worklist_k.0 != 0
+            && gu_nt <= 64
+            && dn_nt <= 64
+            && sizes.expert_up_out >= wl_off + 256 + wl_max as usize * 8;
+        let (wl_tot, wl_buf) = (a4.offset(wl_off), a4.offset(wl_off + 256));
+        let k_gu_wl = if wl_fit {
+            kernel("moe_w4a4_gate_up_silu_wl")
+        } else {
+            KernelHandle(0)
+        };
         let grid_m = rows_per_expert_grid.div_ceil(W4_BM).max(1);
-        KernelLaunch::new(gpu, k_gu)
-            .grid([inter / W4_GU_COLS, grid_m, num_experts])
-            .block([256, 1, 1])
-            .arg_ptr(a4)
-            .arg_ptr(a4s)
-            .arg_ptr(s.gate.packed_ptrs)
-            .arg_ptr(s.gate.scale_ptrs)
-            .arg_ptr(s.gate.scale2_vals)
-            .arg_ptr(s.up.packed_ptrs)
-            .arg_ptr(s.up.scale_ptrs)
-            .arg_ptr(s.up.scale2_vals)
-            .arg_ptr(s.a2_gscale)
-            .arg_ptr(act)
-            .arg_ptr(acts)
-            .arg_ptr(expert_offsets)
-            .arg_ptr(sorted_token_ids)
-            .arg_u32(num_experts)
-            .arg_u32(inter)
-            .arg_u32(h)
-            .launch(stream)?;
+        if k_gu_wl.0 != 0 {
+            ops::moe_build_tile_worklist(
+                gpu,
+                self.moe_build_tile_worklist_k,
+                expert_offsets,
+                s.gate.packed_ptrs,
+                wl_buf,
+                wl_tot,
+                num_experts,
+                gu_nt,
+                W4_BM,
+                stream,
+            )?;
+            KernelLaunch::new(gpu, k_gu_wl)
+                .grid([(max_m_tiles * gu_nt).min(65535), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(a4)
+                .arg_ptr(a4s)
+                .arg_ptr(s.gate.packed_ptrs)
+                .arg_ptr(s.gate.scale_ptrs)
+                .arg_ptr(s.gate.scale2_vals)
+                .arg_ptr(s.up.packed_ptrs)
+                .arg_ptr(s.up.scale_ptrs)
+                .arg_ptr(s.up.scale2_vals)
+                .arg_ptr(s.a2_gscale)
+                .arg_ptr(act)
+                .arg_ptr(acts)
+                .arg_ptr(expert_offsets)
+                .arg_ptr(sorted_token_ids)
+                .arg_ptr(wl_buf)
+                .arg_ptr(wl_tot)
+                .arg_u32(inter)
+                .arg_u32(h)
+                .launch(stream)?;
+        } else {
+            KernelLaunch::new(gpu, k_gu)
+                .grid([gu_nt, grid_m, num_experts])
+                .block([256, 1, 1])
+                .arg_ptr(a4)
+                .arg_ptr(a4s)
+                .arg_ptr(s.gate.packed_ptrs)
+                .arg_ptr(s.gate.scale_ptrs)
+                .arg_ptr(s.gate.scale2_vals)
+                .arg_ptr(s.up.packed_ptrs)
+                .arg_ptr(s.up.scale_ptrs)
+                .arg_ptr(s.up.scale2_vals)
+                .arg_ptr(s.a2_gscale)
+                .arg_ptr(act)
+                .arg_ptr(acts)
+                .arg_ptr(expert_offsets)
+                .arg_ptr(sorted_token_ids)
+                .arg_u32(num_experts)
+                .arg_u32(inter)
+                .arg_u32(h)
+                .launch(stream)?;
+        }
         let k_scatter = kernel("moe_w4a4_down_scatter");
         let k_init_sh = kernel("moe_w4a4_init_shared_out");
         if direct_scatter_requested()
@@ -308,7 +368,7 @@ impl MoeLayer {
                 gpu.memset_async(moe_out, 0, n as usize * h as usize * 2, stream)?;
             }
             KernelLaunch::new(gpu, k_scatter)
-                .grid([h / W4_DN_COLS, grid_m, num_experts])
+                .grid([dn_nt, grid_m, num_experts])
                 .block([256, 1, 1])
                 .arg_ptr(act)
                 .arg_ptr(acts)
@@ -330,24 +390,60 @@ impl MoeLayer {
         if scatter.is_some_and(|sc| sc.has_shared && !sc.topk_ids.is_null())
             && slot_fp4_eligible(true, rows, h, ctx)
         {
-            let k_dn_fp4 = kernel("moe_w4a4_down_fp4");
+            let k_dn_wl = if wl_fit {
+                kernel("moe_w4a4_down_fp4_wl")
+            } else {
+                KernelHandle(0)
+            };
             let slot_q = ctx.buffers.expert_down_out();
             let slot_s = slot_q.offset(slot_fp4_scale_offset(rows, h));
-            KernelLaunch::new(gpu, k_dn_fp4)
-                .grid([h / W4_DN_COLS, grid_m, num_experts])
-                .block([256, 1, 1])
-                .arg_ptr(act)
-                .arg_ptr(acts)
-                .arg_ptr(s.down.packed_ptrs)
-                .arg_ptr(s.down.scale_ptrs)
-                .arg_ptr(s.down.scale2_vals)
-                .arg_ptr(slot_q)
-                .arg_ptr(slot_s)
-                .arg_ptr(expert_offsets)
-                .arg_u32(num_experts)
-                .arg_u32(h)
-                .arg_u32(inter)
-                .launch(stream)?;
+            if k_dn_wl.0 != 0 {
+                ops::moe_build_tile_worklist(
+                    gpu,
+                    self.moe_build_tile_worklist_k,
+                    expert_offsets,
+                    s.down.packed_ptrs,
+                    wl_buf,
+                    wl_tot,
+                    num_experts,
+                    dn_nt,
+                    W4_BM,
+                    stream,
+                )?;
+                KernelLaunch::new(gpu, k_dn_wl)
+                    .grid([(max_m_tiles * dn_nt).min(65535), 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(act)
+                    .arg_ptr(acts)
+                    .arg_ptr(s.down.packed_ptrs)
+                    .arg_ptr(s.down.scale_ptrs)
+                    .arg_ptr(s.down.scale2_vals)
+                    .arg_ptr(slot_q)
+                    .arg_ptr(slot_s)
+                    .arg_ptr(expert_offsets)
+                    .arg_ptr(wl_buf)
+                    .arg_ptr(wl_tot)
+                    .arg_u32(h)
+                    .arg_u32(inter)
+                    .launch(stream)?;
+            } else {
+                let k_dn_fp4 = kernel("moe_w4a4_down_fp4");
+                KernelLaunch::new(gpu, k_dn_fp4)
+                    .grid([dn_nt, grid_m, num_experts])
+                    .block([256, 1, 1])
+                    .arg_ptr(act)
+                    .arg_ptr(acts)
+                    .arg_ptr(s.down.packed_ptrs)
+                    .arg_ptr(s.down.scale_ptrs)
+                    .arg_ptr(s.down.scale2_vals)
+                    .arg_ptr(slot_q)
+                    .arg_ptr(slot_s)
+                    .arg_ptr(expert_offsets)
+                    .arg_u32(num_experts)
+                    .arg_u32(h)
+                    .arg_u32(inter)
+                    .launch(stream)?;
+            }
             return Ok((true, false));
         }
         KernelLaunch::new(gpu, k_dn)

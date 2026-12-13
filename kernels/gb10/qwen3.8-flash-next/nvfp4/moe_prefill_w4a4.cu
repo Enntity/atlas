@@ -482,3 +482,162 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_down_scatter(
         }
     }
 }
+
+// ── 4. Compacted worklist wrappers (bit-identical to 2 & 3a-fp4, zero empty CTAs / tail stall) ──
+// Worklist contract: built by `moe_build_tile_worklist(..., m_tile = W4_BM, n_tiles = N / tile)`.
+// Each item is `(word0 = expert, word1 = (m_tile << 6) | n_tile)` ordered `(expert, m_tile, n_tile)`
+// so consecutive CTAs reuse both the 128 activation rows and the expert weights in L2.
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_gate_up_silu_wl(
+    const unsigned char* __restrict__ A, const unsigned char* __restrict__ As,
+    const unsigned long long* __restrict__ gate_packed_ptrs,
+    const unsigned long long* __restrict__ gate_scale_ptrs,
+    const float* __restrict__ gate_alpha,
+    const unsigned long long* __restrict__ up_packed_ptrs,
+    const unsigned long long* __restrict__ up_scale_ptrs,
+    const float* __restrict__ up_alpha,
+    const float* __restrict__ act_gscale,
+    unsigned char* __restrict__ act, unsigned char* __restrict__ act_scale,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_token_ids,
+    const unsigned int* __restrict__ worklist,
+    const int* __restrict__ total_tiles,
+    const unsigned int N,
+    const unsigned int K
+) {
+    __shared__ __align__(16) W4Smem sm;
+    const int tot = total_tiles[0];
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned int q = lane >> 2, c = lane & 3u, wm = warp & 1u, wn = warp >> 1;
+    for (int w = (int)blockIdx.x; w < tot; w += (int)gridDim.x) {
+        const unsigned int e = worklist[(size_t)w * 2u];
+        const unsigned int pack = worklist[(size_t)w * 2u + 1u];
+        const unsigned int m0 = (pack >> 6) * W4_BM;
+        const unsigned int n0 = (pack & 63u) * 64u;
+        const int m_start = expert_offsets[e], M = expert_offsets[e + 1] - m_start;
+        const unsigned char* Bg = (const unsigned char*)gate_packed_ptrs[e];
+        const unsigned char* Bu = (const unsigned char*)up_packed_ptrs[e];
+        if ((int)m0 >= M || Bg == nullptr || Bu == nullptr) continue;
+        const unsigned char* Sg = (const unsigned char*)gate_scale_ptrs[e];
+        const unsigned char* Su = (const unsigned char*)up_scale_ptrs[e];
+        const float ag = gate_alpha[e], au = up_alpha[e], g2 = act_gscale[e];
+        const unsigned int rows_left = (unsigned int)M - m0;
+        w4_rows(sm, sorted_token_ids, (unsigned int)m_start + m0, rows_left);
+        float acc[16][4];
+        w4_tile(sm, acc, A, As, K, rows_left, Bg, Sg, n0, Bu, Su, n0);
+        const unsigned int grp = (n0 + 16u * wn) / 16u;
+        #pragma unroll
+        for (unsigned int mt = 0; mt < 4u; ++mt) {
+            #pragma unroll
+            for (unsigned int h = 0; h < 2u; ++h) {
+                float v[4];
+                float amax = 0.0f;
+                #pragma unroll
+                for (unsigned int j = 0; j < 2u; ++j) {
+                    #pragma unroll
+                    for (unsigned int t = 0; t < 2u; ++t) {
+                        const float gv = w4_bf16(__fmul_rn(acc[mt * 4u + j][2u * h + t], ag));
+                        const float uv = w4_bf16(__fmul_rn(acc[mt * 4u + j + 2u][2u * h + t], au));
+                        v[2u * j + t] = w4_silu_mul(gv, uv);
+                        amax = fmaxf(amax, fabsf(v[2u * j + t]));
+                    }
+                }
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                Nvfp4qGrid gridq;
+                const unsigned int sf = nvfp4q_block_scale(amax, g2, &gridq);
+                const unsigned int mine = nvfp4q_pack2(v[0], v[1], gridq) | (nvfp4q_pack2(v[2], v[3], gridq) << 16);
+                const unsigned int pair = mine | (__shfl_xor_sync(0xffffffffu, mine, 1) << 8);
+                const unsigned int other = __shfl_xor_sync(0xffffffffu, pair, 2);
+                const unsigned int lr = wm * 64u + mt * 16u + q + 8u * h;
+                if (c == 0u && lr < rows_left) {
+                    const size_t row = (size_t)m_start + m0 + lr;
+                    const unsigned int lo = (pair & 0xFFFFu) | (other << 16);
+                    const unsigned int hi = (pair >> 16) | (other & 0xFFFF0000u);
+                    *reinterpret_cast<uint2*>(act + row * (N / 2u) + grp * 8u) = make_uint2(lo, hi);
+                    act_scale[row * (N / 16u) + grp] = (unsigned char)sf;
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_down_fp4_wl(
+    const unsigned char* __restrict__ act, const unsigned char* __restrict__ act_scale,
+    const unsigned long long* __restrict__ packed_ptrs,
+    const unsigned long long* __restrict__ scale_ptrs,
+    const float* __restrict__ alpha,
+    unsigned char* __restrict__ slot_q,
+    unsigned char* __restrict__ slot_s,
+    const int* __restrict__ expert_offsets,
+    const unsigned int* __restrict__ worklist,
+    const int* __restrict__ total_tiles,
+    const unsigned int N,
+    const unsigned int K
+) {
+    __shared__ __align__(16) W4Smem sm;
+    const int tot = total_tiles[0];
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned int q = lane >> 2, c = lane & 3u, wm = warp & 1u, wn = warp >> 1;
+    const size_t q_stride = N >> 1;
+    const size_t s_stride = N >> 4;
+    for (int w = (int)blockIdx.x; w < tot; w += (int)gridDim.x) {
+        const unsigned int e = worklist[(size_t)w * 2u];
+        const unsigned int pack = worklist[(size_t)w * 2u + 1u];
+        const unsigned int m0 = (pack >> 6) * W4_BM;
+        const unsigned int n0 = (pack & 63u) * 128u;
+        const int m_start = expert_offsets[e], M = expert_offsets[e + 1] - m_start;
+        const unsigned char* B = (const unsigned char*)packed_ptrs[e];
+        if ((int)m0 >= M || B == nullptr) continue;
+        const unsigned char* S = (const unsigned char*)scale_ptrs[e];
+        const float a = alpha[e];
+        const unsigned int grp0 = (n0 + 16u * wn) >> 4;
+        const unsigned int grp1 = (n0 + 64u + 16u * wn) >> 4;
+        const unsigned int rows_left = (unsigned int)M - m0;
+        w4_rows(sm, nullptr, (unsigned int)m_start + m0, rows_left);
+        float acc[16][4];
+        w4_tile(sm, acc, act, act_scale, K, rows_left, B, S, n0, B, S, n0 + 64u);
+        #pragma unroll
+        for (unsigned int mt = 0; mt < 4u; ++mt) {
+            #pragma unroll
+            for (unsigned int h = 0; h < 2u; ++h) {
+                const unsigned int lr = wm * 64u + mt * 16u + q + 8u * h;
+                const bool live = (lr < rows_left);
+                const size_t row = (size_t)m_start + m0 + lr;
+                #pragma unroll
+                for (unsigned int blk = 0; blk < 2u; ++blk) {
+                    const unsigned int jb = blk * 2u;
+                    const float v0 = __fmul_rn(acc[mt * 4u + jb + 0u][2u * h + 0u], a);
+                    const float v1 = __fmul_rn(acc[mt * 4u + jb + 0u][2u * h + 1u], a);
+                    const float v2 = __fmul_rn(acc[mt * 4u + jb + 1u][2u * h + 0u], a);
+                    const float v3 = __fmul_rn(acc[mt * 4u + jb + 1u][2u * h + 1u], a);
+                    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                    unsigned int sf = 0u;
+                    float inv_s = 0.0f;
+                    if (amax > 0.0f) {
+                        const unsigned int bits = __float_as_uint(amax * (1.0f / 6.0f));
+                        unsigned int exp_b = (bits + 0x007FFFFFu) >> 23;
+                        exp_b = min(max(exp_b, 1u), 253u);
+                        sf = exp_b;
+                        inv_s = __uint_as_float((254u - exp_b) << 23);
+                    }
+                    const unsigned int b_lo = w4_e2m1x2_pack(v0 * inv_s, v1 * inv_s);
+                    const unsigned int b_hi = w4_e2m1x2_pack(v2 * inv_s, v3 * inv_s);
+                    const unsigned int mine = b_lo | (b_hi << 16);
+                    const unsigned int pair = mine | (__shfl_xor_sync(0xffffffffu, mine, 1) << 8);
+                    const unsigned int other = __shfl_xor_sync(0xffffffffu, pair, 2);
+                    if (c == 0u && live) {
+                        const unsigned int grp = (blk == 0u) ? grp0 : grp1;
+                        const unsigned int lo = (pair & 0xFFFFu) | (other << 16);
+                        const unsigned int hi = (pair >> 16) | (other & 0xFFFF0000u);
+                        *reinterpret_cast<uint2*>(slot_q + row * q_stride + (size_t)grp * 8u) =
+                            make_uint2(lo, hi);
+                        slot_s[row * s_stride + grp] = (unsigned char)sf;
+                    }
+                }
+            }
+        }
+    }
+}

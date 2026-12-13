@@ -187,6 +187,10 @@ pub struct HcPrefillMx {
     pub up_t_fp8: DevicePtr,
     /// Per-row FP32 scales `[4*H]` for `up_t_fp8`.
     pub up_t_scale: DevicePtr,
+    /// Optional 4-CTA cluster-fused MXFP8 `(1+norm_w)*[down; inject]` buffer (`ATLAS_QWEN4EXP_PREFILL_HC_CLUSTER=1`).
+    pub cluster_folded: DevicePtr,
+    /// Optional 4-CTA cluster-fused pre-swizzled MXFP8 `up` buffer (`ATLAS_QWEN4EXP_PREFILL_HC_CLUSTER=1`).
+    pub cluster_up: DevicePtr,
 }
 
 /// Low-rank hyper-connection weights for one site (or the model-level mixer).
