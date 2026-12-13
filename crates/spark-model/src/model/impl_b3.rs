@@ -257,6 +257,14 @@ impl TransformerModel {
             comm: split_comm,
             ..ctx
         };
+        if let Some(dstate) = prop_state.as_any_mut().downcast_mut::<DflashProposerState>() {
+            dstate.dspark16_hist5 =
+                crate::layers::dflash_head::dspark16::build_dspark16_hist5_from_tokens(
+                    &seq.tokens,
+                    position,
+                    token,
+                );
+        }
         let drafts = proposer.propose(
             token,
             self.mtp_hidden_save,

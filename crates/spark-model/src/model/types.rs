@@ -339,6 +339,9 @@ pub struct TransformerModel {
     /// token's intermediate hiddens; the drafter consumes them via its `fc`
     /// projection on the next propose() call. None for non-DFlash runs.
     pub(super) dflash_hidden_save: Option<DevicePtr>,
+    /// Post-layer-last `final_hc.hc_norm` 4-stream BF16 capture buffer (`[nseq+1, kmax, 4*H]`)
+    /// for ALDRISE `Q4-DSpark-16` `fc_hc4` conditioning.
+    pub(super) dflash_hc4_save: Option<DevicePtr>,
     /// Layer indices to capture for DFlash. Empty when DFlash is disabled.
     /// Sourced from drafter's `dflash_config.target_layer_ids` at model build.
     pub(super) dflash_capture_layers: Vec<usize>,

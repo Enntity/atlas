@@ -1106,6 +1106,15 @@ impl Model for TransformerModel {
                 let dst0 = d.ctx_hidden_acc.offset(0);
                 self.gpu
                     .copy_d2d_async(src, dst0, keep * ctx_slot_bytes, stream)?;
+                if !d.ctx_hc4_acc.is_null() && d.ctx_hc4_slot_bytes > 0 {
+                    let hslot = d.ctx_hc4_slot_bytes;
+                    self.gpu.copy_d2d_async(
+                        d.ctx_hc4_acc.offset(drop_n * hslot),
+                        d.ctx_hc4_acc,
+                        keep * hslot,
+                        stream,
+                    )?;
+                }
                 d.ctx_positions.drain(..drop_n);
                 d.ctx_len = keep;
                 d.ctx_committed = 0;
@@ -1126,6 +1135,18 @@ impl Model for TransformerModel {
             let row = base.offset(t * ctx_slot_bytes);
             let dst = d.ctx_hidden_acc.offset(d.ctx_len * ctx_slot_bytes);
             self.gpu.copy_d2d_async(row, dst, ctx_slot_bytes, stream)?;
+            if let Some(hc4_base) = self.dflash_hc4_save
+                && !d.ctx_hc4_acc.is_null()
+                && d.ctx_hc4_slot_bytes > 0
+            {
+                let hslot = d.ctx_hc4_slot_bytes;
+                self.gpu.copy_d2d_async(
+                    hc4_base.offset(t * hslot),
+                    d.ctx_hc4_acc.offset(d.ctx_len * hslot),
+                    hslot,
+                    stream,
+                )?;
+            }
             d.ctx_positions.push((base_pos + t) as i32);
             d.ctx_len += 1;
         }
@@ -1207,6 +1228,15 @@ impl Model for TransformerModel {
             let dst0 = d.ctx_hidden_acc.offset(0);
             self.gpu
                 .copy_d2d_async(src, dst0, keep * ctx_slot_bytes, stream)?;
+            if !d.ctx_hc4_acc.is_null() && d.ctx_hc4_slot_bytes > 0 {
+                let hslot = d.ctx_hc4_slot_bytes;
+                self.gpu.copy_d2d_async(
+                    d.ctx_hc4_acc.offset(drop_n * hslot),
+                    d.ctx_hc4_acc,
+                    keep * hslot,
+                    stream,
+                )?;
+            }
             d.ctx_positions.drain(..drop_n);
             d.ctx_len = keep;
             d.ctx_committed = 0;
@@ -1218,6 +1248,18 @@ impl Model for TransformerModel {
         }
         let dst = d.ctx_hidden_acc.offset(d.ctx_len * ctx_slot_bytes);
         self.gpu.copy_d2d_async(base, dst, ctx_slot_bytes, stream)?;
+        if let Some(hc4_base) = self.dflash_hc4_save
+            && !d.ctx_hc4_acc.is_null()
+            && d.ctx_hc4_slot_bytes > 0
+        {
+            let hslot = d.ctx_hc4_slot_bytes;
+            self.gpu.copy_d2d_async(
+                hc4_base,
+                d.ctx_hc4_acc.offset(d.ctx_len * hslot),
+                hslot,
+                stream,
+            )?;
+        }
         // One-shot activation log so A/B runs can confirm the fix is live.
         if self.stats.once("log:dflash_serial_append") {
             tracing::info!(

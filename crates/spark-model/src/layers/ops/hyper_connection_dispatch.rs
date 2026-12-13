@@ -323,7 +323,7 @@ pub fn hc_post_pre_site(
 ) -> Result<()> {
     if let Some(w) = &site.lowrank
         && HcVariant::of(hc) == HcVariant::LowRank
-        && num_tokens <= lowrank::HC_DECODE_MAX_T
+        && num_tokens <= HC_V_ROWS_MAX
         && !scratch.is_null()
         && !w.inject_w.is_null()
     {

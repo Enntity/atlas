@@ -61,6 +61,8 @@ impl BlockDiffusionDraftHead {
     pub(super) fn precompute_ctx_kv(
         &self,
         ctx_base_ptr: DevicePtr,
+        ctx_hc4_base: DevicePtr,
+        ctx_hc4_slot_bytes: usize,
         start_slot: usize,
         new_ctx_count: usize,
         slot_positions: &[i32],
@@ -129,9 +131,14 @@ impl BlockDiffusionDraftHead {
                 stream,
             )?;
         } else {
+            let hc4_src = (self.has_dspark16_fc_hc4()
+                && !ctx_hc4_base.is_null()
+                && ctx_hc4_slot_bytes > 0)
+                .then(|| ctx_hc4_base.offset(start_slot * ctx_hc4_slot_bytes));
             self.ctx_kv_project(
                 gpu,
                 src,
+                hc4_src,
                 n,
                 h,
                 target_hidden_dim as u32,
@@ -175,6 +182,7 @@ impl BlockDiffusionDraftHead {
         &self,
         gpu: &dyn GpuBackend,
         src: DevicePtr,
+        hc4_src: Option<DevicePtr>,
         n: u32,
         h: u32,
         target_hidden_dim: u32,
@@ -210,6 +218,9 @@ impl BlockDiffusionDraftHead {
                 target_hidden_dim,
                 stream,
             )?;
+            if let Some(hc4) = hc4_src {
+                self.dspark16_add_fc_hc4_rows(gpu, hc4, fc_dst, n as usize, stream)?;
+            }
         }
         if let Some(d) = dump {
             d("fc_proj", fc_dst, n as usize * h as usize * bf16)?;

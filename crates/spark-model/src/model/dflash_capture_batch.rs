@@ -45,6 +45,26 @@ impl TransformerModel {
         {
             return Ok(());
         }
+        if let Some(hc4_dst) = self.dflash_hc4_save
+            && layer_idx + 1 == self.layers.len()
+        {
+            let kmax = self.dflash_hidden_save_rows;
+            let nseq = self.dflash_hidden_save_nseq;
+            let hc4_slot_bytes = self.config.hc_mult.max(4) * self.config.hidden_size * 2;
+            for (i, &k) in ks.iter().enumerate() {
+                let region = slots.map(|s| s[i]).unwrap_or(i);
+                anyhow::ensure!(
+                    region < nseq,
+                    "DFlash HC4 batched capture owner slot {region} exceeds capacity {nseq}"
+                );
+                let take = k.min(kmax);
+                if take > 0 {
+                    let seq_base = hc4_dst.offset(region * kmax * hc4_slot_bytes);
+                    self.capture_qwen4_hc4_rows(off[i], take, seq_base, stream)?;
+                }
+            }
+            return Ok(());
+        }
         let slot = match self
             .dflash_capture_layers
             .iter()
@@ -147,7 +167,14 @@ impl TransformerModel {
         let stream = self.gpu.default_stream();
         let preserve = dst.offset(self.dflash_hidden_save_nseq * kmax * ctx_slot_bytes);
         self.gpu
-            .copy_d2d_async(dst, preserve, n * ctx_slot_bytes, stream)
+            .copy_d2d_async(dst, preserve, n * ctx_slot_bytes, stream)?;
+        if let Some(hc4) = self.dflash_hc4_save {
+            let hc4_slot_bytes = self.config.hc_mult.max(4) * self.config.hidden_size * 2;
+            let preserve_hc4 = hc4.offset(self.dflash_hidden_save_nseq * kmax * hc4_slot_bytes);
+            self.gpu
+                .copy_d2d_async(hc4, preserve_hc4, n * hc4_slot_bytes, stream)?;
+        }
+        Ok(())
     }
 
     /// Compact a slot-addressed capture region to the C=1 front for the
@@ -189,7 +216,14 @@ impl TransformerModel {
         let stream = self.gpu.default_stream();
         let src = dst.offset(slot * kmax * ctx_slot_bytes);
         self.gpu
-            .copy_d2d_async(src, dst, n * ctx_slot_bytes, stream)
+            .copy_d2d_async(src, dst, n * ctx_slot_bytes, stream)?;
+        if let Some(hc4) = self.dflash_hc4_save {
+            let hc4_slot_bytes = self.config.hc_mult.max(4) * h * 2;
+            let src_hc4 = hc4.offset(slot * kmax * hc4_slot_bytes);
+            self.gpu
+                .copy_d2d_async(src_hc4, hc4, n * hc4_slot_bytes, stream)?;
+        }
+        Ok(())
     }
 
     /// Restore the original C=1 front after the batched commit loop packed
@@ -214,7 +248,14 @@ impl TransformerModel {
         let stream = self.gpu.default_stream();
         let preserve = dst.offset(self.dflash_hidden_save_nseq * kmax * ctx_slot_bytes);
         self.gpu
-            .copy_d2d_async(preserve, dst, n * ctx_slot_bytes, stream)
+            .copy_d2d_async(preserve, dst, n * ctx_slot_bytes, stream)?;
+        if let Some(hc4) = self.dflash_hc4_save {
+            let hc4_slot_bytes = self.config.hc_mult.max(4) * self.config.hidden_size * 2;
+            let preserve_hc4 = hc4.offset(self.dflash_hidden_save_nseq * kmax * hc4_slot_bytes);
+            self.gpu
+                .copy_d2d_async(preserve_hc4, hc4, n * hc4_slot_bytes, stream)?;
+        }
+        Ok(())
     }
 
     /// K=gamma EAGLE capture: copy the per-layer hidden of ALL `k` verify rows into
@@ -239,6 +280,12 @@ impl TransformerModel {
             && c.rank() != 0
         {
             return Ok(());
+        }
+        if let Some(hc4_dst) = self.dflash_hc4_save
+            && layer_idx + 1 == self.layers.len()
+        {
+            let kmax = self.dflash_hidden_save_rows;
+            return self.capture_qwen4_hc4_rows(0, k.min(kmax), hc4_dst, stream);
         }
         let slot = match self
             .dflash_capture_layers

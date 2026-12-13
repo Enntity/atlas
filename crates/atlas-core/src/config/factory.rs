@@ -142,6 +142,7 @@ impl ModelConfig {
             mtp_transformer_layers: 0,
             rotary_dim: 0,
             dflash_capture_layers: Vec::new(),
+            dflash_capture_hc4: false,
             dflash_ctx_window: None,
             adapter_max_rank: 0,
             // No n-gram embeddings: the trio is opt-in per checkpoint.

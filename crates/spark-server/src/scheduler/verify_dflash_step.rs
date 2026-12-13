@@ -558,7 +558,7 @@ pub(super) fn propose_after_verify(
             && !native_mtp
             && sched.levers.dflash_unified_ctx
             && _mtp_grammar_mask.is_none()
-            && copy_drafts::skip::propose_dflash(a, 7);
+            && copy_drafts::skip::propose_dflash(a, next_num_drafts);
         let proposal: anyhow::Result<Vec<u32>> = if copied {
             Ok(Vec::new())
         } else if model.mtp_propose_batch_min() == 1 && _mtp_grammar_mask.is_none() {

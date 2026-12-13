@@ -312,6 +312,17 @@ impl TransformerModel {
                 .gpu
                 .ships_kernel("hc_post_stage_inject", "hc_contract_strided_pending");
         let mut bf16_hw_scope = None;
+        // `ple_layer_ids` is 1-indexed (id k = model layer k - 1); enter the
+        // BF16 highway only AFTER the last PLE layer because PLE injects into
+        // the FP32 highway directly.
+        let tp1_bf16_enter = self
+            .config
+            .ple_layer_ids
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(1);
         let tp1_bf16_exit = self.layers.len().saturating_sub(1);
         let tp1_bf16_hw = qsp.is_none()
             && sp.is_none()
@@ -321,7 +332,7 @@ impl TransformerModel {
             && h == 2048
             && self.config.hc_mult == 4
             && hc_elem == 4
-            && self.layers.len() >= 3
+            && tp1_bf16_enter < tp1_bf16_exit
             && !pausable
             && !dump_hyper_rms
             && !probe_hp
@@ -343,7 +354,7 @@ impl TransformerModel {
                 .ships_kernel("hc_post_stage_inject", "hc_pre_stage_bf16_hw_h2048");
         for (i, layer) in self.layers.iter().enumerate().skip(first_layer) {
             crate::det_trace::set_layer(i);
-            if tp1_bf16_hw && i == 1 {
+            if tp1_bf16_hw && i == tp1_bf16_enter {
                 let k_to_bf16 = crate::layers::try_shipped_kernel(
                     self.gpu.as_ref(),
                     "hc_post_stage_inject",
@@ -395,7 +406,7 @@ impl TransformerModel {
             let dflash_needs_no_defer = self.config.dflash_capture_layers.contains(&i)
                 && (sp.is_some() || !pending_dflash_cap || self.qwen4_dflash_use_next_pre());
             let _no_defer = (qsp.is_some_and(|p| p.active && i + 1 == p.first_layer)
-                || (tp1_bf16_hw && (i == 0 || i + 1 == tp1_bf16_exit))
+                || (tp1_bf16_hw && (i + 1 == tp1_bf16_enter || i + 1 == tp1_bf16_exit))
                 || dflash_needs_no_defer)
                 .then(crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new);
             let det_out = sp.map_or((0, proc_count), |sp| (sp.row0, sp.rows));
@@ -443,6 +454,7 @@ impl TransformerModel {
                         && proc_count > 1
                         && seq.collect_prompt_logprobs.is_none()
                         && !self.config.dflash_capture_layers.contains(&i)
+                        && !self.config.dflash_capture_hc4
                         && passengers.is_none()
                         && sp.is_none()
                         && !probe_hp

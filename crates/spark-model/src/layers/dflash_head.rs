@@ -29,6 +29,7 @@ use crate::weight_map::{DenseWeight, QuantizedWeight};
 
 pub mod conv;
 mod draft_conf;
+pub mod dspark16;
 pub mod dspine;
 pub mod dual;
 mod fp8_m32;
@@ -417,6 +418,15 @@ pub struct DflashProposerState {
     /// Width (bytes) of one `ctx_hidden_acc` slot — `5 * target_hidden * bf16`.
     /// Stored to avoid re-deriving on every append.
     pub ctx_slot_bytes: usize,
+    /// ALDRISE `Q4-DSpark-16` post-layer-last `final_hc.hc_norm` 4-stream BF16
+    /// accumulator (`[ctx_acc_rows, 4*H]` BF16), aligned row-for-row with
+    /// `ctx_hidden_acc`. `DevicePtr::NULL` unless `fc_hc4` is active.
+    pub ctx_hc4_acc: DevicePtr,
+    /// Width (bytes) of one `ctx_hc4_acc` slot (`4 * target_hidden * 2`), or 0.
+    pub ctx_hc4_slot_bytes: usize,
+    /// Rolling 5-token history `[t5, t4, t3, t2, last_token]` for `Q4-DSpark-16`
+    /// WideEngram-56 order-3..6 hashing.
+    pub dspark16_hist5: [i32; 5],
     /// Propose lane this seq is pinned to for its lifetime. Assigned once
     /// round-robin at `alloc_state` and NEVER derived from the batch
     /// position: ramp/drain reorders the batch between steps, and a seq's
@@ -531,6 +541,9 @@ impl DflashProposerState {
                 self.ctx_hidden_acc = DevicePtr(0);
                 self.own_row = None;
             }
+        }
+        if self.ctx_hc4_acc.0 != 0 && gpu.free(self.ctx_hc4_acc).is_ok() {
+            self.ctx_hc4_acc = DevicePtr(0);
         }
         if let Some(bt) = self.block_table_dev.take() {
             match gpu.free(bt) {
@@ -652,6 +665,8 @@ pub struct BlockDiffusionDraftHead {
     pub layers: Vec<DflashLayer>,
     /// DFlash2 CandidateSelector bilinear path scorer (replaces greedy argmax).
     pub candidate_selector: Option<Dflash2CandidateSelector>,
+    /// Native ALDRISE `Q4-DSpark-16` drafter head (`fc_hc4`, 32K LM head, WideEngram-56, DP4A Markov).
+    pub dspark16: Option<dspark16::Dspark16Head>,
     /// DSpine code bridge and serial-table tail (`dspine`), when the drafter
     /// is a DSpine checkpoint.
     pub dspine: Option<dspine::Dspine>,
@@ -1445,6 +1460,12 @@ impl DraftProposer for BlockDiffusionDraftHead {
         }
         dstate.ctx_hidden_acc = acc;
         dstate.own_row = own.then(|| acc.offset(dstate.ctx_acc_rows * dstate.ctx_slot_bytes));
+        if self.has_dspark16_fc_hc4() && dstate.ctx_hc4_acc.0 == 0 && dstate.ctx_hc4_slot_bytes > 0 {
+            let hc4_bytes = (dstate.ctx_acc_rows + usize::from(own)) * dstate.ctx_hc4_slot_bytes;
+            let hc4_ptr = gpu.alloc(hc4_bytes)?;
+            gpu.memset(hc4_ptr, 0, hc4_bytes)?;
+            dstate.ctx_hc4_acc = hc4_ptr;
+        }
         Ok(())
     }
 
@@ -1745,6 +1766,9 @@ impl DraftProposer for BlockDiffusionDraftHead {
                 dstate.own_row = None;
             }
         }
+        if dstate.ctx_hc4_acc.0 != 0 && gpu.free(dstate.ctx_hc4_acc).is_ok() {
+            dstate.ctx_hc4_acc = DevicePtr(0);
+        }
         // Free the device-side block table (lazily allocated in propose.rs).
         // A failed free logs and RESTORES the handle so a later cleanup retry
         // can release it (propose gates re-alloc on block_table_dev.is_none(),
@@ -1784,7 +1808,7 @@ impl DraftProposer for BlockDiffusionDraftHead {
         state: &mut dyn ProposerState,
         tokens: &[u32],
     ) -> bool {
-        if !carry::ctx_carry_enabled() || !self.can_pool_ctx_acc() {
+        if !carry::ctx_carry_enabled() || !self.can_pool_ctx_acc() || self.has_dspark16_fc_hc4() {
             return false;
         }
         let Some(dstate) = state.as_any_mut().downcast_mut::<DflashProposerState>() else {
@@ -1988,6 +2012,13 @@ impl BlockDiffusionDraftHead {
             ctx_prefill_origin: None,
             ctx_prefill_base: 0,
             ctx_slot_bytes,
+            ctx_hc4_acc: DevicePtr(0),
+            ctx_hc4_slot_bytes: if self.has_dspark16_fc_hc4() {
+                4 * self.target_hidden_size * bf16
+            } else {
+                0
+            },
+            dspark16_hist5: [0; 5],
             // Phase 2 Option B: lazily allocated on first propose when
             // Option B is on (the generic default; ATLAS_DFLASH_OPTION_B=0
             // restores the legacy contiguous path). None until then to

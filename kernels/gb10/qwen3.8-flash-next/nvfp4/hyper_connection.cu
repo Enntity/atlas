@@ -2666,6 +2666,95 @@ hc_post_stage_vec(
     }
 }
 
+// Single-block-per-token (non-clustered) twin of `hc_post_stage_vec` for wider
+// verify/decode steps (T = 5..=64) where an 8-CTA cluster per token overflows
+// one SM wave. Bit-identical (--fmad=false) to `hc_post_vec + hc_pre_stage_vec`.
+// Grid: (T, 1, 1), Block: (1024, 1, 1).
+extern "C" __global__ void __launch_bounds__(QHC_WBLOCK, 1)
+hc_post_stage_vec_1blk(
+    const __nv_bfloat16* __restrict__ block_out, // [T, H]
+    float* streams,                              // [T, hc, H]: residual in, post out
+    const float* __restrict__ inj,               // [T, hc]
+    const float* __restrict__ hc_norm_w,         // [hc*H]
+    float* __restrict__ normed_out,              // [T, hc*H]
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    atlas_pdl_enter();
+    const unsigned int t = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5;
+    const unsigned int H = hidden_size;
+    const unsigned int hc_dim = hc * H;
+    const __nv_bfloat16* xb = block_out + (size_t)t * H;
+    float* x = streams + (size_t)t * hc_dim;
+    const float* w = inj + (size_t)t * hc;
+    float* out = normed_out + (size_t)t * hc_dim;
+
+    __shared__ float smem_rms[QHC_MAX_MULT];
+    __shared__ float smem_red[QHC_MAX_MULT][QHC_WBLOCK / 32];
+
+    float wv[QHC_MAX_MULT];
+    #pragma unroll
+    for (unsigned int s2 = 0; s2 < QHC_MAX_MULT; ++s2) wv[s2] = s2 < hc ? w[s2] : 0.0f;
+
+    float acc[QHC_MAX_MULT];
+    #pragma unroll
+    for (unsigned int s2 = 0; s2 < QHC_MAX_MULT; ++s2) acc[s2] = 0.0f;
+    for (unsigned int d = tid; d < H; d += QHC_WBLOCK) {
+        const float xd = (float)xb[d];
+        #pragma unroll
+        for (unsigned int s2 = 0; s2 < QHC_MAX_MULT; ++s2) {
+            if (s2 < hc) {
+                const float v = x[(size_t)s2 * H + d] + xd * wv[s2];
+                acc[s2] += v * v;
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned int s2 = 0; s2 < QHC_MAX_MULT; ++s2) {
+        if (s2 < hc) {
+            float a = acc[s2];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+            }
+            if (lane == 0) smem_red[s2][warp] = a;
+        }
+    }
+    __syncthreads();
+    if (tid < hc) {
+        float tot = 0.0f;
+        for (unsigned int w2 = 0; w2 < QHC_WBLOCK / 32; ++w2) tot += smem_red[tid][w2];
+        smem_rms[tid] = rsqrtf(tot / (float)H + eps);
+    }
+    __syncthreads();
+
+    for (unsigned int i = 4u * tid; i < hc_dim; i += 4u * QHC_WBLOCK) {
+        const unsigned int s = i / H;
+        const unsigned int d = i - s * H;
+        const float4 r = *reinterpret_cast<const float4*>(x + i);
+        const uint2 xv = *reinterpret_cast<const uint2*>(xb + d);
+        const float ws = w[s];
+        float4 v;
+        v.x = r.x + qhc_bf_lo(xv.x) * ws;
+        v.y = r.y + qhc_bf_hi(xv.x) * ws;
+        v.z = r.z + qhc_bf_lo(xv.y) * ws;
+        v.w = r.w + qhc_bf_hi(xv.y) * ws;
+        *reinterpret_cast<float4*>(x + i) = v;
+        const float4 nw = *reinterpret_cast<const float4*>(hc_norm_w + i);
+        const float rms = smem_rms[s];
+        float4 o;
+        o.x = v.x * rms * (1.0f + nw.x);
+        o.y = v.y * rms * (1.0f + nw.y);
+        o.z = v.z * rms * (1.0f + nw.z);
+        o.w = v.w * rms * (1.0f + nw.w);
+        *reinterpret_cast<float4*>(out + i) = o;
+    }
+}
+
 // Contract the FP32 mHC residual highway `[T, hc, H]` into strided BF16 rows
 // (`out_stride` BF16 elements apart) by stream mean — used by DFlash2 target
 // hidden-state capture on `qwen4_exp` (Qwen4-35B-A3B). Grid: (T, 1, 1),

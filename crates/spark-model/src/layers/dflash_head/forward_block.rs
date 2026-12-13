@@ -145,6 +145,8 @@ impl BlockDiffusionDraftHead {
             let dump_commit = self.startup.diagnostics.precompute_commit;
             self.precompute_ctx_kv(
                 base,
+                DevicePtr::NULL,
+                0,
                 start_slot,
                 eff_ctx,
                 &slot_positions,
@@ -577,6 +579,20 @@ impl BlockDiffusionDraftHead {
             if let Some(ink) = self.inkling.as_ref()
                 && self.inkling_group_hold(ink, gpu, norm_noise_local, scratch, stream)?
             {
+                return Ok(());
+            }
+            if let Some(ds) = self.dspark16.as_ref() {
+                let gamma_eff = self.gamma.saturating_sub(1).max(1);
+                let mask_norm = norm_noise_local.offset(self.hidden_size * bf16_local);
+                self.dspark16_run_head(
+                    gpu,
+                    mask_norm,
+                    1,
+                    gamma_eff,
+                    scratch.draft_tokens_dev,
+                    ds.d_out_probs,
+                    stream,
+                )?;
                 return Ok(());
             }
             // Hot-vocab draft head + selector (`ATLAS_DFLASH_HOT_VOCAB=<N>`):
@@ -1180,6 +1196,40 @@ impl BlockDiffusionDraftHead {
             gpu.copy_d2h_async(scratch.draft_tokens_dev, host_buf, stream)?;
             gpu.record_event(scratch.draft_tokens_event, stream)?;
             return Ok(Vec::new());
+        }
+        if let Some(ds) = self.dspark16.as_ref() {
+            let gamma_eff = self.gamma.saturating_sub(1).max(1);
+            let conf_m = super::dspark16::dspark16_conf_m_enabled();
+            gpu.copy_d2h_on_stream(
+                scratch.draft_tokens_dev,
+                &mut host_buf[..gamma_eff * 4],
+                stream,
+            )?;
+            let probs_ptr = ds.probs_pinned.load(std::sync::atomic::Ordering::Acquire);
+            if conf_m && !probs_ptr.is_null() && gamma_eff * 4 <= ds.probs_pinned_bytes {
+                // SAFETY: `probs_pinned` is page-locked with at least `gamma_eff * 4` bytes.
+                let probs_buf = unsafe { std::slice::from_raw_parts_mut(probs_ptr, gamma_eff * 4) };
+                gpu.copy_d2h_on_stream(ds.d_out_probs, probs_buf, stream)?;
+            }
+            gpu.record_event(scratch.draft_tokens_event, stream)?;
+            gpu.event_synchronize(scratch.draft_tokens_event)?;
+            let mut drafts: Vec<u32> = host_buf[..gamma_eff * 4]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            if conf_m && !probs_ptr.is_null() && gamma_eff * 4 <= ds.probs_pinned_bytes {
+                let probs_buf = unsafe { std::slice::from_raw_parts(probs_ptr, gamma_eff * 4) };
+                let probs: Vec<f32> = probs_buf
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let best_k = super::dspark16::dspark16_select_conf_k(&probs, gamma_eff);
+                if best_k < drafts.len() {
+                    drafts.truncate(best_k);
+                }
+            }
+            let _ = g;
+            return Ok(drafts);
         }
         gpu.copy_d2h_on_stream(scratch.draft_tokens_dev, host_buf, stream)?;
         gpu.record_event(scratch.draft_tokens_event, stream)?;

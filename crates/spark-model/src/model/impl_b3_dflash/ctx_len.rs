@@ -37,9 +37,13 @@ impl TransformerModel {
                 return Ok(());
             }
             // Exact-direct Marconi hits skip the layer loop, so no DFlash
-            // captures ran and `ctx_hidden_acc` was never allocated. Keep the
-            // accumulator empty rather than sliding a NULL device pointer.
+            // captures ran and `ctx_hidden_acc` was never allocated. Acquire
+            // the backing accumulator (keeping `ctx_len = 0`) so DFlash graph
+            // identity still sees a valid non-NULL `ctx_ptr` on replay decode.
             if dstate.ctx_hidden_acc.is_null() || dstate.ctx_acc_rows == 0 {
+                if let Some(ref proposer) = self.proposer {
+                    proposer.acquire_ctx_acc(self.gpu.as_ref(), dstate)?;
+                }
                 dstate.ctx_len = 0;
                 dstate.ctx_positions.clear();
                 dstate.ctx_committed = 0;
@@ -77,6 +81,15 @@ impl TransformerModel {
                     let stream = self.gpu.default_stream();
                     self.gpu
                         .copy_d2d_async(src, dstate.ctx_hidden_acc, keep * slot, stream)?;
+                    if !dstate.ctx_hc4_acc.is_null() && dstate.ctx_hc4_slot_bytes > 0 {
+                        let hslot = dstate.ctx_hc4_slot_bytes;
+                        self.gpu.copy_d2d_async(
+                            dstate.ctx_hc4_acc.offset(drop_n * hslot),
+                            dstate.ctx_hc4_acc,
+                            keep * hslot,
+                            stream,
+                        )?;
+                    }
                     let pos_drop = drop_n.min(dstate.ctx_positions.len());
                     dstate.ctx_positions.drain(..pos_drop);
                     dstate.ctx_len = keep;

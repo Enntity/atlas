@@ -53,11 +53,13 @@ impl BlockDiffusionDraftHead {
         let mut ban_depths: Vec<u32> = Vec::with_capacity(n);
         // Inkling 2: each sequence's context accumulator, for its f_rnn row.
         let mut ink_accs: Vec<Option<(DevicePtr, usize)>> = Vec::with_capacity(n);
+        let mut dspark16_hists: Vec<[i32; 5]> = Vec::with_capacity(n);
         for (sequence, state) in states.iter_mut().enumerate() {
             let dstate = state
                 .as_any_mut()
                 .downcast_mut::<DflashProposerState>()
                 .ok_or_else(|| anyhow::anyhow!("Invalid DFlash proposer state"))?;
+            dspark16_hists.push(dstate.dspark16_hist5);
             let lifecycle = dstate.lifecycle.clone();
             let owner = lifecycle
                 .as_ref()
@@ -313,7 +315,31 @@ impl BlockDiffusionDraftHead {
                     );
                 }
             }
-            if self.inkling.is_some() {
+            if self.dspark16.is_some() {
+                anyhow::ensure!(!walked, "Q4-DSpark-16 has no rank-split batch");
+                let gamma_eff = num_drafts.min(self.gamma.saturating_sub(1)).max(1);
+                let row_bytes = self.hidden_size * 2;
+                self.dspark16_upload_hist_batched(ctx.gpu, &dspark16_hists, stream)?;
+                self.batched_final_norm(batch_rows, ctx, stream)?;
+                ctx.gpu.copy_d2d_2d_async(
+                    self.batch_norm.offset(row_bytes),
+                    self.gamma * row_bytes,
+                    self.batch_query_embed,
+                    gamma_eff * row_bytes,
+                    gamma_eff * row_bytes,
+                    n,
+                    stream,
+                )?;
+                self.dspark16_run_head(
+                    ctx.gpu,
+                    self.batch_query_embed,
+                    n,
+                    gamma_eff,
+                    self.batch_tokens,
+                    DevicePtr::NULL,
+                    stream,
+                )?;
+            } else if self.inkling.is_some() {
                 // Inkling 2: the head and its recurrent tail (`inkling_batch.rs`).
                 anyhow::ensure!(!walked, "Inkling 2 DSpark has no rank-split batch");
                 let inputs = (batch_rows, n, num_drafts);
@@ -403,24 +429,51 @@ impl BlockDiffusionDraftHead {
             && (native_authoritative || self.startup.diagnostics.batch_parity || generic_auth)
         {
             ctx.gpu.synchronize(stream)?;
-            records.resize(n * record_bytes, 0u8);
-            let mapped = self
-                .batch_tokens_host
-                .load(std::sync::atomic::Ordering::Acquire);
-            if !mapped.is_null() {
-                // SAFETY: UMA host-pinned alias of `batch_tokens` (sized `batch_capacity * record_bytes`), synced above.
-                records.copy_from_slice(unsafe {
-                    std::slice::from_raw_parts(mapped, n * record_bytes)
-                });
+            if self.dspark16.is_some() {
+                let gamma_eff = num_drafts.min(self.gamma.saturating_sub(1)).max(1);
+                let total_bytes = n * gamma_eff * 4;
+                let mut raw = vec![0u8; total_bytes];
+                let mapped = self
+                    .batch_tokens_host
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if !mapped.is_null() {
+                    // SAFETY: UMA host-pinned alias of `batch_tokens`, synced above.
+                    raw.copy_from_slice(unsafe {
+                        std::slice::from_raw_parts(mapped, total_bytes)
+                    });
+                } else {
+                    ctx.gpu.copy_d2h(self.batch_tokens, &mut raw)?;
+                }
+                let out: Vec<Vec<u32>> = raw
+                    .chunks_exact(gamma_eff * 4)
+                    .map(|seq_bytes| {
+                        seq_bytes
+                            .chunks_exact(4)
+                            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                            .collect()
+                    })
+                    .collect();
+                Some(out)
             } else {
-                ctx.gpu.copy_d2h(self.batch_tokens, &mut records)?;
+                records.resize(n * record_bytes, 0u8);
+                let mapped = self
+                    .batch_tokens_host
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if !mapped.is_null() {
+                    // SAFETY: UMA host-pinned alias of `batch_tokens` (sized `batch_capacity * record_bytes`), synced above.
+                    records.copy_from_slice(unsafe {
+                        std::slice::from_raw_parts(mapped, n * record_bytes)
+                    });
+                } else {
+                    ctx.gpu.copy_d2h(self.batch_tokens, &mut records)?;
+                }
+                let row_tokens: Vec<u32> = records
+                    .chunks_exact(record_bytes)
+                    .flat_map(|record| record.chunks_exact(4).take(self.gamma))
+                    .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                    .collect();
+                Some(batch_inputs.reorder_sampled_rows(&row_tokens)?)
             }
-            let row_tokens: Vec<u32> = records
-                .chunks_exact(record_bytes)
-                .flat_map(|record| record.chunks_exact(4).take(self.gamma))
-                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
-                .collect();
-            Some(batch_inputs.reorder_sampled_rows(&row_tokens)?)
         } else {
             None
         };

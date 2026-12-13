@@ -471,6 +471,14 @@ impl TransformerLayer for Qwen3AttentionLayer {
         Ok(true)
     }
 
+    fn hc_head_norm_w(&self) -> Option<DevicePtr> {
+        self.hc
+            .as_ref()
+            .and_then(|h| h.head.as_ref())
+            .and_then(|head| head.lowrank.as_ref())
+            .map(|lr| lr.norm_w)
+    }
+
     fn transpose_moe_for_prefill(
         &mut self,
         gpu: &dyn GpuBackend,

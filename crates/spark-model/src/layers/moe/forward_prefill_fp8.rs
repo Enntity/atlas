@@ -481,7 +481,14 @@ impl MoeLayer {
             && self.moe_w8a8_grouped_gemm_k.0 != 0
             && self.per_token_group_quant_fp8_k.0 != 0;
         let buf_sizes = ctx.buffers.sizes();
-        let fused_gu_k = if force_w8a8
+        let fused_gu_opt_in = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| {
+                std::env::var("ATLAS_QWEN4_MOE_W8A8_FUSED_GU").as_deref() == Ok("1")
+            })
+        };
+        let fused_gu_k = if fused_gu_opt_in
+            && force_w8a8
             && max_m_tiles > 0
             && self.moe_build_tile_worklist_k.0 != 0
             && self.lora.is_none()

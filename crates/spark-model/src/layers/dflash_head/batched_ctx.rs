@@ -60,6 +60,9 @@ pub(super) struct PendingCtxChunk {
     /// This sequence's `ctx_hidden_acc` base; rows
     /// `[start_slot, start_slot+count)` are the projection input.
     pub ctx_base: DevicePtr,
+    /// Optional `ctx_hc4_acc` base for `Q4-DSpark-16` `fc_hc4` conditioning.
+    pub ctx_hc4_base: DevicePtr,
+    pub ctx_hc4_slot_bytes: usize,
     /// Block-table device pointer — scatter rebuilds slot_mapping from it.
     pub block_table: DevicePtr,
     pub start_slot: usize,
@@ -171,6 +174,8 @@ impl BlockDiffusionDraftHead {
             )?;
             self.precompute_ctx_kv(
                 chunk.ctx_base,
+                chunk.ctx_hc4_base,
+                chunk.ctx_hc4_slot_bytes,
                 chunk.start_slot,
                 chunk.count,
                 &chunk.positions,
@@ -185,7 +190,7 @@ impl BlockDiffusionDraftHead {
 
         let offsets = plan_batched_ctx_stage(
             &counts,
-            self.inkling.is_some(),
+            self.inkling.is_some() || self.has_dspark16_fc_hc4(),
             self.startup.native_batch_authoritative,
             small_m_gemv_active,
             self.kernels.small_m_gemv,
@@ -226,6 +231,7 @@ impl BlockDiffusionDraftHead {
         self.ctx_kv_project(
             gpu,
             self.batch_ctx_in,
+            None,
             total_rows,
             h,
             target_hidden_dim,

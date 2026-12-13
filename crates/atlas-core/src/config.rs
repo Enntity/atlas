@@ -584,6 +584,11 @@ pub struct ModelConfig {
     #[serde(default)]
     pub dflash_capture_layers: Vec<usize>,
 
+    /// Capture post-layer-last `final_hc.hc_norm` 4-stream BF16 residual (`[M, 4*H]`)
+    /// for ALDRISE `Q4-DSpark-16` `fc_hc4` conditioning.
+    #[serde(default)]
+    pub dflash_capture_hc4: bool,
+
     /// Prompt positions a bidirectional DFlash drafter's context window keeps
     /// (the served window, capped at `max_seq_len`); `None` when DFlash is
     /// off or its window is not that (a causal head). Every rank sets it from

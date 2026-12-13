@@ -217,6 +217,7 @@ pub fn build_model(
         && let Some(ref sub) = args.drafter_config.dflash_config
     {
         config.dflash_capture_layers = sub.target_layer_ids.clone();
+        config.dflash_capture_hc4 = args.drafter_config.has_dspark16_fc_hc4();
         // Inkling 2 drafter taps name visit INPUTS (tap t = what enters visit
         // t; t = visit count = the final-norm output), for the bundled DSpark
         // and for DFlash2 drafters alike. Atlas captures after a layer, so tap

@@ -473,6 +473,8 @@ impl BlockDiffusionDraftHead {
                         // (rebuilding slot_mapping) afterwards.
                         pending.push(super::batched_ctx::PendingCtxChunk {
                             ctx_base: dstate.ctx_hidden_acc,
+                            ctx_hc4_base: dstate.ctx_hc4_acc,
+                            ctx_hc4_slot_bytes: dstate.ctx_hc4_slot_bytes,
                             block_table: dstate.block_table_dev.unwrap(),
                             start_slot: chunk_start,
                             count: chunk_count,
@@ -495,6 +497,8 @@ impl BlockDiffusionDraftHead {
                         // computing. ctx_positions is parallel to ctx slots.
                         self.precompute_ctx_kv(
                             dstate.ctx_hidden_acc,
+                            dstate.ctx_hc4_acc,
+                            dstate.ctx_hc4_slot_bytes,
                             chunk_start,
                             chunk_count,
                             slot_positions,
@@ -619,6 +623,9 @@ impl BlockDiffusionDraftHead {
         if let Some(s) = scratch.inkling.as_ref() {
             s.set_tail_steps(self.draft_cap(_num_drafts), self.gamma);
             s.take_held();
+        }
+        if self.dspark16.is_some() {
+            self.dspark16_upload_hist_batched(ctx.gpu, &[dstate.dspark16_hist5], _stream)?;
         }
         let drafts = self
             .forward_block(

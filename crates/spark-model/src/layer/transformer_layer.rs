@@ -1168,4 +1168,11 @@ pub trait TransformerLayer: Send + Sync {
     ) -> Result<bool> {
         Ok(false)
     }
+
+    /// Model-level final mHC norm weight (`[hc_mult * hidden_size]` f32) on the
+    /// last layer, used to capture post-layer-last 4-stream HC4 features for
+    /// ALDRISE `Q4-DSpark-16`.
+    fn hc_head_norm_w(&self) -> Option<DevicePtr> {
+        None
+    }
 }

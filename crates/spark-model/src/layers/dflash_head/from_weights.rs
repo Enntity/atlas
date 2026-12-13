@@ -40,6 +40,7 @@ impl BlockDiffusionDraftHead {
         let dspine_weights = weights.dspine.take();
         let inkling_weights = weights.inkling.take();
         let inkling_tap_norm = weights.inkling_tap_norm.take();
+        let dspark16_weights = weights.dspark16.take();
         let dspine_spec = dspine_weights.as_ref().map(|w| w.spec);
         let embed_tokens_shared = weights
             .embed_tokens
@@ -982,6 +983,7 @@ impl BlockDiffusionDraftHead {
             } else {
                 None
             },
+            dspark16: None,
             dspine: None,
             inkling: None,
             inkling_taps: None,
@@ -1281,6 +1283,20 @@ impl BlockDiffusionDraftHead {
             );
         }
 
+        if let Some(w) = dspark16_weights {
+            let has_fp8_gemm = head.kernels.fp8_gemv_m32.0 != 0
+                || head.kernels.fp8_gemm_n128_row_scaled.0 != 0;
+            head.dspark16 = Some(super::dspark16::Dspark16Head::from_weights(
+                w,
+                head.hidden_size,
+                head.ctx_window,
+                head.batch_capacity,
+                head.gamma,
+                head.kernels.quantize_bf16_to_fp8,
+                has_fp8_gemm,
+                gpu,
+            )?);
+        }
         super::fp8_m32::build(&mut head, gpu)?;
         head.install_twins(gpu)?;
         Ok(head)

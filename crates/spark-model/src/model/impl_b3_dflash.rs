@@ -33,6 +33,43 @@ impl TransformerModel {
         })
     }
 
+    /// Capture `rows` post-layer-last 4-stream `final_hc.hc_norm` BF16 rows
+    /// (`[rows, hc * H]` BF16) from `self.buffers.hc_streams()` starting at `row0`.
+    pub(super) fn capture_qwen4_hc4_rows(
+        &self,
+        row0: usize,
+        rows: usize,
+        dst: spark_runtime::gpu::DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
+        if rows == 0 || dst.is_null() || !self.config.dflash_capture_hc4 {
+            return Ok(());
+        }
+        let Some(norm_w) = self.layers.last().and_then(|l| l.hc_head_norm_w()) else {
+            return Ok(());
+        };
+        let hc = self.config.hc_mult;
+        let h = self.config.hidden_size;
+        if hc <= 1 || norm_w.is_null() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !crate::layers::ops::qwen4exp_prefill_hc::bf16_hw_active(),
+            "Q4-DSpark-16 HC4 capture requires FP32 hc_streams at the final layer"
+        );
+        let k = self.gpu.kernel("hyper_connection", "hc_pre_stage_bf16")?;
+        spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), k)
+            .grid([rows as u32, 1, 1])
+            .block([1024, 1, 1])
+            .arg_ptr(self.buffers.hc_streams().offset(row0 * hc * h * 4))
+            .arg_ptr(norm_w)
+            .arg_ptr(dst)
+            .arg_u32(h as u32)
+            .arg_u32(hc as u32)
+            .arg_f32(self.config.rms_norm_eps as f32)
+            .launch(stream)
+    }
+
     /// Compute `rows` next-layer `hc_pre` readout rows starting at `row0` into
     /// `arena.norm_output()`. Returns `Ok(Some(ptr))` when the next layer
     /// produced the readout, `Ok(None)` to fall back to stream-mean contraction.
@@ -325,6 +362,39 @@ impl TransformerModel {
         if self.dflash_capture_layers.is_empty() {
             return Ok(());
         }
+        if self.config.dflash_capture_hc4 && layer_idx + 1 == self.layers.len() {
+            if let Some(ref c) = self.comm
+                && c.rank() != 0
+            {
+                return Ok(());
+            }
+            if let Some(dstate) = seq.proposer_state.as_mut().and_then(|ps| {
+                ps.as_any_mut()
+                    .downcast_mut::<crate::layers::DflashProposerState>()
+            }) && dstate.max_ctx_len > 0
+                && !dstate.ctx_hc4_acc.is_null()
+                && dstate.ctx_hc4_slot_bytes > 0
+            {
+                let plan = dflash_ctx_window::plan_capture(
+                    dstate.ctx_prefill_base,
+                    dstate.ctx_prefill_origin.unwrap_or(chunk_start),
+                    chunk_start,
+                    proc_count,
+                    dstate.ctx_acc_rows,
+                    dstate.max_ctx_len,
+                );
+                let cap_rows = proc_count
+                    .saturating_sub(plan.skip)
+                    .min(dstate.ctx_acc_rows.saturating_sub(plan.first_row));
+                if cap_rows > 0 {
+                    let dst = dstate
+                        .ctx_hc4_acc
+                        .offset(plan.first_row * dstate.ctx_hc4_slot_bytes);
+                    self.capture_qwen4_hc4_rows(row_base + plan.skip, cap_rows, dst, stream)?;
+                }
+            }
+            return Ok(());
+        }
         let slot_idx = match self
             .dflash_capture_layers
             .iter()
@@ -489,6 +559,15 @@ impl TransformerModel {
                     slide.move_rows * slot,
                     stream,
                 )?;
+                if !dstate.ctx_hc4_acc.is_null() && dstate.ctx_hc4_slot_bytes > 0 {
+                    let hslot = dstate.ctx_hc4_slot_bytes;
+                    self.gpu.copy_d2d_async(
+                        dstate.ctx_hc4_acc.offset(slide.drop_n * hslot),
+                        dstate.ctx_hc4_acc,
+                        slide.move_rows * hslot,
+                        stream,
+                    )?;
+                }
             }
             // The plan advanced ctx_prefill_origin past the dropped captures
             // so positions stay aligned with the rows.
@@ -556,6 +635,11 @@ impl TransformerModel {
             && c.rank() != 0
         {
             return Ok(());
+        }
+        if let Some(hc4_dst) = self.dflash_hc4_save
+            && layer_idx + 1 == self.layers.len()
+        {
+            return self.capture_qwen4_hc4_rows(token_idx, 1, hc4_dst, stream);
         }
         let slot = match self
             .dflash_capture_layers

@@ -60,6 +60,8 @@ mod rank_join;
 mod dispatch_proj_rowwise;
 #[path = "ops/dp4a.rs"]
 mod dp4a;
+#[path = "ops/dspark16.rs"]
+mod dspark16;
 #[path = "ops/embeddings.rs"]
 mod embeddings;
 #[path = "ops/fp8_gemv_batch.rs"]
@@ -356,6 +358,7 @@ pub use dispatch_helpers::*;
 pub use dispatch_proj::*;
 pub use dispatch_proj_rowwise::*;
 pub use dp4a::*;
+pub use dspark16::*;
 pub use embeddings::*;
 pub use exl3_coopmk::*;
 pub use exl3_ops::*;

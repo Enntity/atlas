@@ -98,8 +98,10 @@ const MAX_INDEXED: usize = 1 << 19;
 /// on a GB10 host core 8.5 ms over the 32 steps of a 512K prompt, the first
 /// 2.5 ms, and 0.1 µs a decode step (`copy_drafts_timing`, 2026-10-08).
 const INDEX_BUDGET: usize = 1 << 14;
-/// Earlier occurrences a proposal checks at most.
-const MAX_HOPS: usize = 32;
+/// Earlier occurrences a proposal checks at most (Dual-SAM longest-suffix walk).
+const MAX_HOPS: usize = 256;
+/// Maximum backwards suffix extension checked when ranking candidate matches.
+const MAX_SUFFIX_EXTEND: usize = 64;
 const NONE: u32 = u32::MAX;
 
 /// The copy-draft knobs; `None` from [`settings`] with copy drafts off.
@@ -291,33 +293,47 @@ impl Index {
     }
 
     /// The end of the earlier occurrence of the context's last `n` tokens to
-    /// copy `k` drafts after (module doc); none when it never occurred.
+    /// copy `k` drafts after (Dual-SAM longest-suffix ranking over up to
+    /// [`MAX_HOPS`] occurrences, preferring full continuations and latest ties).
     fn find(&mut self, ctx: Context, k: usize, reply_match: usize) -> Option<usize> {
         let len = ctx.len();
         if k == 0 || len <= self.n {
             return None;
         }
         self.sync(ctx);
+        let tail = len - 1;
         let mut e = self
             .head
-            .get(&ctx.key(len - 1, self.n))
+            .get(&ctx.key(tail, self.n))
             .copied()
             .unwrap_or(NONE);
-        let mut latest = None;
+        let mut best_full: Option<(usize, usize)> = None;
+        let mut best_short: Option<(usize, usize)> = None;
         for _ in 0..MAX_HOPS {
             if e == NONE {
                 break;
             }
             let at = e as usize;
             if self.matches(ctx, at, reply_match) {
-                if at + k < len {
-                    return Some(at);
+                let mut mlen = self.n;
+                let max_ext = at.min(tail).min(MAX_SUFFIX_EXTEND);
+                while mlen < max_ext && ctx.at(at - mlen) == ctx.at(tail - mlen) {
+                    mlen += 1;
                 }
-                latest.get_or_insert(at);
+                if at + k < len {
+                    if best_full.is_none_or(|(best_len, _)| mlen > best_len) {
+                        best_full = Some((mlen, at));
+                        if mlen >= MAX_SUFFIX_EXTEND {
+                            break;
+                        }
+                    }
+                } else if best_short.is_none_or(|(best_len, _)| mlen > best_len) {
+                    best_short = Some((mlen, at));
+                }
             }
             e = self.prev[at];
         }
-        latest
+        best_full.or(best_short).map(|(_, at)| at)
     }
 }
 

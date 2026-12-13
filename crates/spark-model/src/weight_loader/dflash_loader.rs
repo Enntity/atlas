@@ -33,6 +33,7 @@ use crate::weight_map::{DenseWeight, QuantizedWeight, dense_auto};
 
 mod config;
 mod conv;
+mod dspark16;
 mod dspine;
 mod inkling;
 mod layer_attention;
@@ -40,6 +41,7 @@ mod own_head;
 
 pub use config::*;
 pub use conv::DflashConvWeights;
+pub use dspark16::{AldriseDSpark16Config, AldriseDSpark16Weights, WideEngram56Weights};
 pub use dspine::*;
 pub use inkling::{
     INKLING2_DSPARK_ARCH, INKLING2_DSPARK_TAPS, Inkling2DsparkWeights, load_inkling2_dspark,
@@ -82,6 +84,9 @@ pub struct DflashWeights {
     /// (`model.llm.norm.weight`, as shipped) and epsilon for the last tap, set
     /// by the factory once the target is loaded.
     pub inkling_tap_norm: Option<(spark_runtime::gpu::DevicePtr, f32)>,
+    /// Native ALDRISE `Q4-DSpark-16` weights (`fc_hc4`, 32K sub-vocab LM head,
+    /// Rank-256 Markov selector + `WideEngram-56`), present iff `config.is_aldrise_q4_dspark16()`.
+    pub dspark16: Option<AldriseDSpark16Weights>,
 }
 
 /// Per-drafter-layer raw weights (BF16).
@@ -159,6 +164,12 @@ pub fn load_dflash_weights(
     if !store_has_dflash_weights(drafter_store) {
         tracing::debug!("DFlash drafter store has no `fc.weight` — skipping");
         return Ok(None);
+    }
+
+    if let Some(dspark16) =
+        dspark16::load_aldrise_q4_dspark16_weights(drafter_store, drafter_config, gpu)?
+    {
+        return Ok(Some(dspark16));
     }
 
     let prefix = if drafter_store.contains("model.fc.weight") {
@@ -382,6 +393,7 @@ pub fn load_dflash_weights(
         dspine,
         inkling,
         inkling_tap_norm: None,
+        dspark16: None,
     }))
 }
 

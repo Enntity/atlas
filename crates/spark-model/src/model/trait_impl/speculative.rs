@@ -701,7 +701,7 @@ impl TransformerModel {
         };
         let mut states: Vec<&mut dyn crate::speculative::ProposerState> = Vec::new();
         let mut expected_owners = Vec::with_capacity(seqs.len());
-        for seq in seqs.iter_mut() {
+        for (idx, seq) in seqs.iter_mut().enumerate() {
             let expected = seq.expected_dspark_owner()?;
             match seq.proposer_state.as_mut() {
                 Some(s) => {
@@ -718,6 +718,12 @@ impl TransformerModel {
                                 )
                             })?
                             .validate_access(expected)?;
+                        dstate.dspark16_hist5 =
+                            crate::layers::dflash_head::dspark16::build_dspark16_hist5_from_tokens(
+                                &seq.tokens,
+                                positions[idx],
+                                tokens[idx],
+                            );
                     }
                     expected_owners.push(expected);
                     states.push(s.as_mut());

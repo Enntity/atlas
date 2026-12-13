@@ -85,7 +85,7 @@ fn kernel(slot: &OnceLock<KernelHandle>, gpu: &dyn GpuBackend, name: &str) -> Ke
 }
 
 fn module_of(name: &str) -> &'static str {
-    if name == "hc_post_stage_vec" {
+    if name == "hc_post_stage_vec" || name == "hc_post_stage_vec_1blk" {
         "hyper_connection"
     } else {
         "qwen4exp_decode_fuse"
@@ -300,6 +300,7 @@ pub struct HcPostFold {
 }
 
 static HC_POST_STAGE: OnceLock<KernelHandle> = OnceLock::new();
+static HC_POST_STAGE_1BLK: OnceLock<KernelHandle> = OnceLock::new();
 
 /// Whether the mHC seam group is on and [`hc_post_stage`] can take this
 /// post and stage (kernel shipped, shape and alignment).
@@ -317,7 +318,9 @@ pub(super) fn hc_post_stage_fits(
         return Ok(false);
     }
     let hc_dim = hc_mult * hidden_size;
-    Ok(kernel(&HC_POST_STAGE, gpu, "hc_post_stage_vec").0 != 0
+    let has_k = kernel(&HC_POST_STAGE, gpu, "hc_post_stage_vec").0 != 0
+        || kernel(&HC_POST_STAGE_1BLK, gpu, "hc_post_stage_vec_1blk").0 != 0;
+    Ok(has_k
         && hc_mult <= HC_MAX_MULT
         && hidden_size.is_multiple_of(4)
         && hc_dim.is_multiple_of(4 * HC_SPLIT)
@@ -325,9 +328,9 @@ pub(super) fn hc_post_stage_fits(
         && aligned(&[fold.block_out], 8))
 }
 
-/// `hc_post_stage_vec` in place of `hc_post` (in place on `streams`) and the
-/// stage of the next `hc_pre`, writing `normed` exactly as either stage
-/// kernel does. Only after [`hc_post_stage_fits`].
+/// `hc_post_stage_vec` (T <= 4, 8-CTA cluster) or `hc_post_stage_vec_1blk`
+/// (T > 4, 1 block/token) in place of `hc_post` and the stage of the next
+/// `hc_pre`, writing `normed` bit-identically. Only after [`hc_post_stage_fits`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn hc_post_stage(
     gpu: &dyn GpuBackend,
@@ -341,9 +344,14 @@ pub(super) fn hc_post_stage(
     eps: f32,
     stream: u64,
 ) -> Result<()> {
-    let k = kernel(&HC_POST_STAGE, gpu, "hc_post_stage_vec");
+    let k1 = kernel(&HC_POST_STAGE_1BLK, gpu, "hc_post_stage_vec_1blk");
+    let (k, split) = if num_tokens > 4 && k1.0 != 0 {
+        (k1, 1u32)
+    } else {
+        (kernel(&HC_POST_STAGE, gpu, "hc_post_stage_vec"), HC_SPLIT)
+    };
     KernelLaunch::new(gpu, k)
-        .grid([num_tokens, HC_SPLIT, 1])
+        .grid([num_tokens, split, 1])
         .block([1024, 1, 1])
         .arg_ptr(fold.block_out)
         .arg_ptr(streams)

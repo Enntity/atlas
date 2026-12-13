@@ -92,6 +92,9 @@ pub struct DflashConfig {
     /// DSpine's serial-table second pass (see [`DspineSecondPass`]).
     #[serde(default)]
     pub code_bridge_second_pass: Option<DspineSecondPass>,
+    /// ALDRISE `Q4-DSpark-16` metadata, populated by [`super::dspark16::reshape_aldrise_q4_dspark16_config`].
+    #[serde(default)]
+    pub aldrise_dspark16: Option<super::dspark16::AldriseDSpark16Config>,
 }
 
 fn default_rope_theta() -> f32 {
@@ -304,6 +307,16 @@ impl DflashConfig {
             .unwrap_or(false)
     }
 
+    pub fn is_aldrise_q4_dspark16(&self) -> bool {
+        self.aldrise_dspark16.is_some()
+    }
+
+    pub fn has_dspark16_fc_hc4(&self) -> bool {
+        self.aldrise_dspark16
+            .as_ref()
+            .is_some_and(|c| c.has_fc_hc4)
+    }
+
     /// Causal γ-block attention: HF `is_causal` wins over
     /// `dflash_config.causal`; both absent ⇒ bidirectional.
     pub fn query_causal(&self) -> bool {
@@ -350,6 +363,7 @@ pub fn parse_dflash_config(json: &str) -> Result<DflashConfig> {
     let mut raw: serde_json::Value =
         serde_json::from_str(json).context("Parsing DFlash drafter config.json")?;
     super::inkling::reshape_inkling2_mtp_config(&mut raw)?;
+    super::dspark16::reshape_aldrise_q4_dspark16_config(&mut raw)?;
     let mut config: DflashConfig =
         serde_json::from_value(raw.clone()).context("Parsing DFlash drafter config.json")?;
     if let Some(params) = config.rope_parameters.clone() {

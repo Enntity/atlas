@@ -511,6 +511,19 @@ impl TransformerModel {
             )?;
             Some(save)
         };
+        let dflash_hc4_save = if !config.dflash_capture_hc4 || dflash_capture_layers.is_empty() {
+            None
+        } else {
+            let hc = config.hc_mult.max(4);
+            let bytes = (dflash_hidden_save_nseq + 1)
+                * dflash_hidden_save_rows
+                * hc
+                * config.hidden_size
+                * 2;
+            let save = gpu.alloc(bytes)?;
+            gpu.memset(save, 0, bytes)?;
+            Some(save)
+        };
 
         // EP command buffer for token broadcast (a u32 at 0), and one u32
         // per rank 64 bytes apart for `ep_min_u32`'s gather.
@@ -882,6 +895,7 @@ impl TransformerModel {
             native_mtp_prefix: parking_lot::Mutex::new(Vec::new()),
             mtp_store_range: parking_lot::Mutex::new((0, 0)),
             dflash_hidden_save,
+            dflash_hc4_save,
             dflash_hidden_save_rows,
             dflash_hidden_save_nseq,
             // `build_model` installs the reserved store (`set_dflash_warm_store`).
