@@ -64,6 +64,56 @@ pub(crate) fn direct_scatter_requested() -> bool {
     })
 }
 
+/// `ATLAS_QWEN4EXP_PREFILL_W4A4_SLOT_FP4=1`: compact per-16 E2M1 + UE8M0
+/// routed down slot output (`moe_w4a4_down_fp4` + `moe_q38_unpermute_blend_fp4`),
+/// cutting `expert_down_out` write + read DRAM traffic by 3.55x. Default OFF.
+pub(crate) fn slot_fp4_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        requested()
+            && std::env::var("ATLAS_QWEN4EXP_PREFILL_W4A4_SLOT_FP4").as_deref() == Ok("1")
+    })
+}
+
+/// Byte offset of the UE8M0 scale plane inside `expert_down_out` when
+/// `moe_w4a4_down_fp4` packs `[rows, h]` into `[rows, h/2]` + `[rows, h/16]`.
+pub(super) fn slot_fp4_scale_offset(rows: u32, h: u32) -> usize {
+    scales_at(rows as usize * h as usize / 2)
+}
+
+/// Total bytes needed inside `expert_down_out` for compact FP4 down slots.
+pub(super) fn slot_fp4_total_bytes(rows: u32, h: u32) -> usize {
+    slot_fp4_scale_offset(rows, h) + rows as usize * h as usize / 16
+}
+
+/// Shared eligibility check so producer (`moe_w4a4_down_fp4`) and consumer
+/// (`moe_q38_unpermute_blend_fp4`) agree on whether `expert_down_out` holds
+/// compact FP4 slots for this layer and chunk.
+pub(super) fn slot_fp4_eligible(
+    has_w4a4: bool,
+    rows: u32,
+    h: u32,
+    ctx: &ForwardContext,
+) -> bool {
+    slot_fp4_requested()
+        && !direct_scatter_requested()
+        && !super::tcp_requested()
+        && has_w4a4
+        && ctx.config.ep_world_size <= 1
+        && ctx.comm.is_none()
+        && h.is_multiple_of(512)
+        && h / 16 <= 1024
+        && ctx.buffers.sizes().expert_down_out >= slot_fp4_total_bytes(rows, h)
+        && std::env::var_os("ATLAS_MOE_DUMP").is_none()
+        && crate::layers::try_kernel(ctx.gpu, "moe_prefill_w4a4", "moe_w4a4_down_fp4").0 != 0
+        && crate::layers::try_shipped_kernel(
+            ctx.gpu,
+            "moe_q38_unpermute_blend",
+            "moe_q38_unpermute_blend_fp4",
+        )
+        .0 != 0
+}
+
 /// Optional direct-scatter arguments for single-GPU W4A4 prefill.
 #[derive(Clone, Copy)]
 pub(super) struct W4a4ScatterArgs {
@@ -276,6 +326,29 @@ impl MoeLayer {
                 .arg_u32(inter)
                 .launch(stream)?;
             return Ok((true, true));
+        }
+        if scatter.is_some_and(|sc| sc.has_shared && !sc.topk_ids.is_null())
+            && slot_fp4_eligible(true, rows, h, ctx)
+        {
+            let k_dn_fp4 = kernel("moe_w4a4_down_fp4");
+            let slot_q = ctx.buffers.expert_down_out();
+            let slot_s = slot_q.offset(slot_fp4_scale_offset(rows, h));
+            KernelLaunch::new(gpu, k_dn_fp4)
+                .grid([h / W4_DN_COLS, grid_m, num_experts])
+                .block([256, 1, 1])
+                .arg_ptr(act)
+                .arg_ptr(acts)
+                .arg_ptr(s.down.packed_ptrs)
+                .arg_ptr(s.down.scale_ptrs)
+                .arg_ptr(s.down.scale2_vals)
+                .arg_ptr(slot_q)
+                .arg_ptr(slot_s)
+                .arg_ptr(expert_offsets)
+                .arg_u32(num_experts)
+                .arg_u32(h)
+                .arg_u32(inter)
+                .launch(stream)?;
+            return Ok((true, false));
         }
         KernelLaunch::new(gpu, k_dn)
             .grid([h / W4_DN_COLS, grid_m, num_experts])

@@ -62,6 +62,17 @@ impl Qwen3SsmLayer {
             {
                 return Ok(true);
             }
+            let nvfp4 = match proj {
+                GdnProj::Qkvz => mx8.qkvz_nvfp4.as_ref(),
+                GdnProj::Out => mx8.out_nvfp4.as_ref(),
+            };
+            if let Some(qw) = nvfp4
+                && ops::skinny_mma::launch_w4a16_direct(
+                    ctx.gpu, qw, input, output, rows, p.n, p.k, stream,
+                )?
+            {
+                return Ok(true);
+            }
             let dec_p = match proj {
                 GdnProj::Qkvz => mx8.qkvz_dec.as_ref().unwrap_or(p),
                 GdnProj::Out => mx8.out_dec.as_ref().unwrap_or(p),

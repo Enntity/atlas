@@ -120,8 +120,11 @@ __device__ __forceinline__ void hcm_split(float x0, float x1, unsigned& hi, unsi
     lo = *reinterpret_cast<const unsigned*>(&l);
 }
 
-// W words (2W streamed bf16): L1-allocating + L2 prefetch hint (.ca.L2::256B
-// reaches ~238 GB/s on GB10 vs ~192 GB/s for L1::no_allocate).
+// W words (2W streamed bf16):
+//  * `hcm_ldw` (.ca.L2::256B): used by `hcm_down` where activations stream once
+//    (~238 GB/s vs ~192 GB/s for L1::no_allocate on GB10).
+//  * `hcm_ldw_na` (L1::no_allocate.L2::256B): used by `hcm_finish*` so weight
+//    loads do not evict `normed`/`low` from L1.
 #ifndef HCM_LDW_HINT
 #define HCM_LDW_HINT ".L2::256B"
 #endif
@@ -133,6 +136,18 @@ __device__ __forceinline__ void hcm_ldw(const __nv_bfloat16* p, unsigned (&w)[W]
         asm("ld.global.ca" HCM_LDW_HINT ".v2.u32 {%0, %1}, [%2];" : "=r"(w[0]), "=r"(w[1]) : "l"(p));
     } else {
         asm("ld.global.ca" HCM_LDW_HINT ".v4.u32 {%0, %1, %2, %3}, [%4];"
+            : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3]) : "l"(p));
+    }
+}
+template <unsigned W>
+__device__ __forceinline__ void hcm_ldw_na(const __nv_bfloat16* p, unsigned (&w)[W]) {
+    if constexpr (W == 1) {
+        asm("ld.global.L1::no_allocate" HCM_LDW_HINT ".u32 %0, [%1];" : "=r"(w[0]) : "l"(p));
+    } else if constexpr (W == 2) {
+        asm("ld.global.L1::no_allocate" HCM_LDW_HINT ".v2.u32 {%0, %1}, [%2];"
+            : "=r"(w[0]), "=r"(w[1]) : "l"(p));
+    } else {
+        asm("ld.global.L1::no_allocate" HCM_LDW_HINT ".v4.u32 {%0, %1, %2, %3}, [%4];"
             : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3]) : "l"(p));
     }
 }
@@ -342,7 +357,7 @@ __device__ __forceinline__ void hcm_finish(
     #pragma unroll
     for (unsigned u = 0; u < U; ++u) {
         #pragma unroll
-        for (unsigned e = 0; e < 4; ++e) hcm_ldw<MT>(ub + (size_t)(16u * u + e) * hc_dim, ur[u][e]);
+        for (unsigned e = 0; e < 4; ++e) hcm_ldw_na<MT>(ub + (size_t)(16u * u + e) * hc_dim, ur[u][e]);
     }
 
     // `low` as B fragments: s_b[(ks * NT + nt) * 32 + lane] = {hi(r0,r1),
@@ -383,7 +398,7 @@ __device__ __forceinline__ void hcm_finish(
         }
         if (reload) {
             #pragma unroll
-            for (unsigned e = 0; e < 4; ++e) hcm_ldw<MT>(ub + (size_t)(16u * (k + U) + e) * hc_dim, ur[u][e]);
+            for (unsigned e = 0; e < 4; ++e) hcm_ldw_na<MT>(ub + (size_t)(16u * (k + U) + e) * hc_dim, ur[u][e]);
         }
         uint4 b[NT];
         #pragma unroll
@@ -542,7 +557,7 @@ __device__ __forceinline__ void hcm_finish_cl3(
         if (u < nks) {
             #pragma unroll
             for (unsigned e = 0; e < 4; ++e)
-                hcm_ldw<MT>(ub + (size_t)(16u * u + e) * hc_dim, ur[u][e]);
+                hcm_ldw_na<MT>(ub + (size_t)(16u * u + e) * hc_dim, ur[u][e]);
         }
     }
 
@@ -579,7 +594,7 @@ __device__ __forceinline__ void hcm_finish_cl3(
         if (k + 2u < nks) {
             #pragma unroll
             for (unsigned e = 0; e < 4; ++e)
-                hcm_ldw<MT>(ub + (size_t)(16u * (k + 2u) + e) * hc_dim, ur[slot][e]);
+                hcm_ldw_na<MT>(ub + (size_t)(16u * (k + 2u) + e) * hc_dim, ur[slot][e]);
         }
         uint4 b[NT];
         #pragma unroll

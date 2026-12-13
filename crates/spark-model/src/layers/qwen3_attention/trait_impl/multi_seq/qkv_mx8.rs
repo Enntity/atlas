@@ -42,7 +42,42 @@ impl Qwen3AttentionLayer {
             && ops::qwen4exp_w8a8::wide_fast())
         .then(ops::qwen4exp_w8a8::begin_quant_reuse);
         let mut fused_qkv = false;
-        if n <= ops::MXFP8_PROJ_MAX_GEMV_ROWS
+        let has_nvfp4 = self
+            .mx8_rt
+            .as_ref()
+            .is_some_and(|rt| rt.decode_nvfp4.is_some());
+        if has_nvfp4
+            && !(n > ops::MXFP8_PROJ_MAX_GEMV_ROWS && ops::qwen4exp_w8a8::wide_fast())
+            && let (Some(q_p), Some(k_p), Some(v_p), Some(rt)) = (
+                self.q_weight.as_ref().and_then(|w| w.as_mxfp8()),
+                self.k_weight.as_ref().and_then(|w| w.as_mxfp8()),
+                self.v_weight.as_ref().and_then(|w| w.as_mxfp8()),
+                self.mx8_rt.as_ref(),
+            )
+            && let Some(pairs) = rt.decode_nvfp4.as_ref()
+        {
+            let find_q4 = |p: &crate::weight_map::Mxfp8Proj| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == p.w.data)
+                    .and_then(|(_, q)| q.as_ref())
+            };
+            if let (Some(qq), Some(kq), Some(vq)) = (find_q4(q_p), find_q4(k_p), find_q4(v_p))
+                && k_p.n == v_p.n
+                && k_p.k == v_p.k
+                && ops::skinny_mma::launch_w4a16_direct(
+                    fwd.gpu, qq, normed, q_scratch, n, q_p.n, q_p.k, stream,
+                )?
+                && ops::skinny_mma::launch_w4a16_dual_direct(
+                    fwd.gpu, kq, vq, normed, k_scratch, v_scratch, n, k_p.n, k_p.k, stream,
+                )?
+            {
+                fused_qkv = true;
+            }
+        }
+        if !fused_qkv
+            && !has_nvfp4
+            && n <= ops::MXFP8_PROJ_MAX_GEMV_ROWS
             && let (Some(q_p), Some(k_p), Some(v_p), Some(rt)) = (
                 self.q_weight.as_ref().and_then(|w| w.as_mxfp8()),
                 self.k_weight.as_ref().and_then(|w| w.as_mxfp8()),

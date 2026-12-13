@@ -28,7 +28,7 @@ __device__ __forceinline__ void sm120_cp_async_cg_16_pred(
     unsigned int dst = static_cast<unsigned int>(__cvta_generic_to_shared(dst_smem));
     unsigned int src_bytes = pred ? 16u : 0u;
     asm volatile(
-        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+        "cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
         :: "r"(dst), "l"(src_gmem), "r"(src_bytes)
     );
 }

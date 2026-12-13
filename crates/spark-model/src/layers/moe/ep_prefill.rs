@@ -291,6 +291,43 @@ impl MoeLayer {
         {
             return Ok(false);
         }
+        let rows = tokens * topk;
+        if self.lora.is_none()
+            && super::forward_prefill_w4a4::slot_fp4_eligible(
+                self.w4a4.is_some(),
+                rows,
+                hidden,
+                ctx,
+            )
+        {
+            let k_fp4 = crate::layers::try_shipped_kernel(
+                ctx.gpu,
+                "moe_q38_unpermute_blend",
+                "moe_q38_unpermute_blend_fp4",
+            );
+            let slot_s = expert_output.offset(
+                super::forward_prefill_w4a4::slot_fp4_scale_offset(rows, hidden),
+            );
+            spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, k_fp4)
+                .grid([tokens, 1, 1])
+                .block([hidden / 16, 1, 1])
+                .arg_ptr(expert_output)
+                .arg_ptr(slot_s)
+                .arg_ptr(output)
+                .arg_ptr(token_to_perm)
+                .arg_ptr(topk_ids)
+                .arg_ptr(topk_weights)
+                .arg_ptr(shared_out)
+                .arg_ptr(normed)
+                .arg_ptr(self.weights.shared_expert_gate.weight)
+                .arg_u32(hidden)
+                .arg_u32(tokens)
+                .arg_u32(topk)
+                .arg_u32(0)
+                .arg_u32(ctx.config.num_experts as u32)
+                .launch(stream)?;
+            return Ok(true);
+        }
         let k = crate::layers::try_shipped_kernel(
             ctx.gpu,
             "moe_q38_unpermute_blend",

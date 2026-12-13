@@ -1094,7 +1094,7 @@ static_assert(HUM_BD % 32 == 0, "HUM_BD must be a whole number of MXFP8 blocks")
 
 __device__ __forceinline__ void hum_cp16(void* smem_ptr, const void* gmem_ptr) {
     const unsigned int sp = (unsigned int)__cvta_generic_to_shared(smem_ptr);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sp), "l"(gmem_ptr));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(sp), "l"(gmem_ptr));
 }
 
 // MX: the epilogue also (or, with y_out null, only) writes `y` as MXFP8 for
@@ -1376,28 +1376,6 @@ __device__ __forceinline__ void hc_up_mix_fp8_body(
     #pragma unroll
     for (int i = 0; i < HUM_NT; ++i) { acc[i][0] = 0.0f; acc[i][1] = 0.0f; acc[i][2] = 0.0f; acc[i][3] = 0.0f; }
 
-    // Preload epilogue MXFP8 normed (half the bytes of BF16) + row scales to overlap MMAs.
-    unsigned short nqr[2][HUM_BD / 8][HUM_HC];
-    unsigned char nsf[2][HUM_HC];
-    float ls[2];
-    #pragma unroll
-    for (unsigned int half = 0; half < 2; ++half) {
-        const unsigned int row = m0 + warp * 16 + g + half * 8;
-        const unsigned int srow = (row < T) ? row : 0u;
-        ls[half] = low_scale[srow];
-        const unsigned char* nrow = normed_q + (size_t)srow * hc_dim;
-        #pragma unroll
-        for (unsigned int s = 0; s < HUM_HC; ++s) {
-            nsf[half][s] = normed_sf[mx_sf_offset(srow, (s * H + d0) >> 5, norm_sf_pad)];
-            #pragma unroll
-            for (unsigned int q = 0; q < HUM_BD / 8; ++q) {
-                asm volatile("ld.global.nc.u16 %0, [%1];"
-                             : "=h"(nqr[half][q][s])
-                             : "l"(nrow + s * H + d0 + q * 8 + t4 * 2));
-            }
-        }
-    }
-
     const unsigned int n_steps = rank / HUM8_BK;
     auto prefetch = [&](unsigned int step, unsigned int stage) {
         const unsigned int k0 = step * HUM8_BK;
@@ -1472,7 +1450,22 @@ __device__ __forceinline__ void hc_up_mix_fp8_body(
         __syncthreads();
     }
 
-    // Load per-column up_t_scale once into registers (16 float2s).
+    // Coalesced epilogue staging of normed_q [HUM_BM, 4, 32] (16,384 B) into now-free smem_A
+    // (20,480 B) via 4x 16-byte cp.async.ca per thread, replacing 32 uncoalesced 2-byte loads.
+    static_assert(HUM_BM * HUM_HC * HUM_BD <= sizeof(smem_A), "normed_q staging fits in smem_A");
+    unsigned char (*smem_nq)[HUM_HC][HUM_BD] =
+        reinterpret_cast<unsigned char (*)[HUM_HC][HUM_BD]>(&smem_A[0][0][0]);
+    #pragma unroll
+    for (unsigned int c = threadIdx.x; c < (HUM_BM * HUM_HC * HUM_BD) / 16u; c += 256u) {
+        const unsigned int r = c >> 3;
+        const unsigned int s = (c >> 1) & 3u;
+        const unsigned int col16 = (c & 1u) << 4;
+        const unsigned int srow = (m0 + r < T) ? (m0 + r) : 0u;
+        hum_cp16(&smem_nq[r][s][col16], normed_q + (size_t)srow * hc_dim + (size_t)s * H + d0 + col16);
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+
+    // Load per-column up_t_scale + per-row low_scale & normed_sf while normed_q transfers.
     float2 usc[HUM_BD / 8][HUM_HC];
     #pragma unroll
     for (unsigned int q = 0; q < HUM_BD / 8; ++q) {
@@ -1482,10 +1475,25 @@ __device__ __forceinline__ void hc_up_mix_fp8_body(
             usc[q][s] = *reinterpret_cast<const float2*>(up_t_scale + (size_t)s * H + d);
         }
     }
-
+    unsigned char nsf[2][HUM_HC];
+    float ls[2];
     #pragma unroll
     for (unsigned int half = 0; half < 2; ++half) {
         const unsigned int row = m0 + warp * 16 + g + half * 8;
+        const unsigned int srow = (row < T) ? row : 0u;
+        ls[half] = low_scale[srow];
+        #pragma unroll
+        for (unsigned int s = 0; s < HUM_HC; ++s) {
+            nsf[half][s] = normed_sf[mx_sf_offset(srow, (s * H + d0) >> 5, norm_sf_pad)];
+        }
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+
+    #pragma unroll
+    for (unsigned int half = 0; half < 2; ++half) {
+        const unsigned int lrow = warp * 16 + g + half * 8;
+        const unsigned int row = m0 + lrow;
         if (!MX && row >= T) continue;
         unsigned int ybits[HUM_BD / 8];
         const float lscale = ls[half];
@@ -1501,8 +1509,10 @@ __device__ __forceinline__ void hc_up_mix_fp8_body(
                 const float u1 = acc[nt][half * 2 + 1] * lscale * us.y;
                 const unsigned char sf_b = nsf[half][s];
                 const float ns = (sf_b > 0u) ? __uint_as_float((unsigned int)sf_b << 23) : 0.0f;
+                const unsigned short nq2 = *reinterpret_cast<const unsigned short*>(
+                    &smem_nq[lrow][s][q * 8u + t4 * 2u]);
                 const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(
-                    static_cast<__nv_fp8x2_storage_t>(nqr[half][q][s]), __NV_E4M3);
+                    static_cast<__nv_fp8x2_storage_t>(nq2), __NV_E4M3);
                 const float2 nf = __half22float2(*reinterpret_cast<const __half2*>(&hr));
                 mixed0 += qhc_sigmoid(u0) * (nf.x * ns);
                 mixed1 += qhc_sigmoid(u1) * (nf.y * ns);

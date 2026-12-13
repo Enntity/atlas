@@ -41,7 +41,7 @@ __device__ __forceinline__ unsigned int w4_swz(unsigned int r, unsigned int j) {
 
 __device__ __forceinline__ void w4_cp16(void* dst, const void* src, bool pred) {
     const unsigned int d = (unsigned int)__cvta_generic_to_shared(dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(d), "l"(src), "r"(pred ? 16u : 0u));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" ::"r"(d), "l"(src), "r"(pred ? 16u : 0u));
 }
 template <unsigned int N = W4_SROW>
 __device__ __forceinline__ void w4_cps(void* dst, const void* src, bool pred) {

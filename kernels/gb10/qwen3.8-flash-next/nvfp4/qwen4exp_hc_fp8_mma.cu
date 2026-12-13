@@ -112,7 +112,8 @@ __device__ __forceinline__ uint2 hcm8_ld_s4(const void* p) {
     return w;
 }
 __device__ __forceinline__ void hcm8_ld_u32(const void* p, unsigned& w) {
-    asm("ld.global.ca" HCM_LDW_HINT ".u32 %0, [%1];" : "=r"(w) : "l"(p));
+    // Used exclusively by hcm8_finish*: L1::no_allocate keeps normed/low resident in L1.
+    asm("ld.global.L1::no_allocate" HCM_LDW_HINT ".u32 %0, [%1];" : "=r"(w) : "l"(p));
 }
 __device__ __forceinline__ void hcm8_ld_v2(const void* p, unsigned (&w)[2]) {
     asm("ld.global.ca" HCM_LDW_HINT ".v2.u32 {%0, %1}, [%2];"

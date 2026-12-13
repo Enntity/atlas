@@ -219,6 +219,109 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_down(
     }
 }
 
+// Per-16-element E2M1 + UE8M0 quantization helper for compact W4A4 down slot output.
+// Quantizes 16 floats held across lanes c = 0..3 (4 values/lane) into 8 packed bytes
+// + 1 power-of-2 UE8M0 scale (full FP32 exponent range, zero saturation/underflow).
+__device__ __forceinline__ unsigned int w4_e2m1x2_pack(float lo, float hi) {
+    unsigned int out = 0u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %2, %1; cvt.u32.u8 %0, q; }"
+        : "=r"(out) : "f"(lo), "f"(hi));
+#else
+    auto q1 = [](float x) -> unsigned int {
+        const float m = fabsf(x);
+        unsigned int c = (m <= 0.25f) ? 0u : (m < 0.75f) ? 1u : (m <= 1.25f) ? 2u
+                       : (m < 1.75f) ? 3u : (m <= 2.5f) ? 4u : (m < 3.5f) ? 5u
+                       : (m <= 5.0f) ? 6u : 7u;
+        return (c != 0u && x < 0.0f) ? (c | 8u) : c;
+    };
+    out = q1(lo) | (q1(hi) << 4);
+#endif
+    return out;
+}
+
+// ── 3a-fp4. Compact per-16 E2M1 + UE8M0 down output (3.55x smaller than BF16) ──
+// Writes slot_q [rows, N/2] and slot_s [rows, N/16] inside existing expert_down_out,
+// cutting down-write + unpermute-read DRAM traffic from 86 GB -> 24 GB per 32K prefill.
+// Grid: (N / 128, row tiles (strided), num_experts), Block 256.
+extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_down_fp4(
+    const unsigned char* __restrict__ act, const unsigned char* __restrict__ act_scale,
+    const unsigned long long* __restrict__ packed_ptrs,
+    const unsigned long long* __restrict__ scale_ptrs,
+    const float* __restrict__ alpha,
+    unsigned char* __restrict__ slot_q,                                                 // [rows, N/2]
+    unsigned char* __restrict__ slot_s,                                                 // [rows, N/16]
+    const int* __restrict__ expert_offsets,
+    const unsigned int num_experts,
+    const unsigned int N,
+    const unsigned int K
+) {
+    __shared__ __align__(16) W4Smem sm;
+    const unsigned int e = blockIdx.z;
+    if (e >= num_experts) return;
+    const int m_start = expert_offsets[e], M = expert_offsets[e + 1] - m_start;
+    const unsigned char* B = (const unsigned char*)packed_ptrs[e];
+    if (M <= 0 || B == nullptr) return;
+    const unsigned char* S = (const unsigned char*)scale_ptrs[e];
+    const float a = alpha[e];
+    const unsigned int n0 = blockIdx.x * 128u;
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned int q = lane >> 2, c = lane & 3u, wm = warp & 1u, wn = warp >> 1;
+    const unsigned int grp0 = (n0 + 16u * wn) >> 4;
+    const unsigned int grp1 = (n0 + 64u + 16u * wn) >> 4;
+    const size_t q_stride = N >> 1;
+    const size_t s_stride = N >> 4;
+
+    for (unsigned int m0 = blockIdx.y * W4_BM; m0 < (unsigned int)M; m0 += gridDim.y * W4_BM) {
+        const unsigned int rows_left = (unsigned int)M - m0;
+        w4_rows(sm, nullptr, (unsigned int)m_start + m0, rows_left);
+        float acc[16][4];
+        w4_tile(sm, acc, act, act_scale, K, rows_left, B, S, n0, B, S, n0 + 64u);
+        #pragma unroll
+        for (unsigned int mt = 0; mt < 4u; ++mt) {
+            #pragma unroll
+            for (unsigned int h = 0; h < 2u; ++h) {
+                const unsigned int lr = wm * 64u + mt * 16u + q + 8u * h;
+                const bool live = (lr < rows_left);
+                const size_t row = (size_t)m_start + m0 + lr;
+                #pragma unroll
+                for (unsigned int blk = 0; blk < 2u; ++blk) {
+                    const unsigned int jb = blk * 2u;
+                    const float v0 = __fmul_rn(acc[mt * 4u + jb + 0u][2u * h + 0u], a);
+                    const float v1 = __fmul_rn(acc[mt * 4u + jb + 0u][2u * h + 1u], a);
+                    const float v2 = __fmul_rn(acc[mt * 4u + jb + 1u][2u * h + 0u], a);
+                    const float v3 = __fmul_rn(acc[mt * 4u + jb + 1u][2u * h + 1u], a);
+                    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                    unsigned int sf = 0u;
+                    float inv_s = 0.0f;
+                    if (amax > 0.0f) {
+                        const unsigned int bits = __float_as_uint(amax * (1.0f / 6.0f));
+                        unsigned int exp_b = (bits + 0x007FFFFFu) >> 23;
+                        exp_b = min(max(exp_b, 1u), 253u);
+                        sf = exp_b;
+                        inv_s = __uint_as_float((254u - exp_b) << 23);
+                    }
+                    const unsigned int b_lo = w4_e2m1x2_pack(v0 * inv_s, v1 * inv_s);
+                    const unsigned int b_hi = w4_e2m1x2_pack(v2 * inv_s, v3 * inv_s);
+                    const unsigned int mine = b_lo | (b_hi << 16);
+                    const unsigned int pair = mine | (__shfl_xor_sync(0xffffffffu, mine, 1) << 8);
+                    const unsigned int other = __shfl_xor_sync(0xffffffffu, pair, 2);
+                    if (c == 0u && live) {
+                        const unsigned int grp = (blk == 0u) ? grp0 : grp1;
+                        const unsigned int lo = (pair & 0xFFFFu) | (other << 16);
+                        const unsigned int hi = (pair >> 16) | (other & 0xFFFF0000u);
+                        *reinterpret_cast<uint2*>(slot_q + row * q_stride + (size_t)grp * 8u) =
+                            make_uint2(lo, hi);
+                        slot_s[row * s_stride + grp] = (unsigned char)sf;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ── 3b. Initialize `moe_output` with gated shared-expert output before direct scatter ──
 // Grid: (num_tokens, 1, 1), Block: 256.
 extern "C" __global__ void moe_w4a4_init_shared_out(
