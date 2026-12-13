@@ -38,20 +38,16 @@ impl Qwen3AttentionLayer {
         let kv_bytes = (nkv * hd) as usize * bf16;
         let k_scratch = fwd.buffers.attn_output();
         let v_scratch = k_scratch.offset(n * kv_bytes);
+        let _w8a8_qkv_reuse = (n > ops::MXFP8_PROJ_MAX_GEMV_ROWS
+            && ops::qwen4exp_w8a8::wide_fast())
+        .then(ops::qwen4exp_w8a8::begin_quant_reuse);
+        let mut fused_qkv = false;
         let has_nvfp4 = self
             .mx8_rt
             .as_ref()
             .is_some_and(|rt| rt.decode_nvfp4.is_some());
-        let w8a8_min = if has_nvfp4 {
-            64
-        } else {
-            ops::MXFP8_PROJ_MAX_GEMV_ROWS
-        };
-        let _w8a8_qkv_reuse = (n > w8a8_min && ops::qwen4exp_w8a8::wide_fast())
-            .then(ops::qwen4exp_w8a8::begin_quant_reuse);
-        let mut fused_qkv = false;
         if has_nvfp4
-            && !(n > w8a8_min && ops::qwen4exp_w8a8::wide_fast())
+            && !(n > ops::MXFP8_PROJ_MAX_GEMV_ROWS && ops::qwen4exp_w8a8::wide_fast())
             && let (Some(q_p), Some(k_p), Some(v_p), Some(rt)) = (
                 self.q_weight.as_ref().and_then(|w| w.as_mxfp8()),
                 self.k_weight.as_ref().and_then(|w| w.as_mxfp8()),

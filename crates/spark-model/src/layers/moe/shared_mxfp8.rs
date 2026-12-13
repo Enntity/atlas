@@ -524,7 +524,7 @@ impl MoeLayer {
             );
             return self.join_mxfp8_shared(ctx, stream);
         }
-        let wide_w8a8 = ops::qwen4exp_w8a8::wide_fast() && rows > if mx.gu_nvfp4.is_some() { 64 } else { ops::MXFP8_PROJ_MAX_GEMV_ROWS };
+        let wide_w8a8 = ops::qwen4exp_w8a8::wide_fast() && rows > ops::MXFP8_PROJ_MAX_GEMV_ROWS;
         if (exact && !wide_w8a8) || mx.w8a8.is_none() {
             return mx.decode(ctx.gpu, input, rows, act, down_out, stream);
         }

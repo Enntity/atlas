@@ -26,8 +26,8 @@
 static constexpr unsigned Q2_CAND_STRIDE = 2048u;
 static constexpr unsigned Q2_BUCKET0_CAP = 512u;
 static constexpr unsigned Q2_BUCKET1_CAP = 1536u;
-static constexpr float Q2_MARGIN_HI = 3.5f;
-static constexpr float Q2_MARGIN_LO = 7.5f;
+static constexpr float Q2_MARGIN_HI = 5.0f;
+static constexpr float Q2_MARGIN_LO = 12.0f;
 
 // Pre-encoded __half2 pairs for every 4-bit pair of 2-bit codes (lo, hi) in {0,1,2,3}:
 // 0.0h = 0x0000, 1.0h = 0x3C00, 2.0h = 0x4000, 3.0h = 0x4200.
@@ -367,7 +367,9 @@ extern "C" __global__ void lm_head_q2_filter(
 }
 
 // Grid: (64, rows, 1), Block: (256, 1, 1).
-// Exact FP32->BF16 dot product on every candidate column from unmodified BF16 W.
+// Exact FP32->BF16 dot product on every candidate column from unmodified BF16 W,
+// matching `bf16_gemv_m32`'s exact 4-warp m16n8k16 K-split and reduction order
+// bit-for-bit (0-ULP parity with full BF16 lm_head).
 extern "C" __global__ void __launch_bounds__(256, 2) lm_head_q2_refine_bf16(
     const __nv_bfloat16* __restrict__ X,
     const __nv_bfloat16* __restrict__ W,
@@ -384,6 +386,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) lm_head_q2_refine_bf16(
     if (tot == 0u) return;
 
     __shared__ __align__(16) __nv_bfloat16 s_x[2560];
+    __shared__ float s_red[2][2][8];
     const unsigned tid = threadIdx.x;
     const unsigned k_u4 = K >> 3;
     for (unsigned idx = tid; idx < k_u4; idx += 256u) {
@@ -392,36 +395,74 @@ extern "C" __global__ void __launch_bounds__(256, 2) lm_head_q2_refine_bf16(
     }
     __syncthreads();
 
-    const unsigned warp = tid >> 5;
+    const unsigned grp = tid >> 7;        // 0..1 (two 4-warp groups per CTA)
+    const unsigned warp = (tid >> 5) & 3u; // 0..3 (matches bf16_gemv_m32 K-split)
     const unsigned lane = tid & 31u;
-    const unsigned stride_warps = gridDim.x * 8u;
+    const unsigned gid = lane >> 2;       // 0..7 (8 candidates per group)
+    const unsigned t4 = lane & 3u;        // 0..3
+    const unsigned stages = K >> 8;       // K / 256
+    const unsigned stride_cands = gridDim.x * 16u;
+    const unsigned n_iters = (tot + stride_cands - 1u) / stride_cands;
 
-    for (unsigned idx = blockIdx.x * 8u + warp; idx < tot; idx += stride_warps) {
-        const unsigned n = (idx < c0)
-            ? cand_ids[(size_t)r * Q2_CAND_STRIDE + idx]
-            : cand_ids[(size_t)r * Q2_CAND_STRIDE + Q2_BUCKET0_CAP + (idx - c0)];
-        const uint4* wrow = reinterpret_cast<const uint4*>(W + (size_t)n * K);
-        const uint4* xrow = reinterpret_cast<const uint4*>(s_x);
-        float sum = 0.0f;
-        for (unsigned j = lane; j < k_u4; j += 32u) {
-            const uint4 wv = __ldcs(&wrow[j]);
-            const uint4 xv = xrow[j];
-            const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
-            const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
-            #pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                const float2 wf = __bfloat1622float2(wb[m]);
-                const float2 xf = __bfloat1622float2(xb[m]);
-                sum = fmaf(wf.x, xf.x, sum);
-                sum = fmaf(wf.y, xf.y, sum);
+    for (unsigned it = 0u; it < n_iters; ++it) {
+        const unsigned base = it * stride_cands + (blockIdx.x * 2u + grp) * 8u;
+        const unsigned cidx = base + gid;
+        const bool valid = cidx < tot;
+        const unsigned n = valid
+            ? ((cidx < c0)
+                ? cand_ids[(size_t)r * Q2_CAND_STRIDE + cidx]
+                : cand_ids[(size_t)r * Q2_CAND_STRIDE + Q2_BUCKET0_CAP + (cidx - c0)])
+            : 0u;
+        const unsigned n_even = __shfl_sync(0xffffffffu, n, (2u * t4) << 2);
+        const unsigned n_odd  = __shfl_sync(0xffffffffu, n, (2u * t4 + 1u) << 2);
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (base < tot) {
+            for (unsigned st = 0u; st < stages; ++st) {
+                #pragma unroll
+                for (unsigned kk = 0u; kk < 4u; ++kk) {
+                    const unsigned kg = st * 256u + (warp * 4u + kk) * 16u;
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_x[kg + 2u * t4]);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_x[kg + 8u + 2u * t4]);
+                    const uint32_t b0 = valid
+                        ? __ldcs(reinterpret_cast<const uint32_t*>(W + (size_t)n * K + kg + 2u * t4))
+                        : 0u;
+                    const uint32_t b1 = valid
+                        ? __ldcs(reinterpret_cast<const uint32_t*>(W + (size_t)n * K + kg + 8u + 2u * t4))
+                        : 0u;
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                        : "r"(a0), "r"(a0), "r"(a2), "r"(a2), "r"(b0), "r"(b1));
+                }
             }
         }
-        #pragma unroll
-        for (unsigned off = 16u; off > 0u; off >>= 1) {
-            sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        if (warp >= 2u && gid == 0u) {
+            s_red[grp][warp - 2u][2u * t4]      = acc[0];
+            s_red[grp][warp - 2u][2u * t4 + 1u] = acc[1];
         }
-        if (lane == 0u) {
-            out[(size_t)r * pitch + n] = __float2bfloat16(sum);
+        __syncthreads();
+        if (warp < 2u && gid == 0u) {
+            acc[0] += s_red[grp][warp][2u * t4];
+            acc[1] += s_red[grp][warp][2u * t4 + 1u];
         }
+        __syncthreads();
+        if (warp == 1u && gid == 0u) {
+            s_red[grp][0][2u * t4]      = acc[0];
+            s_red[grp][0][2u * t4 + 1u] = acc[1];
+        }
+        __syncthreads();
+        if (warp == 0u && gid == 0u) {
+            acc[0] += s_red[grp][0][2u * t4];
+            acc[1] += s_red[grp][0][2u * t4 + 1u];
+            if (base + 2u * t4 < tot) {
+                out[(size_t)r * pitch + n_even] = __float2bfloat16(acc[0]);
+            }
+            if (base + 2u * t4 + 1u < tot) {
+                out[(size_t)r * pitch + n_odd] = __float2bfloat16(acc[1]);
+            }
+        }
+        __syncthreads();
     }
 }

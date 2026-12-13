@@ -55,22 +55,17 @@ impl Qwen3SsmLayer {
                 GdnProj::Qkvz => &mx8.qkvz,
                 GdnProj::Out => &mx8.out,
             };
-            let nvfp4 = match proj {
-                GdnProj::Qkvz => mx8.qkvz_nvfp4.as_ref(),
-                GdnProj::Out => mx8.out_nvfp4.as_ref(),
-            };
-            let w8a8_min = if nvfp4.is_some() {
-                64
-            } else {
-                ops::MXFP8_PROJ_MAX_GEMV_ROWS
-            };
-            if rows > w8a8_min
+            if rows > ops::MXFP8_PROJ_MAX_GEMV_ROWS
                 && ops::qwen4exp_w8a8::wide_fast()
                 && let Some(w) = &mx8.w8a8
                 && w.project(ctx.gpu, ctx.buffers, p, input, output, rows, stream)?
             {
                 return Ok(true);
             }
+            let nvfp4 = match proj {
+                GdnProj::Qkvz => mx8.qkvz_nvfp4.as_ref(),
+                GdnProj::Out => mx8.out_nvfp4.as_ref(),
+            };
             if let Some(qw) = nvfp4
                 && ops::skinny_mma::launch_w4a16_direct(
                     ctx.gpu, qw, input, output, rows, p.n, p.k, stream,
