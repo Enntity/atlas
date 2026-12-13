@@ -54,8 +54,10 @@ __device__ __forceinline__ unsigned long long w4_pol_el() {
     return p;
 }
 __device__ __forceinline__ void w4_cp16(void* dst, const void* src, bool pred, unsigned long long pol) {
-    const unsigned int d = (unsigned int)__cvta_generic_to_shared(dst);
+    unsigned int d = (unsigned int)__cvta_generic_to_shared(dst);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("{ .reg .u32 t; mov.u32 t, %%tid.x; shr.u32 t, t, 20; add.u32 %0, %0, t; }"
+                 : "+r"(d));
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
                  :: "r"(d), "l"(src), "r"(pred ? 16u : 0u), "l"(pol));
 #else
@@ -64,15 +66,9 @@ __device__ __forceinline__ void w4_cp16(void* dst, const void* src, bool pred, u
 #endif
 }
 template <unsigned int N = W4_SROW>
-__device__ __forceinline__ void w4_cps(void* dst, const void* src, bool pred, unsigned long long pol) {
+__device__ __forceinline__ void w4_cps(void* dst, const void* src, bool pred) {
     const unsigned int d = (unsigned int)__cvta_generic_to_shared(dst);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], %2, %3, %4;"
-                 :: "r"(d), "l"(src), "n"(N), "r"(pred ? N : 0u), "l"(pol));
-#else
-    (void)pol;
     asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;" ::"r"(d), "l"(src), "n"(N), "r"(pred ? N : 0u));
-#endif
 }
 
 // Four 8x8 b16 matrices from shared memory, one 16-byte row address a lane (lanes 8m ..
@@ -163,11 +159,11 @@ __device__ __forceinline__ void w4_tile(
             if (!MX8 || s % 2 == 0) {
                 if (tid < W4_BM) {
                     const bool valid = tid < rows_left;
-                    w4_cps<SN>(&sm.as[sb][tid][0], As + (size_t)(valid ? sm.tok[tid] : 0) * ks + so, valid, pol_ef);
+                    w4_cps<SN>(&sm.as[sb][tid][0], As + (size_t)(valid ? sm.tok[tid] : 0) * ks + so, valid);
                 } else {
                     const unsigned int col = tid - W4_BM;
                     const unsigned char* src = col < 64 ? S0 + (size_t)(n0 + col) * ks : S1 + (size_t)(n1 + col - 64) * ks;
-                    w4_cps<SN>(&sm.bs[sb][col][0], src + so, true, pol_el);
+                    w4_cps<SN>(&sm.bs[sb][col][0], src + so, true);
                 }
             }
         }

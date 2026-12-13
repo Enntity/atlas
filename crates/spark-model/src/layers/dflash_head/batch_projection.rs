@@ -7,7 +7,7 @@ impl BlockDiffusionDraftHead {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_staged_projection(
         &self,
-        batch_size: u32,
+        total_rows: u32,
         src: spark_runtime::gpu::DevicePtr,
         weight: &crate::weight_map::DenseWeight,
         weight_fp8: &Option<crate::weight_map::Fp8DenseWeight>,
@@ -19,9 +19,6 @@ impl BlockDiffusionDraftHead {
         ctx: &crate::layer::ForwardContext,
         stream: u64,
     ) -> Result<()> {
-        let total_rows = batch_size
-            .checked_mul(self.gamma as u32)
-            .ok_or_else(|| anyhow::anyhow!("DFlash staged projection row overflow"))?;
         // ATLAS_DFLASH_NVFP4_TC: the serial block takes the same twin on the
         // tensor-core tiers, so the staged rows do too (32-row pieces).
         if self.twins.nvfp4_tc

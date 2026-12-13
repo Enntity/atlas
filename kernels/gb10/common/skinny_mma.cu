@@ -500,6 +500,13 @@ __device__ __forceinline__ void sk_run_wide_o2(const __nv_bfloat16* __restrict__
     }
     nxt[0] = cur[0];
     nxt[1] = cur[1];
+    const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+    const __nv_bfloat16* a_row[NT];
+#pragma unroll
+    for (int tt = 0; tt < NT; tt++) {
+        const unsigned row = 8u * tt + g;
+        a_row[tt] = (row < M) ? (A + (unsigned long long)row * K + F::RUN * c) : nullptr;
+    }
     for (unsigned ch = warp; ch < chunks; ch += SK_WARPS) {
         if (ch + SK_WARPS < chunks) {
             sk_load_w<false>(nxt[0], w[0], ch + SK_WARPS, c);
@@ -511,30 +518,27 @@ __device__ __forceinline__ void sk_run_wide_o2(const __nv_bfloat16* __restrict__
             bm_scales(cur[o].s0, sc[o][0]);
             bm_scales(cur[o].s1, sc[o][1]);
         }
+        const unsigned kb = ch * F::KC;
 #pragma unroll
-        for (int tp = 0; tp < NT; tp += 2) {
-            if (8u * tp >= M) break;
-            uint4 x[2][F::XV];
-            sk_load_a<false, 2>(x, A + (unsigned long long)(8u * tp) * K, K, M - 8u * tp, g, ch, c);
+        for (int q = 0; q < 8; q++) {
+            uint4 xq[NT];
 #pragma unroll
-            for (int q = 0; q < 8; q++) {
+            for (int tt = 0; tt < NT; tt++) {
+                xq[tt] = a_row[tt] ? sk_lda(a_row[tt] + kb + 8 * q) : z4;
+            }
 #pragma unroll
-                for (int o = 0; o < 2; o++) {
-                    const unsigned wq0 = (q < 4) ? ((const unsigned*)&cur[o].w0[0])[q] : ((const unsigned*)&cur[o].w0[1])[q - 4];
-                    const unsigned wq1 = (q < 4) ? ((const unsigned*)&cur[o].w1[0])[q] : ((const unsigned*)&cur[o].w1[1])[q - 4];
-                    const unsigned s0[4] = {sc[o][0][q >> 1], sc[o][0][q >> 1], sc[o][0][q >> 1], sc[o][0][q >> 1]};
-                    const unsigned s1[4] = {sc[o][1][q >> 1], sc[o][1][q >> 1], sc[o][1][q >> 1], sc[o][1][q >> 1]};
-                    unsigned d0[4], d1[4];
-                    bm_dequant4(wq0, s0, d0);
-                    bm_dequant4(wq1, s1, d1);
+            for (int o = 0; o < 2; o++) {
+                const unsigned wq0 = (q < 4) ? ((const unsigned*)&cur[o].w0[0])[q] : ((const unsigned*)&cur[o].w0[1])[q - 4];
+                const unsigned wq1 = (q < 4) ? ((const unsigned*)&cur[o].w1[0])[q] : ((const unsigned*)&cur[o].w1[1])[q - 4];
+                const unsigned s0[4] = {sc[o][0][q >> 1], sc[o][0][q >> 1], sc[o][0][q >> 1], sc[o][0][q >> 1]};
+                const unsigned s1[4] = {sc[o][1][q >> 1], sc[o][1][q >> 1], sc[o][1][q >> 1], sc[o][1][q >> 1]};
+                unsigned d0[4], d1[4];
+                bm_dequant4(wq0, s0, d0);
+                bm_dequant4(wq1, s1, d1);
 #pragma unroll
-                    for (int h = 0; h < 2; h++) {
-                        const int j = 2 * q + h;
-#pragma unroll
-                        for (int tt = 0; tt < 2; tt++)
-                            sk_mma_add(acc[o][tp + tt], d0[2 * h], d1[2 * h], d0[2 * h + 1], d1[2 * h + 1],
-                                       sk_b0<8>(x[tt], j), sk_b1<8>(x[tt], j));
-                    }
+                for (int tt = 0; tt < NT; tt++) {
+                    sk_mma_add(acc[o][tt], d0[0], d1[0], d0[1], d1[1], xq[tt].x, xq[tt].y);
+                    sk_mma_add(acc[o][tt], d0[2], d1[2], d0[3], d1[3], xq[tt].z, xq[tt].w);
                 }
             }
         }
@@ -625,7 +629,13 @@ extern "C" __global__ void __launch_bounds__(SK_WARPS * 32, 1) skinny_w4a16_w8(S
 extern "C" __global__ void __launch_bounds__(SK_WARPS * 32, 1) skinny_w4a16_w16(SK_W4_PARAMS) {
     sk_w4a16_wide<16>(SK_W4_ARGS);
 }
-// Two output tiles a CTA (grid: ceil(tiles / 2)), up to 64 rows.
+// Two output tiles a CTA (grid: ceil(tiles / 2)), up to 32 (x4) or 64 (x8) rows.
+extern "C" __global__ void __launch_bounds__(SK_WARPS * 32, 2) skinny_w4a16_x4(SK_W4_PARAMS) {
+    atlas_pdl_enter();
+    const SkPart p0{P0, S0, nullptr, __fmul_rn(s0, 256.0f), C0, N0, SkCol{0u, 0u}};
+    const SkPart p1{P1, S1, nullptr, __fmul_rn(s1, 256.0f), C1, N1, SkCol{0u, 0u}};
+    sk_run_wide_o2<4>(A, M, K, c_stride, p0, p1);
+}
 extern "C" __global__ void __launch_bounds__(SK_WARPS * 32, 1) skinny_w4a16_x8(SK_W4_PARAMS) {
     atlas_pdl_enter();
     const SkPart p0{P0, S0, nullptr, __fmul_rn(s0, 256.0f), C0, N0, SkCol{0u, 0u}};
@@ -667,6 +677,11 @@ extern "C" __global__ void __launch_bounds__(SK_WARPS * 32, 1) skinny_qg_w8(SK_Q
 }
 extern "C" __global__ void __launch_bounds__(SK_WARPS * 32, 1) skinny_qg_w16(SK_QG_PARAMS) {
     sk_qg_wide<16>(A, M, K, P, S, s2, C, N, heads, head_dim);
+}
+extern "C" __global__ void __launch_bounds__(SK_WARPS * 32, 2) skinny_qg_x4(SK_QG_PARAMS) {
+    atlas_pdl_enter();
+    const SkPart p{P, S, nullptr, __fmul_rn(s2, 256.0f), C, N, SkCol{heads, head_dim}};
+    sk_run_wide_o2<4>(A, M, K, N, p, p);
 }
 extern "C" __global__ void __launch_bounds__(SK_WARPS * 32, 1) skinny_qg_x8(SK_QG_PARAMS) {
     atlas_pdl_enter();

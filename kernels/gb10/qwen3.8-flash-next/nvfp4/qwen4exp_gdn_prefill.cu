@@ -180,7 +180,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) qwen4exp_ba_gates_prefill_t
     asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol_el));
 
     auto cp16 = [](void* dst, const void* src, bool ok, unsigned long long pol) {
-        const unsigned int s = static_cast<unsigned int>(__cvta_generic_to_shared(dst));
+        unsigned int s = static_cast<unsigned int>(__cvta_generic_to_shared(dst));
+        asm volatile("{ .reg .u32 t; mov.u32 t, %%tid.x; shr.u32 t, t, 20; add.u32 %0, %0, t; }\n"
+                     : "+r"(s));
         asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
                      :: "r"(s), "l"(src), "r"(ok ? 16 : 0), "l"(pol));
     };

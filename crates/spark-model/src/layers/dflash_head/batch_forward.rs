@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! One non-authoritative native `[B, gamma]` drafter layer.
-//!
-//! The caller owns admission and cache-readiness gates. This method mirrors the
-//! serial layer operation order and leaves the next layer input in
-//! `batch_query_embed`; final logits/Markov and returned drafts remain serial.
-//! The layer runs as four pieces in order (attention, projection, MLP,
-//! residual) so the rank-split batched propose (`rank_split_batch`) can put
-//! its swaps around the MLP.
+//! One non-authoritative native `[B, gamma]` drafter layer (attention,
+//! projection, MLP, residual stages).
 
 use anyhow::Result;
 use spark_runtime::gpu::DevicePtr;
@@ -185,17 +179,7 @@ impl BlockDiffusionDraftHead {
                 ),
             ] {
                 self.run_staged_projection(
-                    batch_size,
-                    self.batch_norm,
-                    weight,
-                    fp8,
-                    nvfp4,
-                    mx,
-                    output,
-                    width,
-                    hidden,
-                    ctx,
-                    stream,
+                    batch_rows, self.batch_norm, weight, fp8, nvfp4, mx, output, width, hidden, ctx, stream,
                 )?;
             }
         }
@@ -330,17 +314,8 @@ impl BlockDiffusionDraftHead {
         if phases.project {
             let mx = layer.mx.as_ref();
             self.run_staged_projection(
-                batch_size,
-                self.batch_attn_out,
-                &layer.o_proj,
-                &layer.o_proj_fp8,
-                &layer.o_proj_nvfp4,
-                mx.map(|mx| &mx.o_proj),
-                self.batch_attn_proj,
-                hidden,
-                q_dim,
-                ctx,
-                stream,
+                batch_rows, self.batch_attn_out, &layer.o_proj, &layer.o_proj_fp8, &layer.o_proj_nvfp4,
+                mx.map(|mx| &mx.o_proj), self.batch_attn_proj, hidden, q_dim, ctx, stream,
             )?;
         }
         if !phases.finish {
@@ -394,7 +369,7 @@ impl BlockDiffusionDraftHead {
     /// Gate/up, SiLU and down into `batch_mlp_down`.
     pub(super) fn batched_mlp(&self, layer_idx: usize, a: &BatchLayerArgs) -> Result<()> {
         let BatchLayerArgs {
-            batch_size,
+            batch_rows,
             ctx,
             stream,
             ..
@@ -407,7 +382,7 @@ impl BlockDiffusionDraftHead {
                 mlp_elements,
                 ..
             },
-        ) = self.batched_layer(layer_idx, a.batch_rows)?;
+        ) = self.batched_layer(layer_idx, batch_rows)?;
         let mx = layer.mx.as_ref();
         for (weight, fp8, nvfp4, mx, output) in [
             (
@@ -426,7 +401,7 @@ impl BlockDiffusionDraftHead {
             ),
         ] {
             self.run_staged_projection(
-                batch_size,
+                batch_rows,
                 self.batch_norm,
                 weight,
                 fp8,
@@ -449,7 +424,7 @@ impl BlockDiffusionDraftHead {
             stream,
         )?;
         self.run_staged_projection(
-            batch_size,
+            batch_rows,
             self.batch_mlp_gate,
             &layer.down_proj,
             &layer.down_proj_fp8,
