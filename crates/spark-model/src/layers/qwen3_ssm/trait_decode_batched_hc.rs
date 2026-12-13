@@ -258,40 +258,67 @@ impl Qwen3SsmLayer {
         // `ctx.buffers.moe_output()`, which the FFN below overwrites. Consuming
         // it into the highway first is what makes that safe — same ordering
         // constraint `trait_prefill_hc` documents.
-        ops::hc_post_site(
-            ctx.gpu,
-            self.hc_post_k,
-            hc,
-            out_proj_buf,
-            streams,
-            post,
-            comb,
-            streams,
-            n,
-            h as u32,
-            stream,
-        )?;
-
-        stage!("hc_post_attn");
-
-        // ── MoE sublayer ──
+        // Fuse GDN post + FFN pre-stage via `hc_post_pre_site` (`hc_post_stage_vec*`)
+        // for T <= 32 when decode-width fusion applies (matching `multi_seq/mod.rs`).
         let normed2 = ctx.buffers.norm_output();
-        ops::hc_pre_site_rows(
-            ctx.gpu,
-            self.hc_pre_k,
-            streams,
-            &hc.ffn,
-            hc,
-            normed2,
-            post,
-            comb,
-            ctx.buffers.hc_lowrank_scratch(),
-            n,
-            h as u32,
-            eps,
-            ctx.levers.qwen4exp_hc_rows(),
-            stream,
-        )?;
+        if ctx.levers.qwen4exp_batch_small
+            && n <= 32
+            && hc.ffn.lowrank.is_some()
+            && !ctx.levers.batch_bisect(ops::BISECT_HC)
+        {
+            ops::hc_post_pre_site(
+                ctx.gpu,
+                self.hc_post_k,
+                self.hc_pre_k,
+                hc,
+                out_proj_buf,
+                streams,
+                &hc.ffn,
+                normed2,
+                post,
+                comb,
+                ctx.buffers.hc_lowrank_scratch(),
+                n,
+                h as u32,
+                eps,
+                stream,
+            )?;
+            stage!("hc_post_pre_attn_ffn");
+        } else {
+            ops::hc_post_site(
+                ctx.gpu,
+                self.hc_post_k,
+                hc,
+                out_proj_buf,
+                streams,
+                post,
+                comb,
+                streams,
+                n,
+                h as u32,
+                stream,
+            )?;
+
+            stage!("hc_post_attn");
+
+            // ── MoE sublayer ──
+            ops::hc_pre_site_rows(
+                ctx.gpu,
+                self.hc_pre_k,
+                streams,
+                &hc.ffn,
+                hc,
+                normed2,
+                post,
+                comb,
+                ctx.buffers.hc_lowrank_scratch(),
+                n,
+                h as u32,
+                eps,
+                ctx.levers.qwen4exp_hc_rows(),
+                stream,
+            )?;
+        }
 
         // The batched MoE arms all leave `[num_tokens, h]` in `moe_output`,
         // which is what `hc_post` needs. The non-hc path's per-token fallback

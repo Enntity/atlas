@@ -149,6 +149,33 @@ pub fn dense_gemm_router(
         .launch(stream)
 }
 
+/// 2D register-blocked (`BM=128, BN=64`) order-preserving router GEMM
+/// (`dense_gemm_bf16_router_2d[_f32out]`): bit-identical to `dense_gemm_router`
+/// under `--fmad=false` at ~4-6x speed for prefill `M >= 64`.
+#[allow(clippy::too_many_arguments)]
+pub fn dense_gemm_router_2d(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    input: DevicePtr,
+    weight: &DenseWeight,
+    output: DevicePtr,
+    m: u32,
+    n: u32,
+    k: u32,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil(n, 64), div_ceil(m, 128), 1])
+        .block([16, 16, 1])
+        .arg_ptr(input)
+        .arg_ptr(weight.weight)
+        .arg_ptr(output)
+        .arg_u32(m)
+        .arg_u32(n)
+        .arg_u32(k)
+        .launch(stream)
+}
+
 /// Pipelined tensor-core BF16 GEMM (`dense_gemm_bf16_pipelined`, mma.sync
 /// m16n8k16 + 2-stage cp.async, 128x128 tile; ~40x scalar `dense_gemm` at large
 /// M; grid/block `DENSE_GEMM_BF16_PIPELINED_{TILE,THREADS}`, shared with the

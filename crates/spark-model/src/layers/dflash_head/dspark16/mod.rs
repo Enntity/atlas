@@ -83,16 +83,16 @@ pub(super) fn dspark16_select_conf_k(probs: &[f32], gamma_eff: usize) -> usize {
         return gamma_eff;
     }
     let is_qtip = crate::layers::moe::qtip_backend::qtip_moe_dir_from_env().is_some();
-    // Measured GB10 step latencies (ms) for M = 0..=16 (propose + target verify + commit):
-    // - QTIP 3.25-bpw: M=8 ~25.1ms, M=16 ~32.2ms (+0.89 ms/row)
-    // - Strict FP8:    M=8 ~43.5ms, M=16 ~55.5ms (+1.50 ms/row; M=3 ~29ms, M=4 ~32ms)
+    // Measured GB10 post-Wave-4 step latencies (ms) for M = 0..=16 (propose + target verify + commit):
+    // - QTIP 3.25-bpw: M=8 ~20.0ms, M=16 ~27.2ms (+0.90 ms/row)
+    // - Strict FP8:    M=8 ~37.5ms, M=16 ~51.5ms (+1.75 ms/row; M=3 ~27ms, M=4 ~29ms)
     const COST_QTIP: [f64; 17] = [
-        19.0, 19.0, 19.8, 20.6, 21.5, 22.4, 23.3, 24.2, 25.1, 26.0, 26.9, 27.8, 28.7, 29.6, 30.5,
-        31.4, 32.3,
+        14.0, 14.0, 14.8, 15.6, 16.5, 17.4, 18.2, 19.1, 20.0, 20.9, 21.8, 22.7, 23.6, 24.5, 25.4,
+        26.3, 27.2,
     ];
     const COST_FP8: [f64; 17] = [
-        23.0, 23.0, 26.0, 29.0, 32.0, 35.0, 38.0, 41.0, 44.0, 45.5, 47.0, 48.5, 50.0, 51.5, 53.0,
-        54.5, 56.0,
+        21.0, 21.0, 23.5, 26.0, 28.5, 31.0, 33.2, 35.4, 37.5, 39.2, 41.0, 42.8, 44.5, 46.2, 48.0,
+        49.8, 51.5,
     ];
     let costs = if is_qtip { &COST_QTIP } else { &COST_FP8 };
     let max_m = (gamma_eff + 1).min(16);

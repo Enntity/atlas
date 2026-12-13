@@ -65,6 +65,8 @@ pub(super) struct RowsPath {
     k_radix_rows: KernelHandle,
     k_sparse_attn: KernelHandle,
     k_sparse_attn_gqa8: KernelHandle,
+    k_sparse_attn_gqa8_splitk: KernelHandle,
+    k_sparse_attn_gqa8_reduce: KernelHandle,
     scratch: Mutex<RowsScratch>,
 }
 
@@ -77,6 +79,9 @@ struct RowsScratch {
     sel: DevicePtr,
     /// [QSA_ROWS_MAX, blocks_cap] F32, grown on demand.
     scores: DevicePtr,
+    /// Pre-allocated Split-K partial buffer (<= 64 slots * (8*256 + 16) * 4B = 516 KiB)
+    /// so CUDA graph capture never allocates.
+    splitk_buf: DevicePtr,
     blocks_cap: usize,
 }
 
@@ -125,21 +130,45 @@ impl RowsPath {
              (selection {sel_cap} <= {QSA_SPARSE_MAX_SEL}, attention head_dim {hd_attn} == 256, \
              indexer heads {n_heads} <= 4, indexer head_dim {hd} % 32 == 0)"
         );
-        let [k_score_dec, k_radix_rows, k_sparse_attn, k_sparse_attn_gqa8] = if decode_rows {
+        let [
+            k_score_dec,
+            k_radix_rows,
+            k_sparse_attn,
+            k_sparse_attn_gqa8,
+            k_sparse_attn_gqa8_splitk,
+            k_sparse_attn_gqa8_reduce,
+        ] = if decode_rows {
             [
                 gpu.kernel("qsa_decode_rows", "qsa_score_rows_dec")?,
                 gpu.kernel("qsa_decode_rows", "qsa_select_topk_radix_rows")?,
                 gpu.kernel("qsa_decode_rows", "qsa_sparse_decode_attn")?,
                 crate::layers::try_kernel(gpu, "qsa_decode_rows", "qsa_sparse_decode_attn_gqa8"),
+                crate::layers::try_kernel(
+                    gpu,
+                    "qsa_decode_rows",
+                    "qsa_sparse_decode_attn_gqa8_splitk",
+                ),
+                crate::layers::try_kernel(
+                    gpu,
+                    "qsa_decode_rows",
+                    "qsa_sparse_decode_attn_gqa8_reduce",
+                ),
             ]
         } else {
-            [KernelHandle(0); 4]
+            [KernelHandle(0); 6]
         };
         let scratch = if decode_rows {
+            let splitk_bytes = (64 * 8 * 256 * 4usize).next_multiple_of(256)
+                + (64 * 16 * 4usize).next_multiple_of(256);
             RowsScratch {
                 q: gpu.alloc(QSA_ROWS_MAX * n_heads * hd * 4)?,
                 sel: gpu.alloc(QSA_ROWS_MAX * sel_cap * 4)?,
                 scores: DevicePtr(0),
+                splitk_buf: if k_sparse_attn_gqa8_splitk.0 != 0 && hd_attn == 256 {
+                    gpu.alloc(splitk_bytes)?
+                } else {
+                    DevicePtr(0)
+                },
                 blocks_cap: 0,
             }
         } else {
@@ -147,6 +176,7 @@ impl RowsPath {
                 q: DevicePtr(0),
                 sel: DevicePtr(0),
                 scores: DevicePtr(0),
+                splitk_buf: DevicePtr(0),
                 blocks_cap: 0,
             }
         };
@@ -158,6 +188,8 @@ impl RowsPath {
             k_radix_rows,
             k_sparse_attn,
             k_sparse_attn_gqa8,
+            k_sparse_attn_gqa8_splitk,
+            k_sparse_attn_gqa8_reduce,
             scratch: Mutex::new(scratch),
         })
     }
@@ -365,6 +397,38 @@ impl QsaIndexer {
             && nq == nkv * 8
             && std::env::var("ATLAS_QSA_DECODE_GQA8").as_deref() != Ok("0")
         {
+            let ctas = sel.rows * nkv;
+            let split_k = if ctas <= 8 {
+                8u32
+            } else if ctas <= 16 {
+                4u32
+            } else if ctas <= 32 {
+                2u32
+            } else {
+                1u32
+            };
+            let splitk_buf = self.rows.scratch.lock().splitk_buf;
+            if split_k > 1
+                && (sel.rows as usize * nkv as usize * split_k as usize) <= 64
+                && !splitk_buf.is_null()
+                && self.rows.k_sparse_attn_gqa8_splitk.0 != 0
+                && self.rows.k_sparse_attn_gqa8_reduce.0 != 0
+                && std::env::var("ATLAS_QSA_DECODE_GQA8_SPLITK").as_deref() != Ok("0")
+            {
+                return ops::qsa_sparse_decode_attn_gqa8_splitk(
+                    gpu,
+                    self.rows.k_sparse_attn_gqa8_splitk,
+                    self.rows.k_sparse_attn_gqa8_reduce,
+                    ptrs,
+                    splitk_buf,
+                    geo,
+                    inv_sqrt_d,
+                    q_stride,
+                    sel.rows,
+                    split_k,
+                    stream,
+                );
+            }
             return ops::qsa_sparse_decode_attn_gqa8(
                 gpu,
                 self.rows.k_sparse_attn_gqa8,

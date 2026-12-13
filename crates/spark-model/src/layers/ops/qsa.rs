@@ -356,3 +356,67 @@ pub fn qsa_sparse_decode_attn_gqa8(
         .arg_u32(q_stride)
         .launch(stream)
 }
+
+/// Split-K GQA=8 tensor-core selected-set decode attention + online-softmax reduce.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_sparse_decode_attn_gqa8_splitk(
+    gpu: &dyn GpuBackend,
+    k_split: KernelHandle,
+    k_reduce: KernelHandle,
+    ptrs: [DevicePtr; 6],
+    scratch: DevicePtr,
+    geo: [u32; 8],
+    inv_sqrt_d: f32,
+    q_stride: u32,
+    rows: u32,
+    split_k: u32,
+    stream: u64,
+) -> Result<()> {
+    let [q, k_pool, v_pool, out, table, sel] = ptrs;
+    let [
+        sel_stride,
+        first_pos,
+        ratio,
+        block_topk,
+        nq,
+        nkv,
+        hd,
+        block_size,
+    ] = geo;
+    let slots = rows as usize * nkv as usize * split_k as usize;
+    let o_bytes = (slots * 8 * hd as usize * 4).next_multiple_of(256);
+    let partial_o = scratch;
+    let partial_ml = scratch.offset(o_bytes);
+    KernelLaunch::new(gpu, k_split)
+        .grid([rows, nkv, split_k])
+        .block([64, 1, 1])
+        .arg_ptr(q)
+        .arg_ptr(k_pool)
+        .arg_ptr(v_pool)
+        .arg_ptr(partial_o)
+        .arg_ptr(partial_ml)
+        .arg_ptr(table)
+        .arg_ptr(sel)
+        .arg_u32(sel_stride)
+        .arg_u32(first_pos)
+        .arg_u32(ratio)
+        .arg_u32(block_topk)
+        .arg_u32(nq)
+        .arg_u32(nkv)
+        .arg_u32(hd)
+        .arg_u32(block_size)
+        .arg_f32(inv_sqrt_d)
+        .arg_u32(q_stride)
+        .arg_u32(split_k)
+        .launch(stream)?;
+    KernelLaunch::new(gpu, k_reduce)
+        .grid([rows, nkv, 8])
+        .block([256, 1, 1])
+        .arg_ptr(partial_o)
+        .arg_ptr(partial_ml)
+        .arg_ptr(out)
+        .arg_u32(nq)
+        .arg_u32(nkv)
+        .arg_u32(split_k)
+        .launch(stream)
+}

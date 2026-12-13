@@ -303,6 +303,136 @@ extern "C" __global__ void dense_gemm_bf16_router_f32out(
     dense_gemm_bf16_router_body(A, B, C, M, N, K);
 }
 
+// 2D register-blocked (8x4 outputs/thread) order-preserving router GEMM:
+// BM=128 x BN=64, BK=32, 256 threads (16x16). Transposed float4-aligned SMEM
+// tiles `sA[BK][BM+4]` / `sB[BK][BN+4]` deliver 3 LDS.128 -> 32 FMUL+FADD per
+// k-step while preserving strict ascending k = 0..K-1 accumulation order
+// (bit-identical to `dense_gemm_bf16_router` under `--fmad=false`).
+// Grid: (ceil(N/64), ceil(M/128), 1)   Block: (16, 16, 1).
+#define RG2_BM 128u
+#define RG2_BN 64u
+#define RG2_BK 32u
+#define RG2_NROW 8u
+#define RG2_NCOL 4u
+
+template <typename OutT>
+__device__ __forceinline__ void dense_gemm_bf16_router_2d_body(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ B,
+    OutT* __restrict__ C,
+    unsigned int M,
+    unsigned int N,
+    unsigned int K
+) {
+    __shared__ __align__(16) float sA[RG2_BK][RG2_BM + 4u];
+    __shared__ __align__(16) float sB[RG2_BK][RG2_BN + 4u];
+
+    const unsigned int tid  = threadIdx.y * 16u + threadIdx.x;
+    const unsigned int row0 = blockIdx.y * RG2_BM;
+    const unsigned int col0 = blockIdx.x * RG2_BN;
+    const unsigned int r_base = threadIdx.y * RG2_NROW;
+    const unsigned int c_base = threadIdx.x * RG2_NCOL;
+    const bool a_vec_ok = ((K & 7u) == 0u) && (((unsigned long long)A & 15ULL) == 0ULL);
+    const bool b_vec_ok = ((K & 7u) == 0u) && (((unsigned long long)B & 15ULL) == 0ULL);
+
+    float acc[RG2_NROW][RG2_NCOL];
+    #pragma unroll
+    for (unsigned int i = 0; i < RG2_NROW; ++i) {
+        #pragma unroll
+        for (unsigned int j = 0; j < RG2_NCOL; ++j) acc[i][j] = 0.0f;
+    }
+
+    for (unsigned int kb = 0; kb < K; kb += RG2_BK) {
+        #pragma unroll
+        for (unsigned int it = 0; it < 2u; ++it) {
+            const unsigned int e = (tid + it * 256u) * 8u;
+            const unsigned int r = e >> 5;
+            const unsigned int c = e & 31u;
+            const unsigned int gr = row0 + r;
+            const unsigned int gc = kb + c;
+            if (a_vec_ok && gr < M && gc + 7u < K) {
+                const uint4 v = *reinterpret_cast<const uint4*>(A + (size_t)gr * K + gc);
+                const unsigned short* u = reinterpret_cast<const unsigned short*>(&v);
+                #pragma unroll
+                for (unsigned int j = 0; j < 8u; ++j) {
+                    sA[c + j][r] = __bfloat162float(__ushort_as_bfloat16(u[j]));
+                }
+            } else {
+                #pragma unroll
+                for (unsigned int j = 0; j < 8u; ++j) {
+                    sA[c + j][r] = (gr < M && gc + j < K)
+                        ? __bfloat162float(A[(size_t)gr * K + gc + j]) : 0.0f;
+                }
+            }
+        }
+        {
+            const unsigned int e = tid * 8u;
+            const unsigned int n_loc = e >> 5;
+            const unsigned int c = e & 31u;
+            const unsigned int gn = col0 + n_loc;
+            const unsigned int gc = kb + c;
+            if (b_vec_ok && gn < N && gc + 7u < K) {
+                const uint4 v = *reinterpret_cast<const uint4*>(B + (size_t)gn * K + gc);
+                const unsigned short* u = reinterpret_cast<const unsigned short*>(&v);
+                #pragma unroll
+                for (unsigned int j = 0; j < 8u; ++j) {
+                    sB[c + j][n_loc] = __bfloat162float(__ushort_as_bfloat16(u[j]));
+                }
+            } else {
+                #pragma unroll
+                for (unsigned int j = 0; j < 8u; ++j) {
+                    sB[c + j][n_loc] = (gn < N && gc + j < K)
+                        ? __bfloat162float(B[(size_t)gn * K + gc + j]) : 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll 4
+        for (unsigned int kk = 0; kk < RG2_BK; ++kk) {
+            const float4 a0 = *reinterpret_cast<const float4*>(&sA[kk][r_base]);
+            const float4 a1 = *reinterpret_cast<const float4*>(&sA[kk][r_base + 4u]);
+            const float4 bv = *reinterpret_cast<const float4*>(&sB[kk][c_base]);
+            const float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float b[4]  = {bv.x, bv.y, bv.z, bv.w};
+            #pragma unroll
+            for (unsigned int i = 0; i < RG2_NROW; ++i) {
+                #pragma unroll
+                for (unsigned int j = 0; j < RG2_NCOL; ++j) {
+                    acc[i][j] += av[i] * b[j];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (unsigned int i = 0; i < RG2_NROW; ++i) {
+        const unsigned int gr = row0 + r_base + i;
+        if (gr < M) {
+            #pragma unroll
+            for (unsigned int j = 0; j < RG2_NCOL; ++j) {
+                const unsigned int gn = col0 + c_base + j;
+                if (gn < N) rg_store(C + (size_t)gr * N + gn, acc[i][j]);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3) dense_gemm_bf16_router_2d(
+    const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ B,
+    __nv_bfloat16* __restrict__ C, unsigned int M, unsigned int N, unsigned int K
+) {
+    dense_gemm_bf16_router_2d_body(A, B, C, M, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3) dense_gemm_bf16_router_2d_f32out(
+    const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ B,
+    float* __restrict__ C, unsigned int M, unsigned int N, unsigned int K
+) {
+    dense_gemm_bf16_router_2d_body(A, B, C, M, N, K);
+}
+
 // ─────────────────────────────────────────────────────────────────────────
 // Fix-E: tensor-core pipelined BF16 dense GEMM (dense_gemm_bf16_pipelined).
 //

@@ -268,6 +268,30 @@ impl MoeLayer {
             return self.run_router_bn4(router_in, gate_logits, ctx, stream);
         }
         if self.dense_gemm_router.0 != 0 {
+            if num_tokens >= 64 {
+                let k2d = crate::layers::try_kernel(
+                    ctx.gpu,
+                    "gemm",
+                    if self.router_f32 {
+                        "dense_gemm_bf16_router_2d_f32out"
+                    } else {
+                        "dense_gemm_bf16_router_2d"
+                    },
+                );
+                if k2d.0 != 0 {
+                    return ops::dense_gemm_router_2d(
+                        ctx.gpu,
+                        k2d,
+                        router_in,
+                        &self.weights.gate,
+                        gate_logits,
+                        num_tokens,
+                        num_experts,
+                        hidden_size,
+                        stream,
+                    );
+                }
+            }
             return ops::dense_gemm_router(
                 ctx.gpu,
                 self.dense_gemm_router,

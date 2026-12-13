@@ -91,6 +91,36 @@ pub fn try_qsa_prefill_attn_lean(
     // residency and L1 sharing. Opt-in via `_QSA_LEAN` (same toggle as tc2l)
     // and only compiled on targets that ship `qsa_attn_gqa8` (e.g. qwen4-35b-a3b).
     if shape_ok && s.nq / s.nkv == 8 && tc2_in_force && qsa_lean_requested() && s.rows != 0 {
+        if s.rows >= 4
+            && s.ratio == 4
+            && s.topk <= 512
+            && std::env::var("ATLAS_QSA_GQA8_Q4").as_deref() != Ok("0")
+        {
+            let k4 =
+                crate::layers::try_shipped_kernel(gpu, "qsa_attn_gqa8", "qsa_prefill_attn_gqa8_q4");
+            if k4.0 != 0 {
+                KernelLaunch::new(gpu, k4)
+                    .grid([s.rows.div_ceil(4), s.nkv, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(s.q)
+                    .arg_ptr(s.k_cache)
+                    .arg_ptr(s.v_cache)
+                    .arg_ptr(s.attn_out)
+                    .arg_ptr(s.block_table)
+                    .arg_ptr(s.lists)
+                    .arg_u32(s.first_pos)
+                    .arg_u32(s.topk)
+                    .arg_u32(s.ratio)
+                    .arg_u32(s.block_size)
+                    .arg_u32(s.nq)
+                    .arg_u32(s.nkv)
+                    .arg_u32(s.hd)
+                    .arg_f32(s.inv_sqrt_d)
+                    .arg_u32(s.rows)
+                    .launch(stream)?;
+                return Ok(true);
+            }
+        }
         let k = crate::layers::try_shipped_kernel(gpu, "qsa_attn_gqa8", "qsa_prefill_attn_gqa8");
         if k.0 != 0 {
             KernelLaunch::new(gpu, k)

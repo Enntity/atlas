@@ -45,16 +45,9 @@ __device__ __forceinline__ void f8g_cp16(void* dst, const void* src) {
 // Two E4M3 values (low byte first) -> packed BF16x2 (exact: E4M3 fits BF16).
 __device__ __forceinline__ uint32_t f8g_widen(uint16_t two) {
     const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(two), __NV_E4M3);
-    const unsigned int h2 = *reinterpret_cast<const unsigned int*>(&hr);
-    const unsigned int h0 = h2 & 0xFFFFu;
-    const unsigned int h1 = h2 >> 16;
-    const unsigned int m0 = h0 & 0x7FFFu;
-    const unsigned int m1 = h1 & 0x7FFFu;
-    const unsigned int b0 = (m0 == 0u) ? (h0 & 0x8000u)
-                          : (m0 == 0x7E00u ? 0x7FC0u : ((h0 & 0x8000u) | ((m0 >> 3) + 0x3800u)));
-    const unsigned int b1 = (m1 == 0u) ? (h1 & 0x8000u)
-                          : (m1 == 0x7E00u ? 0x7FC0u : ((h1 & 0x8000u) | ((m1 >> 3) + 0x3800u)));
-    return b0 | (b1 << 16);
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hr));
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
+    return *reinterpret_cast<const uint32_t*>(&b);
 }
 
 template <int MF>

@@ -1134,3 +1134,511 @@ qsa_prefill_attn_fp8_nkv_q2(
         }
     }
 }
+
+// =========================================================================
+// 6-query union FP8 QSA prefill attention for gqa <= 8, hd=256, ratio=4,
+// topk <= 512 (`qsa_prefill_attn_fp8_nkv_q6`).
+//
+// Groups 6 adjacent query rows (3 pairs x 2 warps/pair = 6 warps = 192 threads)
+// per CTA, deduplicating their block lists via an 8192-slot SMEM hash table
+// overlaid with K/V/S (~2.5x less K/V bandwidth than q2, 3x fewer CTAs/waits,
+// per-pair tile skipping, static SMEM <= 48 KB for 2 CTAs/SM on GB10).
+// Grid: (ceil(rows/6), nkv, 1), Block: (192, 1, 1).
+// =========================================================================
+
+#define QFP8_Q6_HT_SIZE 8192u
+#define QFP8_Q6_HT_MASK (QFP8_Q6_HT_SIZE - 1u)
+#define QFP8_Q6_HT_EMPTY 0x03FFFFFFu
+#define QFP8_Q6_BLK_MASK 0x03FFFFFFu
+#define QFP8_Q6_MAX_LIST 3088u
+
+__device__ __forceinline__ void qfp8_q6_ht_insert(
+    unsigned int* ht, unsigned int blk, unsigned int flag_bit
+) {
+    unsigned int slot = (blk * 2654435761u) & QFP8_Q6_HT_MASK;
+    #pragma unroll 1
+    for (unsigned int probe = 0u; probe < QFP8_Q6_HT_SIZE; ++probe) {
+        const unsigned int old = atomicCAS(&ht[slot], QFP8_Q6_HT_EMPTY, blk | flag_bit);
+        if (old == QFP8_Q6_HT_EMPTY) return;
+        if ((old & QFP8_Q6_BLK_MASK) == blk) {
+            atomicOr(&ht[slot], flag_bit);
+            return;
+        }
+        slot = (slot + 1u) & QFP8_Q6_HT_MASK;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(192, 2)
+qsa_prefill_attn_fp8_nkv_q6(
+    const __nv_bfloat16* __restrict__ Q,
+    const unsigned char* __restrict__ k_fp8_all,
+    const unsigned int* __restrict__ v_fp8_all,
+    const float* __restrict__ k_scale_all,
+    const float* __restrict__ v_scale_all,
+    const int* __restrict__ lists,
+    __nv_bfloat16* __restrict__ O,
+    const unsigned int first_pos,
+    const unsigned int topk,
+    const unsigned int nq,
+    const float inv_sqrt_d,
+    const unsigned int nkv,
+    const unsigned int n_blocks,
+    const unsigned int rows
+) {
+    const unsigned int r_base = blockIdx.x * 6u;
+    if (r_base >= rows || topk > 512u) return;
+    const unsigned int kvh = blockIdx.y;
+    const unsigned int gqa = nq / nkv;
+    const size_t total_pad = (size_t)n_blocks * 4u;
+
+    const unsigned char* k_fp8 = k_fp8_all + (size_t)kvh * total_pad * QFP8_HD;
+    const unsigned int* v_fp8 = v_fp8_all + (size_t)kvh * (size_t)n_blocks * QFP8_HD;
+    const float* k_scale = k_scale_all + (size_t)kvh * total_pad;
+    const float* v_scale = v_scale_all + (size_t)kvh * total_pad;
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp_id = tid >> 5;       // 0..5
+    const unsigned int lane_id = tid & 31u;
+    const unsigned int group_id = lane_id >> 2;  // 0..7
+    const unsigned int tid_in_group = lane_id & 3u;
+    const unsigned int pair = warp_id >> 1;      // 0..2
+    const unsigned int half = warp_id & 1u;      // 0..1
+
+    const unsigned int my_qrow = r_base + warp_id;
+    const bool my_qrow_live = (my_qrow < rows);
+    const unsigned int p_r0 = r_base + pair * 2u;
+    const unsigned int p_r1 = p_r0 + 1u;
+    const bool p_has_r0 = (p_r0 < rows);
+    const bool p_has_r1 = (p_r1 < rows);
+
+    __shared__ __align__(16) union {
+        unsigned int ht[QFP8_Q6_HT_SIZE];        // 32,768 B (phase 0)
+        unsigned char q[48][QFP8_HD];            // 12,288 B (phase 1)
+        struct {
+            unsigned char k[2][QFP8_BC][QFP8_K_STRIDE]; // 17,408 B
+            unsigned int v[8][QFP8_V_STRIDE];           //  8,320 B
+            float S[48][36];                            //  6,912 B -> total 32,640 B
+        } run;
+    } smem_main;
+    __shared__ unsigned int smem_list[QFP8_Q6_MAX_LIST];
+    __shared__ unsigned int smem_warp_cnt[6];
+    __shared__ unsigned int smem_pos[6];
+    __shared__ float smem_Qscale[48];
+    __shared__ __align__(16) unsigned char smem_P[48][36];
+    __shared__ float smem_Ks[2][QFP8_BC];
+    __shared__ float smem_Vs[2][QFP8_BC];
+    __shared__ unsigned char smem_mask[2][QFP8_BC];
+    __shared__ unsigned char smem_tile_mask[2];
+    __shared__ float smem_Pscale[48];
+    __shared__ float smem_exp_old[48];
+    __shared__ float smem_l[48];
+
+    if (tid < 6u) {
+        const unsigned int r = r_base + tid;
+        smem_pos[tid] = (r < rows) ? (first_pos + r) : 0u;
+    }
+
+    // ── 0. Build deduplicated union of 6 query rows' block lists in smem_main.ht ──
+    for (unsigned int i = tid; i < QFP8_Q6_HT_SIZE; i += 192u) {
+        smem_main.ht[i] = QFP8_Q6_HT_EMPTY;
+    }
+    __syncthreads();
+
+    if (my_qrow_live) {
+        const int* my_list = lists + (size_t)my_qrow * topk;
+        const unsigned int pos = first_pos + my_qrow;
+        const unsigned int complete = (pos + 1u) >> 2;
+        const unsigned int tail = (pos + 1u) & 3u;
+        const unsigned int flag = 1u << (26u + warp_id);
+        for (unsigned int i = lane_id; i <= topk; i += 32u) {
+            int raw = -1;
+            if (i < topk) {
+                raw = my_list[i];
+            } else if (tail > 0u) {
+                raw = (int)complete;
+            }
+            if (raw >= 0) {
+                qfp8_q6_ht_insert(smem_main.ht, (unsigned int)raw, flag);
+            }
+        }
+    }
+    __syncthreads();
+
+    // Compact ht[8192] -> smem_list across 6 warps (warp 0..4: 1376 slots, warp 5: 1312 slots).
+    const unsigned int slot_start = warp_id * 1376u;
+    const unsigned int slot_end = min(slot_start + 1376u, QFP8_Q6_HT_SIZE);
+    unsigned int my_cnt = 0u;
+    for (unsigned int off = slot_start; off < slot_end; off += 32u) {
+        const unsigned int v = smem_main.ht[off + lane_id];
+        my_cnt += __popc(__ballot_sync(0xFFFFFFFFu, v != QFP8_Q6_HT_EMPTY));
+    }
+    if (lane_id == 0u) smem_warp_cnt[warp_id] = my_cnt;
+    __syncthreads();
+
+    unsigned int out_idx = 0u;
+    for (unsigned int w = 0u; w < warp_id; ++w) out_idx += smem_warp_cnt[w];
+    const unsigned int n_union =
+        smem_warp_cnt[0] + smem_warp_cnt[1] + smem_warp_cnt[2]
+        + smem_warp_cnt[3] + smem_warp_cnt[4] + smem_warp_cnt[5];
+    if (n_union == 0u) return;
+
+    const unsigned int lane_lt_mask = (1u << lane_id) - 1u;
+    for (unsigned int off = slot_start; off < slot_end; off += 32u) {
+        const unsigned int v = smem_main.ht[off + lane_id];
+        const bool valid = (v != QFP8_Q6_HT_EMPTY);
+        const unsigned int bmask = __ballot_sync(0xFFFFFFFFu, valid);
+        if (valid) {
+            const unsigned int dst_i = out_idx + __popc(bmask & lane_lt_mask);
+            if (dst_i < QFP8_Q6_MAX_LIST) smem_list[dst_i] = v;
+        }
+        out_idx += __popc(bmask);
+    }
+    if (tid < 8u && n_union + tid < QFP8_Q6_MAX_LIST) {
+        smem_list[n_union + tid] = 0u;
+    }
+    __syncthreads();
+
+    // ── 1. Quantize Q: warp w quantizes query row r_base + w (8 heads -> rows w*8..w*8+7) ──
+    {
+        const __nv_bfloat16* qp = Q + ((size_t)my_qrow * nq + (size_t)kvh * gqa) * QFP8_HD;
+        #pragma unroll
+        for (unsigned int local_h = 0u; local_h < 8u; ++local_h) {
+            const unsigned int h = warp_id * 8u + local_h;
+            if (my_qrow_live && local_h < gqa) {
+                const uint4 qw = *reinterpret_cast<const uint4*>(qp + (size_t)local_h * QFP8_HD + lane_id * 8u);
+                float qf_val[8];
+                qf_val[0] = __uint_as_float(qw.x << 16);
+                qf_val[1] = __uint_as_float(qw.x & 0xFFFF0000u);
+                qf_val[2] = __uint_as_float(qw.y << 16);
+                qf_val[3] = __uint_as_float(qw.y & 0xFFFF0000u);
+                qf_val[4] = __uint_as_float(qw.z << 16);
+                qf_val[5] = __uint_as_float(qw.z & 0xFFFF0000u);
+                qf_val[6] = __uint_as_float(qw.w << 16);
+                qf_val[7] = __uint_as_float(qw.w & 0xFFFF0000u);
+
+                float amax = fmaxf(
+                    fmaxf(fmaxf(fabsf(qf_val[0]), fabsf(qf_val[1])), fmaxf(fabsf(qf_val[2]), fabsf(qf_val[3]))),
+                    fmaxf(fmaxf(fabsf(qf_val[4]), fabsf(qf_val[5])), fmaxf(fabsf(qf_val[6]), fabsf(qf_val[7])))
+                );
+                amax = warp_max_f32(amax);
+                const float inv_qs = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+                const unsigned int pq0 = fp8_pack4(
+                    qf_val[0] * inv_qs, qf_val[1] * inv_qs, qf_val[2] * inv_qs, qf_val[3] * inv_qs);
+                const unsigned int pq1 = fp8_pack4(
+                    qf_val[4] * inv_qs, qf_val[5] * inv_qs, qf_val[6] * inv_qs, qf_val[7] * inv_qs);
+                *reinterpret_cast<uint2*>(&smem_main.q[h][lane_id * 8u]) = make_uint2(pq0, pq1);
+                if (lane_id == 0u) {
+                    smem_Qscale[h] = (amax * (1.0f / 448.0f)) * inv_sqrt_d;
+                }
+            } else {
+                *reinterpret_cast<uint2*>(&smem_main.q[h][lane_id * 8u]) = make_uint2(0u, 0u);
+                if (lane_id == 0u) smem_Qscale[h] = 0.0f;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Load pair's 16 Q-rows (pair*16 .. pair*16+15) into registers (both halves hold same pair Q).
+    const unsigned int q_base = pair * 16u;
+    unsigned int qf[8][4];
+    #pragma unroll
+    for (unsigned int ks = 0u; ks < 8u; ++ks) {
+        const unsigned int k0 = ks * 32u + tid_in_group * 4u;
+        const unsigned int k1 = k0 + 16u;
+        qf[ks][0] = *reinterpret_cast<const unsigned int*>(&smem_main.q[q_base + group_id][k0]);
+        qf[ks][1] = *reinterpret_cast<const unsigned int*>(&smem_main.q[q_base + group_id + 8u][k0]);
+        qf[ks][2] = *reinterpret_cast<const unsigned int*>(&smem_main.q[q_base + group_id][k1]);
+        qf[ks][3] = *reinterpret_cast<const unsigned int*>(&smem_main.q[q_base + group_id + 8u][k1]);
+    }
+    const float qs0 = smem_Qscale[q_base + group_id];
+    const float qs1 = smem_Qscale[q_base + group_id + 8u];
+    __syncthreads();
+
+    const unsigned int seq_len = n_union * 4u;
+    const unsigned int num_kv_blocks = (seq_len + QFP8_BC - 1u) / QFP8_BC;
+
+    auto load_k_tile = [&](unsigned int buf, unsigned int tile_start) {
+        const unsigned int b0 = tile_start >> 2;
+        for (unsigned int idx = tid; idx < 512u; idx += 192u) {
+            const unsigned int row = idx >> 4;
+            const unsigned int col16 = (idx & 15u) << 4;
+            const unsigned int smem_addr = __cvta_generic_to_shared(&smem_main.run.k[buf][row][col16]);
+            if (tile_start + row < seq_len) {
+                const unsigned int blk = smem_list[b0 + (row >> 2)] & QFP8_Q6_BLK_MASK;
+                const size_t tok = (size_t)blk * 4u + (row & 3u);
+                const void* gmem = (const void*)(k_fp8 + tok * QFP8_HD + col16);
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(smem_addr), "l"(gmem));
+            } else {
+                *reinterpret_cast<uint4*>(&smem_main.run.k[buf][row][col16]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        if (warp_id == 0u) {
+            unsigned int m = 0u;
+            if (tile_start + lane_id < seq_len) {
+                const unsigned int entry = smem_list[b0 + (lane_id >> 2)];
+                const unsigned int blk = entry & QFP8_Q6_BLK_MASK;
+                const unsigned int tok = blk * 4u + (lane_id & 3u);
+                smem_Ks[buf][lane_id] = k_scale[tok];
+                smem_Vs[buf][lane_id] = v_scale[tok];
+                m = entry >> 26;
+                if (tok > smem_pos[0]) m &= ~1u;
+                if (tok > smem_pos[1]) m &= ~2u;
+                if (tok > smem_pos[2]) m &= ~4u;
+                if (tok > smem_pos[3]) m &= ~8u;
+                if (tok > smem_pos[4]) m &= ~16u;
+                if (tok > smem_pos[5]) m &= ~32u;
+                smem_mask[buf][lane_id] = (unsigned char)m;
+            } else {
+                smem_Ks[buf][lane_id] = 0.0f;
+                smem_Vs[buf][lane_id] = 0.0f;
+                smem_mask[buf][lane_id] = 0u;
+            }
+            unsigned int tm = m;
+            tm |= __shfl_xor_sync(0xFFFFFFFFu, tm, 16);
+            tm |= __shfl_xor_sync(0xFFFFFFFFu, tm, 8);
+            tm |= __shfl_xor_sync(0xFFFFFFFFu, tm, 4);
+            tm |= __shfl_xor_sync(0xFFFFFFFFu, tm, 2);
+            tm |= __shfl_xor_sync(0xFFFFFFFFu, tm, 1);
+            if (lane_id == 0u) smem_tile_mask[buf] = (unsigned char)tm;
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+
+    // ── 2. Preload K tile 0 into buf 0 ──
+    load_k_tile(0u, 0u);
+    asm volatile("cp.async.wait_group 0;");
+    __syncthreads();
+
+    float m_h[8];
+    float l_h[8];
+    #pragma unroll
+    for (int hi = 0; hi < 8; ++hi) {
+        m_h[hi] = -1e30f;
+        l_h[hi] = 0.0f;
+    }
+    if (lane_id < 8u) smem_l[warp_id * 8u + lane_id] = 0.0f;
+    float acc_o[16][4];
+    #pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        acc_o[nt][0] = 0.0f; acc_o[nt][1] = 0.0f;
+        acc_o[nt][2] = 0.0f; acc_o[nt][3] = 0.0f;
+    }
+
+    const unsigned int pv_n_start = half * 16u;
+    const unsigned char bit_r0 = (unsigned char)(1u << (pair * 2u));
+    const unsigned char bit_r1 = (unsigned char)(1u << (pair * 2u + 1u));
+    const unsigned char pair_bits = bit_r0 | bit_r1;
+    const unsigned char my_sm_bit = (unsigned char)(1u << warp_id);
+    const bool live_h0 = p_has_r0 && (group_id < gqa);
+    const bool live_h1 = p_has_r1 && (group_id < gqa);
+
+    // ── 3. Main KV loop over 32-token (8-block) tiles ──
+    for (unsigned int kv_block = 0u; kv_block < num_kv_blocks; ++kv_block) {
+        const unsigned int buf = kv_block & 1u;
+        const unsigned int next_buf = buf ^ 1u;
+        const unsigned int kv_start = kv_block * QFP8_BC;
+        const unsigned int kv_b0 = kv_start >> 2;
+        const bool has_next = (kv_block + 1u < num_kv_blocks);
+        const unsigned char tmask = smem_tile_mask[buf];
+        const bool pair_active = (tmask & pair_bits) != 0u;
+
+        // 3a. Async V[kv_block] load (192 threads -> 2-3 cp.async/thread).
+        for (unsigned int idx = tid; idx < 512u; idx += 192u) {
+            const unsigned int lb = idx >> 6;
+            const unsigned int d4 = (idx & 63u) << 2;
+            const unsigned int blk = smem_list[kv_b0 + lb] & QFP8_Q6_BLK_MASK;
+            const unsigned int smem_addr = __cvta_generic_to_shared(&smem_main.run.v[lb][d4]);
+            const void* gmem = (const void*)(v_fp8 + (size_t)blk * QFP8_HD + d4);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(smem_addr), "l"(gmem));
+        }
+        asm volatile("cp.async.commit_group;");
+
+        // 3b. QK^T: each half owns 16 K-cols (2 N-tiles of 8). Skip if pair inactive!
+        if (pair_active) {
+            #pragma unroll
+            for (unsigned int nt = 0u; nt < 2u; ++nt) {
+                const unsigned int col_base = (half * 2u + nt) * 8u;
+                const unsigned int qk_n_col = col_base + group_id;
+                const unsigned int qk_c0 = col_base + tid_in_group * 2u;
+                const unsigned int qk_c1 = qk_c0 + 1u;
+                float acc_s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                const unsigned char* k_row = &smem_main.run.k[buf][qk_n_col][0];
+                #pragma unroll
+                for (unsigned int ks = 0u; ks < 8u; ++ks) {
+                    const unsigned int k0 = ks * 32u + tid_in_group * 4u;
+                    const unsigned int b0 = *reinterpret_cast<const unsigned int*>(k_row + k0);
+                    const unsigned int b1 = *reinterpret_cast<const unsigned int*>(k_row + k0 + 16u);
+#if __CUDA_ARCH__ >= 1200
+                    asm volatile(
+                        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13}, {%14}, {0, 0}, {%14}, {0, 0};"
+                        : "=f"(acc_s[0]), "=f"(acc_s[1]), "=f"(acc_s[2]), "=f"(acc_s[3])
+                        : "r"(qf[ks][0]), "r"(qf[ks][1]), "r"(qf[ks][2]), "r"(qf[ks][3]),
+                          "r"(b0), "r"(b1),
+                          "f"(acc_s[0]), "f"(acc_s[1]), "f"(acc_s[2]), "f"(acc_s[3]),
+                          "r"(0x7fu)
+                    );
+#else
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
+                        : "=f"(acc_s[0]), "=f"(acc_s[1]), "=f"(acc_s[2]), "=f"(acc_s[3])
+                        : "r"(qf[ks][0]), "r"(qf[ks][1]), "r"(qf[ks][2]), "r"(qf[ks][3]),
+                          "r"(b0), "r"(b1),
+                          "f"(acc_s[0]), "f"(acc_s[1]), "f"(acc_s[2]), "f"(acc_s[3])
+                    );
+#endif
+                }
+                const float ks0 = smem_Ks[buf][qk_c0];
+                const float ks1 = smem_Ks[buf][qk_c1];
+                const unsigned char mk0 = smem_mask[buf][qk_c0];
+                const unsigned char mk1 = smem_mask[buf][qk_c1];
+                smem_main.run.S[q_base + group_id][qk_c0]      = (live_h0 && (mk0 & bit_r0)) ? (acc_s[0] * qs0 * ks0) : -1e30f;
+                smem_main.run.S[q_base + group_id][qk_c1]      = (live_h0 && (mk1 & bit_r0)) ? (acc_s[1] * qs0 * ks1) : -1e30f;
+                smem_main.run.S[q_base + group_id + 8u][qk_c0] = (live_h1 && (mk0 & bit_r1)) ? (acc_s[2] * qs1 * ks0) : -1e30f;
+                smem_main.run.S[q_base + group_id + 8u][qk_c1] = (live_h1 && (mk1 & bit_r1)) ? (acc_s[3] * qs1 * ks1) : -1e30f;
+            }
+        }
+        __syncthreads();
+
+        // 3c. Async K[kv_block + 1] load
+        if (has_next) {
+            load_k_tile(next_buf, (kv_block + 1u) * QFP8_BC);
+        }
+
+        // 3d. Online softmax + V-scale fold + E4M3 P quant: warp w owns query row w (8 heads).
+        if (my_qrow_live && ((tmask & my_sm_bit) != 0u)) {
+            const float vs_lane = smem_Vs[buf][lane_id];
+            #pragma unroll
+            for (unsigned int hi = 0u; hi < 8u; ++hi) {
+                const unsigned int h = warp_id * 8u + hi;
+                if (hi < gqa) {
+                    const float s = smem_main.run.S[h][lane_id];
+                    const float rmax = warp_max_f32(s);
+                    const float m_new = fmaxf(m_h[hi], rmax);
+                    const float exp_old = (m_h[hi] > -1e29f && m_new > -1e29f) ? __expf(m_h[hi] - m_new) : 0.0f;
+                    const float p = (s > -1e29f) ? __expf(s - m_new) : 0.0f;
+                    const float psum = warp_sum_f32(p);
+                    m_h[hi] = m_new;
+                    l_h[hi] = l_h[hi] * exp_old + psum;
+
+                    const float pv = p * vs_lane;
+                    const float pv_max = warp_max_f32(pv);
+                    const float ps = pv_max * (1.0f / 448.0f);
+                    const float inv_ps = (pv_max > 0.0f) ? (448.0f / pv_max) : 0.0f;
+                    unsigned short h0;
+                    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+                        : "=h"(h0) : "f"(0.0f), "f"(pv * inv_ps));
+                    smem_P[h][lane_id] = (unsigned char)(h0 & 0xFFu);
+                    if (lane_id == 0u) {
+                        smem_Pscale[h] = ps;
+                        smem_exp_old[h] = exp_old;
+                        smem_l[h] = l_h[hi];
+                    }
+                } else {
+                    smem_P[h][lane_id] = 0u;
+                    if (lane_id == 0u) {
+                        smem_Pscale[h] = 0.0f;
+                        smem_exp_old[h] = 1.0f;
+                        smem_l[h] = 0.0f;
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (unsigned int hi = 0u; hi < 8u; ++hi) {
+                const unsigned int h = warp_id * 8u + hi;
+                smem_P[h][lane_id] = 0u;
+                if (lane_id == 0u) {
+                    smem_Pscale[h] = 0.0f;
+                    smem_exp_old[h] = 1.0f;
+                }
+            }
+        }
+
+        if (has_next) {
+            asm volatile("cp.async.wait_group 1;");
+        } else {
+            asm volatile("cp.async.wait_group 0;");
+        }
+        __syncthreads();
+
+        // 3e. PV MMA (16 N-tiles per half = 128 dims). Skip if pair inactive!
+        if (pair_active) {
+            const float eo0 = smem_exp_old[q_base + group_id];
+            const float eo1 = smem_exp_old[q_base + group_id + 8u];
+            const float ps0 = smem_Pscale[q_base + group_id];
+            const float ps1 = smem_Pscale[q_base + group_id + 8u];
+            const unsigned int a0 = *reinterpret_cast<const unsigned int*>(&smem_P[q_base + group_id][tid_in_group * 4u]);
+            const unsigned int a1 = *reinterpret_cast<const unsigned int*>(&smem_P[q_base + group_id + 8u][tid_in_group * 4u]);
+            const unsigned int a2 = *reinterpret_cast<const unsigned int*>(&smem_P[q_base + group_id][tid_in_group * 4u + 16u]);
+            const unsigned int a3 = *reinterpret_cast<const unsigned int*>(&smem_P[q_base + group_id + 8u][tid_in_group * 4u + 16u]);
+
+            const unsigned int* v0_row = &smem_main.run.v[tid_in_group][0];
+            const unsigned int* v1_row = &smem_main.run.v[tid_in_group + 4u][0];
+
+            #pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                acc_o[nt][0] *= eo0;
+                acc_o[nt][1] *= eo0;
+                acc_o[nt][2] *= eo1;
+                acc_o[nt][3] *= eo1;
+
+                const unsigned int d = (pv_n_start + (unsigned int)nt) * 8u + group_id;
+                const unsigned int b0 = v0_row[d];
+                const unsigned int b1 = v1_row[d];
+                float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+#if __CUDA_ARCH__ >= 1200
+                asm volatile(
+                    "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13}, {%14}, {0, 0}, {%14}, {0, 0};"
+                    : "=f"(t0), "=f"(t1), "=f"(t2), "=f"(t3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                      "f"(t0), "f"(t1), "f"(t2), "f"(t3),
+                      "r"(0x7fu)
+                );
+#else
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
+                    : "=f"(t0), "=f"(t1), "=f"(t2), "=f"(t3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                      "f"(t0), "f"(t1), "f"(t2), "f"(t3)
+                );
+#endif
+                acc_o[nt][0] = fmaf(t0, ps0, acc_o[nt][0]);
+                acc_o[nt][1] = fmaf(t1, ps0, acc_o[nt][1]);
+                acc_o[nt][2] = fmaf(t2, ps1, acc_o[nt][2]);
+                acc_o[nt][3] = fmaf(t3, ps1, acc_o[nt][3]);
+            }
+        }
+
+        if (has_next) {
+            asm volatile("cp.async.wait_group 0;");
+        }
+        __syncthreads();
+    }
+
+    // ── 4. Normalize and store O for pair's r0 and r1 ──
+    const float l0 = smem_l[q_base + group_id];
+    const float l1 = smem_l[q_base + group_id + 8u];
+    const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    __nv_bfloat16* o_row0 = O + ((size_t)p_r0 * nq + (size_t)kvh * gqa) * QFP8_HD;
+    __nv_bfloat16* o_row1 = O + ((size_t)p_r1 * nq + (size_t)kvh * gqa) * QFP8_HD;
+
+    #pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        const unsigned int col0 = (pv_n_start + (unsigned int)nt) * 8u + tid_in_group * 2u;
+        if (live_h0) {
+            const unsigned int lo = (unsigned int)__bfloat16_as_ushort(__float2bfloat16(acc_o[nt][0] * inv_l0));
+            const unsigned int hi = (unsigned int)__bfloat16_as_ushort(__float2bfloat16(acc_o[nt][1] * inv_l0));
+            *reinterpret_cast<unsigned int*>(o_row0 + (size_t)group_id * QFP8_HD + col0) = lo | (hi << 16);
+        }
+        if (live_h1) {
+            const unsigned int lo = (unsigned int)__bfloat16_as_ushort(__float2bfloat16(acc_o[nt][2] * inv_l1));
+            const unsigned int hi = (unsigned int)__bfloat16_as_ushort(__float2bfloat16(acc_o[nt][3] * inv_l1));
+            *reinterpret_cast<unsigned int*>(o_row1 + (size_t)group_id * QFP8_HD + col0) = lo | (hi << 16);
+        }
+    }
+}
