@@ -16,8 +16,18 @@ const MODULE: &str = "gdn_chunk_tc";
 const FUNC: &str = "gdn_chunk_tc_prefill";
 const FUNC_CONV: &str = "gdn_chunk_tc_conv1d_varlen";
 const FUNC_CAPN: &str = "gdn_chunk_tc_prefill_capn";
+const FAST_MODULE: &str = "gdn_chunk_tc_fast";
+const FAST_FUNCS: [&str; 5] = [
+    "gdn_chunk_tc_f16_prefill",
+    "gdn_chunk_tc_f16_prefill_capn",
+    "gdn_chunk_tc_f16_conv_prefill",
+    "gdn_chunk_tc_f16_conv_prefill_capn",
+    "gdn_conv_state_snap4",
+];
 /// `gdn_chunk_tc::SMEM` in the kernel.
 const SMEM: u32 = 99_328;
+/// `gdn_tc_fast::SMEM_BYTES` in `gdn_chunk_tc_fast.cu`.
+const FAST_SMEM: u32 = 94_976;
 /// Value columns per CTA (`gdn_chunk_tc::DV`).
 const DV: u32 = 64;
 
@@ -26,6 +36,13 @@ const DV: u32 = 64;
 pub(super) fn load(gpu: &dyn GpuBackend) -> [KernelHandle; 3] {
     let on = std::env::var("ATLAS_GDN_CHUNK_TC").as_deref() == Ok("1");
     [FUNC, FUNC_CONV, FUNC_CAPN].map(|f| super::super::try_kernel_gated(on, gpu, MODULE, f))
+}
+
+/// `[f16, f16_capn, f16_conv, f16_conv_capn, snap4]` when
+/// `ATLAS_GDN_CHUNK_TC_FAST=1` (Spark mode; never enabled in Strict).
+pub(super) fn load_fast(gpu: &dyn GpuBackend) -> [KernelHandle; 5] {
+    let on = std::env::var("ATLAS_GDN_CHUNK_TC_FAST").as_deref() == Ok("1");
+    FAST_FUNCS.map(|f| super::super::try_kernel_gated(on, gpu, FAST_MODULE, f))
 }
 
 /// One GDN scan's operands: the packed buffers, `batch` streams of
@@ -102,20 +119,44 @@ impl Qwen3SsmLayer {
                 })?,
             )
         };
-        let kernel = self.gdn_chunk_tc_k[if words.is_some() { 2 } else { 0 }];
         let c = ctx.config;
         let (nk, kd) = (c.linear_num_key_heads, c.linear_key_head_dim);
         let (nv, vd) = (c.linear_num_value_heads, c.linear_value_head_dim);
+        let use_fast = if words.is_some() {
+            self.gdn_chunk_tc_fast_k[1].0 != 0
+        } else {
+            self.gdn_chunk_tc_fast_k[0].0 != 0
+        };
+        let (kernel, grid, block, smem) = if use_fast {
+            (
+                self.gdn_chunk_tc_fast_k[if words.is_some() { 1 } else { 0 }],
+                [nv as u32, scan.batch, 1],
+                [512, 1, 1],
+                FAST_SMEM,
+            )
+        } else {
+            (
+                self.gdn_chunk_tc_k[if words.is_some() { 2 } else { 0 }],
+                [vd as u32 / DV, nv as u32, scan.batch],
+                [256, 1, 1],
+                SMEM,
+            )
+        };
         if ctx.stats.once("log:gdn_chunk_tc") {
-            tracing::info!("GDN prefill: fused chunked tensor-core scan ACTIVE ({MODULE}::{FUNC})");
+            let label = if use_fast {
+                "gdn_chunk_tc_fast::f16"
+            } else {
+                "gdn_chunk_tc::gdn_chunk_tc_prefill"
+            };
+            tracing::info!("GDN prefill: fused chunked tensor-core scan ACTIVE ({label})");
         }
         let key_dim = nk * kd;
         let conv_dim = (key_dim * 2 + nv * vd) as u32;
         let (bf16, fp32) = (2usize, 4usize);
         let launch = KernelLaunch::new(ctx.gpu, kernel)
-            .grid([vd as u32 / DV, nv as u32, scan.batch])
-            .block([256, 1, 1])
-            .shared_mem(SMEM)
+            .grid(grid)
+            .block(block)
+            .shared_mem(smem)
             .arg_ptr(scan.h_state)
             .arg_ptr(gdn_bufs.qkv)
             .arg_ptr(gdn_bufs.qkv.offset(key_dim * bf16))
@@ -142,6 +183,104 @@ impl Qwen3SsmLayer {
             None => launch.launch(stream)?,
         }
         Ok(true)
+    }
+
+    /// Whether the single-stream fused conv1d + FP16 TC GDN prefill kernel can
+    /// replace `causal_conv1d_update_prefill_tp` + `gdn_chunk_tc_prefill`.
+    pub(super) fn gdn_chunk_tc_fast_conv_serves(
+        &self,
+        ctx: &ForwardContext,
+        d_conv: usize,
+        midcap_idx: Option<usize>,
+        num_tokens: usize,
+    ) -> bool {
+        self.gdn_chunk_tc_fast_k[2].0 != 0
+            && self.gdn_chunk_tc_fast_k[3].0 != 0
+            && self.gdn_chunk_tc_fast_k[4].0 != 0
+            && d_conv == 4
+            && self.gdn_chunk_tc_serves(ctx)
+            && self.chunk_tc_caps(ctx, midcap_idx, num_tokens).is_some()
+    }
+
+    /// Single-stream fused conv1d + SiLU + L2-norm + FP16 TC GDN prefill plus
+    /// 1-us trailing and midchunk `conv_state` snapshots (`d_conv == 4`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_gdn_chunk_tc_fast_conv_single(
+        &self,
+        h_state: DevicePtr,
+        conv_state: DevicePtr,
+        raw_qkvz: DevicePtr,
+        qkvz_stride: usize,
+        gate_beta: DevicePtr,
+        output: DevicePtr,
+        num_tokens: usize,
+        midcap_idx: Option<usize>,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let caps = self
+            .chunk_tc_caps(ctx, midcap_idx, num_tokens)
+            .ok_or_else(|| anyhow::anyhow!("gdn_chunk_tc_fast: checkpoint not capturable"))?;
+        let words = if caps.is_empty() {
+            None
+        } else {
+            Some(
+                crate::layers::qwen4exp_ckpt::capn_words(&caps).ok_or_else(|| {
+                    anyhow::anyhow!("gdn_chunk_tc_fast capture: {} points", caps.len())
+                })?,
+            )
+        };
+        let c = ctx.config;
+        let (nk, nv) = (c.linear_num_key_heads, c.linear_num_value_heads);
+        let conv_dim = (nk * c.linear_key_head_dim * 2 + nv * c.linear_value_head_dim) as u32;
+        if ctx.stats.once("log:gdn_chunk_tc_fast_conv") {
+            tracing::info!(
+                "GDN prefill: fused conv1d + single-pass FP16 TC scan ACTIVE ({FAST_MODULE})"
+            );
+        }
+        let kernel = self.gdn_chunk_tc_fast_k[if words.is_some() { 3 } else { 2 }];
+        let launch = KernelLaunch::new(ctx.gpu, kernel)
+            .grid([nv as u32, 1, 1])
+            .block([512, 1, 1])
+            .shared_mem(FAST_SMEM)
+            .arg_ptr(h_state)
+            .arg_ptr(raw_qkvz)
+            .arg_ptr(conv_state)
+            .arg_ptr(self.ssm.conv1d.weight)
+            .arg_ptr(gate_beta)
+            .arg_ptr(gate_beta.offset(nv * 4))
+            .arg_ptr(output)
+            .arg_u32(num_tokens as u32)
+            .arg_u32(nk as u32)
+            .arg_u32(nv as u32)
+            .arg_u32(qkvz_stride as u32)
+            .arg_u32((nv * 2) as u32);
+        match words {
+            Some(w) => {
+                launch.arg_words(&w).launch(stream)?;
+                crate::layers::qwen4exp_ckpt::h_captured();
+            }
+            None => launch.launch(stream)?,
+        }
+        let snap_k = self.gdn_chunk_tc_fast_k[4];
+        let snap = |dst: DevicePtr, target_len: usize| -> Result<()> {
+            KernelLaunch::new(ctx.gpu, snap_k)
+                .grid([conv_dim.div_ceil(256), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(dst)
+                .arg_ptr(conv_state)
+                .arg_ptr(raw_qkvz)
+                .arg_u32(conv_dim)
+                .arg_u32(target_len as u32)
+                .arg_u32(qkvz_stride as u32)
+                .launch(stream)
+        };
+        if let (Some(cap), Some(idx)) = (ctx.midchunk_capture.as_ref(), midcap_idx) {
+            for (cl, (_, conv_dst)) in cap.points(idx, num_tokens) {
+                snap(conv_dst, cl)?;
+            }
+        }
+        snap(conv_state, num_tokens)
     }
 
     /// Single-stream `gdn_chunk_tc` entry for `trait_prefill_block.rs`.

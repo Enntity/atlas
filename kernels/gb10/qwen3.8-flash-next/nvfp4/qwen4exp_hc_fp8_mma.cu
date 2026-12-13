@@ -60,6 +60,10 @@ static constexpr float HCM8_DOWN_BOOST = 16.0f;
 static constexpr float HCM8_DOWN_INV_BOOST = 1.0f / 16.0f;
 static constexpr float HCM8_UP_BOOST = 256.0f;
 static constexpr float HCM8_UP_INV_BOOST = 1.0f / 256.0f;
+static constexpr float HCM4_DOWN_BOOST = 4.0f;
+static constexpr float HCM4_DOWN_INV_BOOST = 1.0f / 4.0f;
+static constexpr float HCM4_UP_BOOST = 4.0f;
+static constexpr float HCM4_UP_INV_BOOST = 1.0f / 4.0f;
 
 __device__ __forceinline__ float hcm8_silu(float v) { return v / (1.0f + __expf(-v)); }
 __device__ __forceinline__ float hcm8_sigmoid(float v) { return 1.0f / (1.0f + __expf(-v)); }
@@ -1020,8 +1024,8 @@ extern "C" __global__ void hc_quant_down_blk16_fp4(
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
     }
     const float sc_raw = (amax > 0.0f) ? (amax / 6.0f) : 0.0f;
-    const __half sc_h = __float2half_rn(fminf(sc_raw * HCM8_DOWN_BOOST, 65504.0f));
-    const float sc_eff = __half2float(sc_h) * HCM8_DOWN_INV_BOOST;
+    const __half sc_h = __float2half_rn(fminf(sc_raw * HCM4_DOWN_BOOST, 65504.0f));
+    const float sc_eff = __half2float(sc_h) * HCM4_DOWN_INV_BOOST;
     const float inv = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
     const float v_hi = __shfl_down_sync(0xffffffffu, v, 1);
 
@@ -1067,7 +1071,7 @@ extern "C" __global__ void hc_quant_up_blk32x1_fp4(
     }
     if (lane == 0u) {
         blk_scale[((size_t)blk * 4u + s) * rows + r] =
-            (amax > 0.0f) ? (amax / 6.0f * HCM8_UP_BOOST) : 0.0f;
+            (amax > 0.0f) ? (amax / 6.0f * HCM4_UP_BOOST) : 0.0f;
     }
     const float inv = (amax > 0.0f) ? (6.0f / amax) : 0.0f;
     const float v_hi = __shfl_down_sync(0xffffffffu, v, 1);
@@ -1289,7 +1293,7 @@ __device__ __forceinline__ void hcm4_down(
     }
     cluster.sync();
     const float inv_hc = 1.0f / (float)hc;
-    const float inv_hc_down = inv_hc * HCM8_DOWN_INV_BOOST;
+    const float inv_hc_down = inv_hc * HCM4_DOWN_INV_BOOST;
     for (unsigned e = crank * blockDim.x + threadIdx.x; e < E; e += CL * blockDim.x) {
         float x = cluster.map_shared_rank(s_red, 0)[e];
         #pragma unroll
@@ -1465,8 +1469,8 @@ __device__ __forceinline__ void hcm4_finish(
             float* dst = s_p + (s * TOK + tok) * DW + 2u * MT * g;
             #pragma unroll
             for (unsigned j = 0; j < MT; ++j) {
-                dst[2 * j] = hcm8_sigmoid(acc[j][nt][c] * HCM8_UP_INV_BOOST) * n[2 * j];
-                dst[2 * j + 1] = hcm8_sigmoid(acc[j][nt][2 + c] * HCM8_UP_INV_BOOST) * n[2 * j + 1];
+                dst[2 * j] = hcm8_sigmoid(acc[j][nt][c] * HCM4_UP_INV_BOOST) * n[2 * j];
+                dst[2 * j + 1] = hcm8_sigmoid(acc[j][nt][2 + c] * HCM4_UP_INV_BOOST) * n[2 * j + 1];
             }
         }
     }
@@ -1593,7 +1597,7 @@ __device__ __forceinline__ void hcm4_finish_cl3(
         #pragma unroll
         for (unsigned nt = 0; nt < NT; ++nt)
             #pragma unroll
-            for (unsigned c = 0; c < 4; ++c) v[j][nt][c] = acc[j][nt][c] * HCM8_UP_INV_BOOST;
+            for (unsigned c = 0; c < 4; ++c) v[j][nt][c] = acc[j][nt][c] * HCM4_UP_INV_BOOST;
 
     float* s_red = reinterpret_cast<float*>(smem);
     constexpr unsigned PW = MT * NT * 4u * 32u;

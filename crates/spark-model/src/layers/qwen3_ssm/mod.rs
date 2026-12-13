@@ -237,6 +237,8 @@ pub struct Qwen3SsmLayer {
     /// Fused chunked tensor-core GDN scan (`gdn_chunk_tc.rs`); 0 unless
     /// `ATLAS_GDN_CHUNK_TC=1` and the target ships it.
     gdn_chunk_tc_k: [KernelHandle; 3],
+    /// Single-pass FP16 TC GDN scan + fused conv1d (`ATLAS_GDN_CHUNK_TC_FAST=1`).
+    gdn_chunk_tc_fast_k: [KernelHandle; 5],
     /// WY32 chunked prefill: processes 32 tokens per WY iteration with H in
     /// shared memory. ~30x faster than per-token for 14k+ sequences.
     gdn_prefill_wy32_k: KernelHandle,

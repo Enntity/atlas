@@ -79,6 +79,11 @@ fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("ATLAS_SKINNY_FAST").as_deref() != Ok("0"))
 }
 
+fn wide_k_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_SKINNY_FAST").as_deref() == Ok("all"))
+}
+
 fn kernels(gpu: &dyn GpuBackend) -> Option<&'static FastKernels> {
     if !enabled() {
         return None;
@@ -137,6 +142,9 @@ pub(super) fn try_launch_direct(
     if m == 0 || m > 16 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
         return Ok(false);
     }
+    if k >= 1024 && !wide_k_enabled() {
+        return Ok(false);
+    }
     let Some(ks) = kernels(gpu) else {
         return Ok(false);
     };
@@ -174,6 +182,9 @@ pub(super) fn try_launch_dual_direct(
     stream: u64,
 ) -> Result<bool> {
     if m == 0 || m > 16 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
+        return Ok(false);
+    }
+    if k >= 1024 && !wide_k_enabled() {
         return Ok(false);
     }
     let Some(ks) = kernels(gpu) else {

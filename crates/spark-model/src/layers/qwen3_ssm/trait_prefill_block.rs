@@ -218,122 +218,17 @@ impl Qwen3SsmLayer {
             c.ssm_layer_counter
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         });
-        // Conv1d — optionally split at cap_local, capturing conv_state @ tb.
-        // One launch a sequence, on its own conv state.
-        for (row0, rows, state) in segs.iter_mut() {
-            let ssm_state = ssm_state_of(&mut **state)?;
-            self.conv1d_prefill_capture(
-                ctx,
-                ssm_state.conv_state,
-                deinterleaved.offset(*row0 * qkvz_size * bf16),
-                conv_out_buf.offset(*row0 * conv_dim * bf16),
-                conv_dim,
-                d_conv,
-                *rows as u32,
-                qkvz_size,
-                midcap_idx,
-                stream,
-            )?;
-        }
         let det = crate::det_trace::on_stream(ctx.gpu, stream);
-        det.tap("x_qkvz", deinterleaved, (0, num_tokens), qkvz_size * bf16);
-        det.tap("x_conv", conv_out_buf, (0, num_tokens), conv_dim * bf16);
-        // Bisect tap. The projection matches (cos 0.999998) and
-        // `pre_out_proj` does not (cos 0.801), so the fault is conv / gates /
-        // recurrence / gated-norm. The gates are COMPUTED above but not
-        // CONSUMED until the recurrence, so this tap isolates the conv alone.
-        crate::layers::ple::dump::tap_bf16(
-            ctx.gpu,
-            conv_out_buf,
-            ssm_layer_idx,
-            "post_conv",
-            num_tokens * conv_dim,
-            stream,
-        );
-
-        // ATLAS_GDN_DUMP hook #1: post-conv1d (post-silu, applied inside
-        // the kernel). Last-token slice, flat [conv_dim] bf16. Layer
-        // index from SSM_LAYER_CALL_COUNTER; latched by per-layer
-        // AtomicBool so each (layer_idx, stage) dumps at most once.
-        super::debug::maybe_dump_gdn_buf(
-            ctx.gpu,
-            conv_out_buf,
-            (num_tokens - 1) * conv_dim * bf16,
-            conv_dim,
-            ssm_layer_idx,
-            "conv",
-            &super::debug::DUMP_CONV,
-            stream,
-        )?;
-        prof!("conv1d", t0);
-        t0 = if ctx.profile {
-            ctx.gpu.synchronize(stream)?;
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
-
-        let use_chunk_tc = segs.len() == 1
-            && self.gdn_chunk_tc_serves(ctx)
-            && self.chunk_tc_caps(ctx, midcap_idx, num_tokens).is_some();
-
-        // ── 7. Batched L2 norm on Q,K for all N tokens ──
-        // Q,K are the first 2*key_dim elements of each token's conv_out.
-        // Stride between tokens in conv_out = conv_dim.
-        // `gdn_chunk_tc` L2-normalizes Q and K internally; skip the separate
-        // pass when it serves this prefill (`trait_prefill_phase1.rs`).
-        if !use_chunk_tc {
-            ops::l2_norm(
-                ctx.gpu,
-                self.l2_norm_k,
-                conv_out_buf,
-                (nk * 2) as u32,
-                kd as u32,
-                1e-6,
-                k,
-                conv_dim as u32,
-                stream,
-            )?;
-        }
-        // ATLAS_GDN_DUMP hook #2: post-L2 norm on q,k (v unchanged).
-        // Same buffer/shape as the conv dump — l2_norm operates in
-        // place on the q,k segments of conv_out_buf.
-        super::debug::maybe_dump_gdn_buf(
-            ctx.gpu,
-            conv_out_buf,
-            (num_tokens - 1) * conv_dim * bf16,
-            conv_dim,
-            ssm_layer_idx,
-            "l2",
-            &super::debug::DUMP_L2,
-            stream,
-        )?;
-        prof!("l2_norm", t0);
-        t0 = if ctx.profile {
-            ctx.gpu.synchronize(stream)?;
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
-
-        // ── 8. GDN prefill via WY4-persistent kernel ──
-        // Processes 4 tokens per iteration with WY algebraic correction, keeping
-        // H state in shared memory for the entire sequence. 4× fewer sequential
-        // state multiplications vs single-token kernel, preventing precision
-        // drift at long context (28K+). Falls back to single-token persistent,
-        // then split4 for unsupported configurations.
-        let q_ptr = conv_out_buf;
-        let k_ptr = conv_out_buf.offset(key_dim * bf16);
-        let v_ptr = conv_out_buf.offset(key_dim * 2 * bf16);
-
-        // Recurrence kernel dispatch hoisted to trait_prefill_recur.rs to
-        // keep this file under the 500 LoC cap; behavior identical.
-        // One recurrence a sequence, from its own state.
-        if use_chunk_tc {
+        let use_fast_conv = segs.len() == 1
+            && self.gdn_chunk_tc_fast_conv_serves(ctx, d_conv, midcap_idx, num_tokens);
+        if use_fast_conv {
+            det.tap("x_qkvz", deinterleaved, (0, num_tokens), qkvz_size * bf16);
             let ssm_state = ssm_state_of(&mut *segs[0].2)?;
-            self.run_gdn_chunk_tc_single(
+            self.run_gdn_chunk_tc_fast_conv_single(
                 ssm_state.h_state,
-                conv_out_buf,
+                ssm_state.conv_state,
+                deinterleaved,
+                qkvz_size,
                 gates_buf,
                 gdn_out_buf,
                 num_tokens,
@@ -342,26 +237,124 @@ impl Qwen3SsmLayer {
                 stream,
             )?;
         } else {
+            // Conv1d — optionally split at cap_local, capturing conv_state @ tb.
+            // One launch a sequence, on its own conv state.
             for (row0, rows, state) in segs.iter_mut() {
                 let ssm_state = ssm_state_of(&mut **state)?;
-                let qkv_off = *row0 * conv_dim * bf16;
-                self.prefill_gdn_recurrence_staged(
-                    ssm_state,
-                    q_ptr.offset(qkv_off),
-                    k_ptr.offset(qkv_off),
-                    v_ptr.offset(qkv_off),
-                    gates_buf.offset(*row0 * gate_stride * fp32),
-                    gdn_out_buf.offset(*row0 * value_dim * bf16),
-                    *rows as u32,
-                    nk,
-                    nv,
-                    kd,
-                    vd,
+                self.conv1d_prefill_capture(
+                    ctx,
+                    ssm_state.conv_state,
+                    deinterleaved.offset(*row0 * qkvz_size * bf16),
+                    conv_out_buf.offset(*row0 * conv_dim * bf16),
                     conv_dim,
+                    d_conv,
+                    *rows as u32,
+                    qkvz_size,
+                    midcap_idx,
+                    stream,
+                )?;
+            }
+            det.tap("x_qkvz", deinterleaved, (0, num_tokens), qkvz_size * bf16);
+            det.tap("x_conv", conv_out_buf, (0, num_tokens), conv_dim * bf16);
+            crate::layers::ple::dump::tap_bf16(
+                ctx.gpu,
+                conv_out_buf,
+                ssm_layer_idx,
+                "post_conv",
+                num_tokens * conv_dim,
+                stream,
+            );
+            super::debug::maybe_dump_gdn_buf(
+                ctx.gpu,
+                conv_out_buf,
+                (num_tokens - 1) * conv_dim * bf16,
+                conv_dim,
+                ssm_layer_idx,
+                "conv",
+                &super::debug::DUMP_CONV,
+                stream,
+            )?;
+            prof!("conv1d", t0);
+            t0 = if ctx.profile {
+                ctx.gpu.synchronize(stream)?;
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+
+            let use_chunk_tc = segs.len() == 1
+                && self.gdn_chunk_tc_serves(ctx)
+                && self.chunk_tc_caps(ctx, midcap_idx, num_tokens).is_some();
+
+            if !use_chunk_tc {
+                ops::l2_norm(
+                    ctx.gpu,
+                    self.l2_norm_k,
+                    conv_out_buf,
+                    (nk * 2) as u32,
+                    kd as u32,
+                    1e-6,
+                    k,
+                    conv_dim as u32,
+                    stream,
+                )?;
+            }
+            super::debug::maybe_dump_gdn_buf(
+                ctx.gpu,
+                conv_out_buf,
+                (num_tokens - 1) * conv_dim * bf16,
+                conv_dim,
+                ssm_layer_idx,
+                "l2",
+                &super::debug::DUMP_L2,
+                stream,
+            )?;
+            prof!("l2_norm", t0);
+            t0 = if ctx.profile {
+                ctx.gpu.synchronize(stream)?;
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+
+            let q_ptr = conv_out_buf;
+            let k_ptr = conv_out_buf.offset(key_dim * bf16);
+            let v_ptr = conv_out_buf.offset(key_dim * 2 * bf16);
+
+            if use_chunk_tc {
+                let ssm_state = ssm_state_of(&mut *segs[0].2)?;
+                self.run_gdn_chunk_tc_single(
+                    ssm_state.h_state,
+                    conv_out_buf,
+                    gates_buf,
+                    gdn_out_buf,
+                    num_tokens,
                     midcap_idx,
                     ctx,
                     stream,
                 )?;
+            } else {
+                for (row0, rows, state) in segs.iter_mut() {
+                    let ssm_state = ssm_state_of(&mut **state)?;
+                    let qkv_off = *row0 * conv_dim * bf16;
+                    self.prefill_gdn_recurrence_staged(
+                        ssm_state,
+                        q_ptr.offset(qkv_off),
+                        k_ptr.offset(qkv_off),
+                        v_ptr.offset(qkv_off),
+                        gates_buf.offset(*row0 * gate_stride * fp32),
+                        gdn_out_buf.offset(*row0 * value_dim * bf16),
+                        *rows as u32,
+                        nk,
+                        nv,
+                        kd,
+                        vd,
+                        conv_dim,
+                        midcap_idx,
+                        ctx,
+                        stream,
+                    )?;
+                }
             }
         }
 
