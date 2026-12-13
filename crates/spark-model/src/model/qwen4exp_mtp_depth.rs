@@ -37,8 +37,8 @@ use anyhow::{Result, bail};
 
 /// Deepest draft count a single-sequence verify of its own covers (K=4).
 pub(crate) const MAX_DEPTH: usize = 3;
-/// Deepest draft count the exact lane's batched verify covers (K=8).
-pub(crate) const DEEP_MAX_DEPTH: usize = 7;
+/// Deepest draft count the exact lane's batched verify covers (K=16).
+pub(crate) const DEEP_MAX_DEPTH: usize = 15;
 
 /// The raw `ATLAS_QWEN4EXP_MTP_DEPTH` value, read once (0 = unset).
 pub(crate) fn requested() -> usize {

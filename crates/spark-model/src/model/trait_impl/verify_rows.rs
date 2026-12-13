@@ -47,8 +47,8 @@
 //! (`verify_b/c/c2`, graphed); past [`SINGLE_SEQ_MAX_ROWS`] it rides the
 //! batched verify as a batch of one, the only verify serving 5..8 rows.
 
-/// Rows a sequence may verify on the qwen4_exp exact lane (7 drafts).
-pub(in crate::model) const EXACT_LANE_MAX_ROWS: usize = 8;
+/// Rows a sequence may verify on the qwen4_exp exact lane (15 drafts).
+pub(in crate::model) const EXACT_LANE_MAX_ROWS: usize = 16;
 /// Rows the single-sequence verifies cover; a lone sequence verifies a wider
 /// window on the batched verify.
 pub(in crate::model) const SINGLE_SEQ_MAX_ROWS: usize = 4;

@@ -476,7 +476,7 @@ qwen4exp_gdn_decode_fused_rows(
 // token loop runs to the sequence's own k, so a k <= 4 sequence executes the
 // same instructions it did under KMAX 4; only the by-value table grows
 // (8 x 136 B).
-#define QDF_VERIFY_KMAX 8
+#define QDF_VERIFY_KMAX 16
 
 struct QdfVerifySeq {
     float* h;                                // [nv, 128, 128] FP32

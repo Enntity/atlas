@@ -525,6 +525,73 @@ impl TransformerModel {
         _stream: u64,
         grammar_bitmask: Option<&[i32]>,
     ) -> Result<Vec<u32>> {
+        // Under ATLAS_QWEN4EXP_MTP_SINGLE_TP=1, route single-sequence K<=4
+        // proposes through the TP2 split draft head (`propose_batch` at n=1)
+        // once drafter context is initialized, halving draft-head traffic and
+        // eliminating per-draft host syncs on Prose / short-depth steps.
+        if grammar_bitmask.is_none()
+            && self.config.model_type == "qwen4_exp"
+            && self.dflash_hidden_save.is_none()
+            && crate::speculative::draft_conf_tau() <= 0.0
+            && num_drafts >= 1
+            && let Some(proposer) = self.proposer.as_deref()
+            && proposer.propose_batch_min() == 1
+            && let Some(state_ref) = seq.proposer_state.as_deref()
+            && state_ref
+                .as_any()
+                .downcast_ref::<crate::layers::Qwen4ExpMtpProposerState>()
+                .is_some_and(|s| s.seq_len > 0)
+        {
+            let stream = self.gpu.default_stream();
+            let ctx = ForwardContext {
+                ssm_batch: None,
+                buffers: &self.buffers,
+                gpu: self.gpu.as_ref(),
+                config: &self.config,
+                dispatch: &self.dispatch,
+                moe_lora_route: self.decode_moe_route(),
+                derived: &self.derived,
+                levers: &self.levers,
+                stats: &self.stats,
+                attn_metadata: None,
+                profile: false,
+                comm: None,
+                graph_capture: false,
+                gdn_exact_replay: false,
+                token_ids: None,
+                host_token_ids: None,
+                routed_lora_layers: None,
+                midchunk_capture: None,
+            };
+            if let Some(tp) = self.announce_draft_tp(proposer, 1, num_drafts, false, &ctx)? {
+                let expected = seq.expected_dspark_owner()?;
+                let state = seq
+                    .proposer_state
+                    .as_mut()
+                    .expect("checked proposer_state above");
+                let mut states: Vec<&mut dyn crate::speculative::ProposerState> =
+                    vec![state.as_mut()];
+                let ctx_tp = ForwardContext {
+                    comm: Some(tp),
+                    ..ctx
+                };
+                if let Some(mut all) = proposer.propose_batch(
+                    &[token],
+                    &[self.mtp_hidden_save],
+                    &[position],
+                    num_drafts,
+                    &mut states,
+                    Some(&[expected]),
+                    &ctx_tp,
+                    stream,
+                    None,
+                    None,
+                )? && all.len() == 1
+                {
+                    return Ok(all.remove(0));
+                }
+            }
+        }
         // MTP loads ALL experts on every rank — no EP all_reduce needed.
         // Rank 1 does not participate in MTP propose.
         self.run_mtp_propose_inner(token, position, num_drafts, seq, grammar_bitmask)

@@ -63,6 +63,40 @@ const PROMOTE_1: f32 = 0.45;
 const DEMOTE_1: f32 = 0.25;
 const DEMOTE_2: f32 = 0.15;
 
+/// Optional `ATLAS_MTP_DEEP_THRESHOLDS=p2,p1,d1,d2` override (e.g. `0.75,0.55,0.38,0.22`),
+/// keeping the vLLM defaults when unset.
+fn thresholds() -> [f32; 4] {
+    static T: std::sync::OnceLock<[f32; 4]> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        let def = [PROMOTE_2, PROMOTE_1, DEMOTE_1, DEMOTE_2];
+        let Ok(raw) = std::env::var("ATLAS_MTP_DEEP_THRESHOLDS") else {
+            return def;
+        };
+        let vals: Vec<f32> = raw
+            .split(',')
+            .filter_map(|s| s.trim().parse::<f32>().ok())
+            .collect();
+        if vals.len() == 4
+            && vals.iter().all(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
+            && vals[0] >= vals[1]
+            && vals[1] >= vals[2]
+            && vals[2] >= vals[3]
+        {
+            tracing::info!(
+                "MTP dynamic depth thresholds (ATLAS_MTP_DEEP_THRESHOLDS): \
+                 promote2={:.2} promote1={:.2} demote1={:.2} demote2={:.2}",
+                vals[0],
+                vals[1],
+                vals[2],
+                vals[3]
+            );
+            [vals[0], vals[1], vals[2], vals[3]]
+        } else {
+            def
+        }
+    })
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DeepDepth {
     /// Current ceiling; 0 until the first verify (= the floor).
@@ -75,13 +109,14 @@ pub struct DeepDepth {
 
 /// The ceiling step for deepest-position acceptance `a`.
 fn step_for(a: f32) -> isize {
-    if a > PROMOTE_2 {
+    let [p2, p1, d1, d2] = thresholds();
+    if a > p2 {
         2
-    } else if a > PROMOTE_1 {
+    } else if a > p1 {
         1
-    } else if a < DEMOTE_2 {
+    } else if a < d2 {
         -2
-    } else if a < DEMOTE_1 {
+    } else if a < d1 {
         -1
     } else {
         0
@@ -187,8 +222,8 @@ pub struct PositionAccept {
     hit: [u64; POSITIONS],
 }
 
-/// Positions tracked (7 drafts).
-pub const POSITIONS: usize = 7;
+/// Positions tracked (15 drafts).
+pub const POSITIONS: usize = 15;
 
 impl PositionAccept {
     pub fn record(&mut self, drafts: usize, accepted: usize) {

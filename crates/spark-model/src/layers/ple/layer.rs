@@ -24,7 +24,7 @@ pub use seq_state::PleSeqState;
 /// Verify windows this layer can roll back: slot `t` = state after `t` rows,
 /// so K rows need K+1 slots. K is `num_drafts + 1` and the batched MoE arms
 /// stop at 8, which is the bound this matches.
-pub(crate) const VERIFY_SNAP_SLOTS: usize = 9;
+pub(crate) const VERIFY_SNAP_SLOTS: usize = 17;
 
 /// Bisection hatch: `ATLAS_PLE_VERIFY_SNAPSHOTS=0` restores the single batched
 /// conv launch, which leaves nothing for `rollback_verify` to restore — the

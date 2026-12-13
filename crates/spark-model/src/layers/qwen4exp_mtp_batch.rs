@@ -51,8 +51,8 @@ use crate::layers::ops::DENSE_GEMV_BATCHM_MAX_M;
 pub(super) const PROPOSE_BATCH_MAX: usize = DENSE_GEMV_BATCHM_MAX_M as usize;
 
 /// Draft positions one call carries (the slab holds one metadata header per
-/// position). The exact lane verifies up to 7 drafts plus the input row.
-pub(super) const PROPOSE_BATCH_MAX_DRAFTS: usize = 8;
+/// position). The exact lane verifies up to 15 drafts plus the input row.
+pub(super) const PROPOSE_BATCH_MAX_DRAFTS: usize = 15;
 
 // ── The slab: one device allocation per proposer ──
 //

@@ -391,13 +391,26 @@ impl TransformerModel {
         };
         let glm_long_stage =
             super::impl_a1_spec_init::alloc_glm_long_stage(&config, has_mtp, gpu.as_ref())?;
-        let lmhead_split = super::qwen4exp_lmhead_split::HeadSplit::alloc(
+        let mut lmhead_split = super::qwen4exp_lmhead_split::HeadSplit::alloc(
             &config.model_type,
             config.vocab_size,
             comm.as_deref(),
             max_batch_size,
             gpu.as_ref(),
         )?;
+        if let (Some(split), Some(c)) = (lmhead_split.as_mut(), comm.as_deref())
+            && lm_head_fp8.is_none()
+            && lm_head_nvfp4.is_none()
+            && !lm_head_weight.weight.is_null()
+        {
+            split.attach_q2(
+                lm_head_weight.weight,
+                c.rank(),
+                config.hidden_size,
+                gpu.as_ref(),
+                gpu.default_stream(),
+            )?;
+        }
         // Batched-verify WY pointer-table staging (fixed address for CUDA
         // graph stability; contents refreshed pre-graph every batched verify
         // step). One [h|Hi0..Hi14] x 32-entry slice per GDN layer — ~192 KB.

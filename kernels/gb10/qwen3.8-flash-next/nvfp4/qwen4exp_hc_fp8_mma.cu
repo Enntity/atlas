@@ -162,10 +162,19 @@ extern "C" __global__ void hc_quant_down_blk32_fp8(
     const __half sc_h = __float2half_rn(fminf(sc_raw * HCM8_DOWN_BOOST, 65504.0f));
     const float sc_eff = __half2float(sc_h) * HCM8_DOWN_INV_BOOST;
     const float inv = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
+    const unsigned rg = r >> 3;
+    const unsigned g = r & 7u;
+    const unsigned q = lane >> 3;
+    const unsigned b = lane & 7u;
     if (lane == 0u) {
-        blk_scale[(size_t)r * n_blks + blk] = *reinterpret_cast<const uint16_t*>(&sc_h);
+        const unsigned n_blks4 = n_blks >> 2;
+        const unsigned q4 = blk >> 2;
+        const unsigned u = blk & 3u;
+        blk_scale[(((size_t)rg * n_blks4 + q4) * 8u + g) * 4u + u] =
+            *reinterpret_cast<const uint16_t*>(&sc_h);
     }
-    dst[idx] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3));
+    const size_t dst_idx = ((((size_t)rg * n_blks + blk) * 32u) + (g * 4u + q)) * 8u + b;
+    dst[dst_idx] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3));
 }
 
 // ── load-time block-(32x4) BF16 -> E4M3 quantizer for up_w ────────────────
@@ -263,10 +272,11 @@ __device__ __forceinline__ void hcm8_down(
     if (is_fp8_tile) {
         const unsigned n_blks = K >> 5;
         const unsigned blk0 = kslice >> 5;
-        const uint8_t* wa = down_fp8 + (size_t)(row0 + g) * K + kbeg;
-        const uint8_t* wb = down_fp8 + (size_t)(row0 + g + 8u) * K + kbeg;
-        const uint16_t* sa = down_s + (size_t)(row0 + g) * n_blks + blk0;
-        const uint16_t* sb = down_s + (size_t)(row0 + g + 8u) * n_blks + blk0;
+        const unsigned rg0 = row0 >> 3;
+        const uint8_t* wa = down_fp8 + (((size_t)rg0 * n_blks + blk0) * 32u + lane) * 8u;
+        const uint8_t* wb = down_fp8 + (((size_t)(rg0 + 1u) * n_blks + blk0) * 32u + lane) * 8u;
+        const uint16_t* sa = down_s + (((size_t)rg0 * (n_blks >> 2) + (blk0 >> 2)) * 8u + g) * 4u;
+        const uint16_t* sb = down_s + (((size_t)(rg0 + 1u) * (n_blks >> 2) + (blk0 >> 2)) * 8u + g) * 4u;
         unsigned wr[U][2][2];
         uint2 sa4 = hcm8_ld_s4(sa);
         uint2 sb4 = hcm8_ld_s4(sb);
@@ -275,8 +285,8 @@ __device__ __forceinline__ void hcm8_down(
         float4 nr[DN][NT][2];
         #pragma unroll
         for (unsigned u = 0; u < U; ++u) {
-            hcm8_ld_v2(wa + (size_t)u * 32u, wr[u][0]);
-            hcm8_ld_v2(wb + (size_t)u * 32u, wr[u][1]);
+            hcm8_ld_v2(wa + (size_t)u * 256u, wr[u][0]);
+            hcm8_ld_v2(wb + (size_t)u * 256u, wr[u][1]);
         }
         #pragma unroll
         for (unsigned d = 0; d < DN; ++d) {
@@ -296,11 +306,12 @@ __device__ __forceinline__ void hcm8_down(
             const uint16_t s0_raw = pick_s(sa4, u);
             const uint16_t s1_raw = pick_s(sb4, u);
             if (rw) {
-                hcm8_ld_v2(wa + (size_t)(c + U) * 32u, wr[u][0]);
-                hcm8_ld_v2(wb + (size_t)(c + U) * 32u, wr[u][1]);
+                hcm8_ld_v2(wa + (size_t)(c + U) * 256u, wr[u][0]);
+                hcm8_ld_v2(wb + (size_t)(c + U) * 256u, wr[u][1]);
                 if (u == 0u) {
-                    sa4_next = hcm8_ld_s4(sa + (c + U));
-                    sb4_next = hcm8_ld_s4(sb + (c + U));
+                    const size_t s_off = (size_t)((c + U) >> 2) * 32u;
+                    sa4_next = hcm8_ld_s4(sa + s_off);
+                    sb4_next = hcm8_ld_s4(sb + s_off);
                 }
             }
             const __half2 sa2 = __half2half2(*reinterpret_cast<const __half*>(&s0_raw));

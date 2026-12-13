@@ -50,7 +50,8 @@ use std::sync::OnceLock;
 use anyhow::{Result, ensure};
 use parking_lot::Mutex;
 use spark_comm::CommBackend;
-use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
+use spark_runtime::kernel_args::KernelLaunch;
 
 use super::types::TransformerModel;
 use crate::layers::ops;
@@ -183,6 +184,89 @@ pub(crate) struct HeadSplit {
     rows: usize,
     /// Full-vocabulary reference rows for the check (grow-only).
     check: Mutex<(DevicePtr, usize)>,
+    /// Optional 2-bit screen + exact BF16 top-K refinement index for this
+    /// rank's shard (`ATLAS_QWEN4EXP_LMHEAD_Q2_EXACT=1`).
+    pub(super) q2: Option<Q2HeadExact>,
+}
+
+/// Per-rank 2-bit per-32 affine screen + exact BF16 top-K refinement state.
+pub(super) struct Q2HeadExact {
+    codes: DevicePtr,
+    scales: DevicePtr,
+    row_max: DevicePtr,
+    cand_count: DevicePtr,
+    cand_ids: DevicePtr,
+    k_init: KernelHandle,
+    k_screen: KernelHandle,
+    k_filter: KernelHandle,
+    k_refine: KernelHandle,
+}
+
+impl Q2HeadExact {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project(
+        &self,
+        gpu: &dyn GpuBackend,
+        input: DevicePtr,
+        w_shard: DevicePtr,
+        out: DevicePtr,
+        rows: usize,
+        width: usize,
+        hidden: usize,
+        stream: u64,
+    ) -> Result<()> {
+        KernelLaunch::new(gpu, self.k_init)
+            .grid([1, 1, 1])
+            .block([64, 1, 1])
+            .arg_ptr(self.row_max)
+            .arg_ptr(self.cand_count)
+            .arg_u32(rows as u32)
+            .launch(stream)?;
+        for r0 in (0..rows).step_by(16) {
+            let n_r = 16.min(rows - r0);
+            let ntiles = width.div_ceil(16);
+            KernelLaunch::new(gpu, self.k_screen)
+                .grid([ntiles.div_ceil(8) as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(input.offset(r0 * hidden * BF16))
+                .arg_ptr(self.codes)
+                .arg_ptr(self.scales)
+                .arg_ptr(out.offset(r0 * width * BF16))
+                .arg_ptr(self.row_max.offset(r0 * 4))
+                .arg_u32(n_r as u32)
+                .arg_u32(width as u32)
+                .arg_u32(hidden as u32)
+                .arg_u32(width as u32)
+                .launch(stream)?;
+        }
+        KernelLaunch::new(gpu, self.k_filter)
+            .grid([width.div_ceil(2048) as u32, rows as u32, 1])
+            .block([256, 1, 1])
+            .arg_ptr(out)
+            .arg_ptr(self.row_max)
+            .arg_ptr(self.cand_count)
+            .arg_ptr(self.cand_ids)
+            .arg_u32(width as u32)
+            .arg_u32(width as u32)
+            .launch(stream)?;
+        KernelLaunch::new(gpu, self.k_refine)
+            .grid([64, rows as u32, 1])
+            .block([256, 1, 1])
+            .arg_ptr(input)
+            .arg_ptr(w_shard)
+            .arg_ptr(self.cand_count)
+            .arg_ptr(self.cand_ids)
+            .arg_ptr(out)
+            .arg_u32(hidden as u32)
+            .arg_u32(width as u32)
+            .launch(stream)
+    }
+}
+
+/// `ATLAS_QWEN4EXP_LMHEAD_Q2_EXACT=1`, read once.
+pub(crate) fn q2_exact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_QWEN4EXP_LMHEAD_Q2_EXACT").as_deref() == Ok("1"))
 }
 
 impl HeadSplit {
@@ -220,7 +304,75 @@ impl HeadSplit {
             recv,
             rows,
             check: Mutex::new((DevicePtr::NULL, 0)),
+            q2: None,
         }))
+    }
+
+    /// Build the per-rank 2-bit screening index when
+    /// `ATLAS_QWEN4EXP_LMHEAD_Q2_EXACT=1` and the target ships `lm_head_q2_exact`.
+    pub(crate) fn attach_q2(
+        &mut self,
+        lm_head_weight: DevicePtr,
+        rank: usize,
+        hidden: usize,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        if !q2_exact_enabled() || hidden != 2560 || lm_head_weight.is_null() {
+            return Ok(());
+        }
+        let k_quant = crate::layers::try_kernel(gpu, "lm_head_q2_exact", "lm_head_q2_quantize");
+        let k_init = crate::layers::try_kernel(gpu, "lm_head_q2_exact", "lm_head_q2_init");
+        let k_screen = crate::layers::try_kernel(gpu, "lm_head_q2_exact", "lm_head_q2_screen");
+        let k_filter = crate::layers::try_kernel(gpu, "lm_head_q2_exact", "lm_head_q2_filter");
+        let k_refine =
+            crate::layers::try_kernel(gpu, "lm_head_q2_exact", "lm_head_q2_refine_bf16");
+        if [k_quant, k_init, k_screen, k_filter, k_refine]
+            .iter()
+            .any(|k| k.0 == 0)
+        {
+            tracing::warn!("ATLAS_QWEN4EXP_LMHEAD_Q2_EXACT=1 ignored: lm_head_q2_exact kernels missing");
+            return Ok(());
+        }
+        let width = self.geom.width();
+        let ntiles = width.div_ceil(16);
+        let groups = hidden / 32;
+        let codes_bytes = ntiles * groups * 32 * 4;
+        let scales_bytes = ntiles * groups * 16 * 4;
+        let codes = gpu.alloc(codes_bytes)?;
+        let scales = gpu.alloc(scales_bytes)?;
+        let row_max = gpu.alloc(self.rows * 4)?;
+        let cand_count = gpu.alloc(self.rows * 2 * 4)?;
+        let cand_ids = gpu.alloc(self.rows * 2048 * 4)?;
+        let w_shard = lm_head_weight.offset(self.geom.start(rank) * hidden * BF16);
+        KernelLaunch::new(gpu, k_quant)
+            .grid([ntiles as u32, groups as u32, 1])
+            .block([32, 1, 1])
+            .arg_ptr(w_shard)
+            .arg_ptr(codes)
+            .arg_ptr(scales)
+            .arg_u32(width as u32)
+            .arg_u32(hidden as u32)
+            .launch(stream)?;
+        gpu.synchronize(stream)?;
+        tracing::info!(
+            rank,
+            width,
+            mib = (codes_bytes + scales_bytes) >> 20,
+            "qwen4_exp LM-head Q2 screen + exact BF16 top-K refinement ready (ATLAS_QWEN4EXP_LMHEAD_Q2_EXACT=1)"
+        );
+        self.q2 = Some(Q2HeadExact {
+            codes,
+            scales,
+            row_max,
+            cand_count,
+            cand_ids,
+            k_init,
+            k_screen,
+            k_filter,
+            k_refine,
+        });
+        Ok(())
     }
 }
 

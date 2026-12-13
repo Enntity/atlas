@@ -160,8 +160,8 @@ pub fn gdn_decode_rows(
 }
 
 /// Tokens a sequence may bring to `qwen4exp_gdn_verify_fused_rows`
-/// (`QDF_VERIFY_KMAX`): the exact lane's 8-row window (7 drafts).
-pub const GDN_VERIFY_KMAX: usize = 8;
+/// (`QDF_VERIFY_KMAX`): the exact lane's 16-row window (15 drafts).
+pub const GDN_VERIFY_KMAX: usize = 16;
 
 /// One sequence of a verify step: its recurrence and conv state, the rollback
 /// slots for tokens `0..k-1` (`h_snap[t]` / `conv_snap[t]` after token `t`),

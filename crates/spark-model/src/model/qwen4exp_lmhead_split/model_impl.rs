@@ -182,16 +182,34 @@ impl TransformerModel {
         let staging = (split.send, split.recv);
         let logits = self.buffers.logits();
         let width = geom.width();
-        self.head_project(
-            arith,
-            normed,
-            geom.start(rank),
-            width,
-            rows,
-            split.send,
-            width,
-            stream,
-        )?;
+        if arith == HeadArith::Gemv
+            && self.lm_head_fp8.is_none()
+            && let Some(q2) = split.q2.as_ref()
+        {
+            q2.project(
+                self.gpu.as_ref(),
+                normed,
+                self.lm_head_weight
+                    .weight
+                    .offset(geom.start(rank) * self.config.hidden_size * BF16),
+                split.send,
+                rows,
+                width,
+                self.config.hidden_size,
+                stream,
+            )?;
+        } else {
+            self.head_project(
+                arith,
+                normed,
+                geom.start(rank),
+                width,
+                rows,
+                split.send,
+                width,
+                stream,
+            )?;
+        }
         exchange(comm, self.gpu.as_ref(), geom, staging, rows, stream)?;
         assemble(self.gpu.as_ref(), geom, rank, staging, logits, rows, stream)?;
         static ACTIVE: std::sync::Once = std::sync::Once::new();
