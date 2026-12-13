@@ -248,6 +248,7 @@ pub(crate) use input_scales::{InputScales, requested as input_scales_requested};
 mod forward_rows;
 mod forward_rows_t;
 mod forward_token_major;
+pub(crate) mod qtip_backend;
 mod gate_up_m16;
 mod gate_up_repack;
 #[cfg(test)]

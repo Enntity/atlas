@@ -78,6 +78,12 @@ impl Qwen3AttentionLayer {
         } else if let Some(plan) = self.ms_qkv_fp8_plan(fwd, n) {
             // Native FP8 q/k/v (`qkv_fp8.rs`): exact rows up to 4.
             self.ms_qkv_batchm_fp8(c, &plan)?;
+        } else if n >= 2
+            && self.qkv_is_dense_bf16()
+            && self.ms_qkv_try_bf16_m32(c)?
+        {
+            // Batched row-invariant BF16 MMA Q/K/V (covers both gated and
+            // ungated dense BF16 attention at any verify/C8 width M>=2).
         } else if (2..=8).contains(&n)
             && !self.gated
             && self.dense_gemv_batchm_k.0 != 0
@@ -219,7 +225,7 @@ impl Qwen3AttentionLayer {
         Ok(())
     }
 
-    pub(super) fn q_lora_active(&self) -> bool {
+    pub(in crate::layers::qwen3_attention) fn q_lora_active(&self) -> bool {
         self.lora.as_ref().and_then(|lw| lw.q.as_ref()).is_some()
     }
 

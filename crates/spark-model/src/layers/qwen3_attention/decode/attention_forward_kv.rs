@@ -116,7 +116,14 @@ impl Qwen3AttentionLayer {
                         h,
                         stream,
                     )?;
-                } else {
+                } else if !self.wide_rows.try_bf16_m32(
+                    ctx.gpu,
+                    normed,
+                    &self.attn.k_proj,
+                    k_out,
+                    (1, nkv * hd, h, nkv * hd),
+                    stream,
+                )? {
                     ops::dense_gemv(
                         ctx.gpu,
                         self.dense_gemv_k,
@@ -139,7 +146,14 @@ impl Qwen3AttentionLayer {
                         h,
                         stream,
                     )?;
-                } else {
+                } else if !self.wide_rows.try_bf16_m32(
+                    ctx.gpu,
+                    v_in,
+                    &self.attn.v_proj,
+                    v_out,
+                    (1, nkv * hd, h, nkv * hd),
+                    stream,
+                )? {
                     ops::dense_gemv(
                         ctx.gpu,
                         self.dense_gemv_k,

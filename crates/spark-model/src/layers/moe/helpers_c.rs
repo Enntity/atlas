@@ -167,6 +167,26 @@ impl MoeLayer {
         if crate::layers::glm_packed_scope::active() && ctx.config.model_type == "glm5_next" {
             return self.router_bf16_gemm(router_in, gate_logits, shape, stream);
         }
+        if ctx.config.model_type == "qwen4_exp"
+            && num_tokens >= 32
+            && !ctx.graph_capture
+            && std::env::var("ATLAS_QWEN4_ROUTER_PREFILL_TC").as_deref() == Ok("1")
+        {
+            let lt = if self.router_f32 {
+                spark_runtime::cublaslt::bf16_gemm_act_weight_t_f32out
+            } else {
+                spark_runtime::cublaslt::bf16_gemm_act_weight_t
+            };
+            return lt(
+                router_in.0,
+                self.weights.gate.weight.0,
+                gate_logits.0,
+                num_tokens,
+                num_experts,
+                hidden_size,
+                stream,
+            );
+        }
         match glm_router_prefill_gemm(
             ctx.config.model_type == "glm5_next",
             num_tokens,

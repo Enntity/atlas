@@ -194,13 +194,17 @@ impl Qwen4ExpWideRows {
     /// when `ATLAS_QWEN4EXP_BF16_M32=1` resolved it and `k % 512 == 0`.
     /// Row-invariant MMA: M=1 serial and M=2..=32 verify match bit-for-bit.
     #[allow(clippy::too_many_arguments)]
-    pub fn try_bf16_m32(
+    /// Serve `m` rows through `bf16_gemv_m32` in chunks of `BF16_GEMV_MAX_M`
+    /// with optional fused gated-Q deinterleave (`qg_hd > 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_bf16_m32_qg(
         &self,
         gpu: &dyn GpuBackend,
         input: DevicePtr,
         weight: &DenseWeight,
         output: DevicePtr,
         (m, n, k, out_stride): (u32, u32, u32, u32),
+        qg_hd: u32,
         stream: u64,
     ) -> Result<bool> {
         if self.bf16_m32.0 == 0 || m == 0 || !k.is_multiple_of(512) || out_stride < n {
@@ -219,12 +223,24 @@ impl Qwen4ExpWideRows {
                 c,
                 [rows, n, k],
                 out_stride,
-                0,
+                qg_hd,
                 stream,
             )?;
             first += rows;
         }
         Ok(true)
+    }
+
+    pub fn try_bf16_m32(
+        &self,
+        gpu: &dyn GpuBackend,
+        input: DevicePtr,
+        weight: &DenseWeight,
+        output: DevicePtr,
+        shape: (u32, u32, u32, u32),
+        stream: u64,
+    ) -> Result<bool> {
+        self.try_bf16_m32_qg(gpu, input, weight, output, shape, 0, stream)
     }
 
     /// Serve `m` rows through `fp8_gemv_m32` in chunks of `BF16_GEMV_MAX_M`

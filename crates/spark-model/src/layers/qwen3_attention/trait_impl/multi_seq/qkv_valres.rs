@@ -111,4 +111,70 @@ impl Qwen3AttentionLayer {
         }
         Ok(())
     }
+
+    /// Multi-row dense BF16 Q/K/V through row-invariant MMA `bf16_gemv_m32`
+    /// (`ATLAS_QWEN4EXP_BF16_M32=1`), supporting both gated and ungated layers
+    /// at any verify / C8 batch width `n >= 2` with zero weight requantization.
+    pub(super) fn ms_qkv_try_bf16_m32(&self, c: &MultiSeqCtx<'_>) -> Result<bool> {
+        let MultiSeqCtx {
+            fwd,
+            n,
+            stream,
+            h,
+            nkv,
+            hd,
+            bf16,
+            q_proj_dim,
+            q_proj_bytes,
+            per_seq_qkv,
+            normed,
+            qkv_buf,
+            ..
+        } = *c;
+        if !per_seq_qkv.is_multiple_of(bf16)
+            || self.attn.q_proj.weight.is_null()
+            || self.attn.k_proj.weight.is_null()
+            || self.attn.v_proj.weight.is_null()
+        {
+            return Ok(false);
+        }
+        let ldc = (per_seq_qkv / bf16) as u32;
+        let qg_hd = if self.gated && !self.q_lora_active() {
+            hd
+        } else {
+            0
+        };
+        if !self.wide_rows.try_bf16_m32_qg(
+            fwd.gpu,
+            normed,
+            &self.attn.q_proj,
+            qkv_buf,
+            (n as u32, q_proj_dim, h as u32, ldc),
+            qg_hd,
+            stream,
+        )? {
+            return Ok(false);
+        }
+        let kv_dim = nkv * hd;
+        let kv_bytes = kv_dim as usize * bf16;
+        let k_dst = qkv_buf.offset(q_proj_bytes);
+        let v_dst = k_dst.offset(kv_bytes);
+        self.wide_rows.try_bf16_m32(
+            fwd.gpu,
+            normed,
+            &self.attn.k_proj,
+            k_dst,
+            (n as u32, kv_dim, h as u32, ldc),
+            stream,
+        )?;
+        self.wide_rows.try_bf16_m32(
+            fwd.gpu,
+            normed,
+            &self.attn.v_proj,
+            v_dst,
+            (n as u32, kv_dim, h as u32, ldc),
+            stream,
+        )?;
+        Ok(true)
+    }
 }

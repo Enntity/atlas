@@ -252,6 +252,23 @@ impl MoeLayer {
             super::route_dump::append(ctx.gpu, &launch, path, stream)?;
         }
 
+        if ctx.config.ep_world_size <= 1
+            && self.has_separate_shared_expert()
+            && let Some(qtip) = self.qtip_routed()
+        {
+            return self.forward_qtip_decode_rows(
+                &qtip,
+                input,
+                indices,
+                weights,
+                shared_out,
+                output,
+                rows,
+                ctx,
+                stream,
+            );
+        }
+
         let expert_gate_out = ctx.buffers.expert_gate_out();
         let expert_up_out = ctx.buffers.expert_up_out();
         let expert_down_out = ctx.buffers.expert_down_out();

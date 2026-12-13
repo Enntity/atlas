@@ -423,6 +423,10 @@ pub struct TransformerModel {
     /// Staging of the qwen4_exp TP2 vocabulary-split LM head
     /// (`ATLAS_QWEN4EXP_LMHEAD_SPLIT=1`); see `model::qwen4exp_lmhead_split`.
     pub(super) lmhead_split: Option<super::qwen4exp_lmhead_split::HeadSplit>,
+    /// Number of verify rows in `buffers.norm_output()` whose full-vocab BF16
+    /// logits were deferred by `qwen4_lm_head_1bit::run_argmax` and must be
+    /// materialized on demand if a caller invokes `copy_logits_to_host`.
+    pub(super) verify_logits_deferred: std::sync::atomic::AtomicUsize,
     /// Prefix cache for KV block reuse across requests.
     pub(super) prefix_cache: Box<dyn spark_runtime::prefix_cache::PrefixCache>,
     /// Secondary CUDA stream for pipelining checkpoint D2D with MTP propose.

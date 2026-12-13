@@ -411,6 +411,19 @@ impl TransformerModel {
                 gpu.default_stream(),
             )?;
         }
+        if lm_head_fp8.is_none()
+            && lm_head_nvfp4.is_none()
+            && !lm_head_weight.weight.is_null()
+        {
+            super::qwen4_lm_head_1bit::ensure_ready(
+                gpu.as_ref(),
+                lm_head_weight.weight,
+                config.vocab_size,
+                config.hidden_size,
+                None,
+                gpu.default_stream(),
+            )?;
+        }
         // Batched-verify WY pointer-table staging (fixed address for CUDA
         // graph stability; contents refreshed pre-graph every batched verify
         // step). One [h|Hi0..Hi14] x 32-entry slice per GDN layer — ~192 KB.
@@ -614,7 +627,11 @@ impl TransformerModel {
             let rows48 = |name| {
                 crate::layers::try_shipped_kernel(gpu.as_ref(), "qwen4_gdn_rows48", name).0 != 0
             };
-            config.model_type == "qwen4_exp"
+            let env_allow = std::env::var("ATLAS_QWEN4_GDN_H_BF16")
+                .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"))
+                .unwrap_or(true);
+            env_allow
+                && config.model_type == "qwen4_exp"
                 && !cfg!(atlas_hip)
                 && !crate::layers::qwen3_ssm::ssm_h_fp16_enabled()
                 && crate::layers::ops::qwen4exp_gdn_defer::exact_defer_requested()
@@ -849,6 +866,7 @@ impl TransformerModel {
             verify_stream_stash,
             glm_long_stage,
             lmhead_split,
+            verify_logits_deferred: std::sync::atomic::AtomicUsize::new(0),
             mtp_catchup_ring,
             mtp_catchup_meta: parking_lot::Mutex::new((0, 0)),
             mtp_prefill_hidden,

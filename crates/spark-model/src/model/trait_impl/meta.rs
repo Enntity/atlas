@@ -427,6 +427,18 @@ impl TransformerModel {
         logits_ptr: DevicePtr,
         dst: &mut [u8],
     ) -> Result<()> {
+        let deferred = self
+            .verify_logits_deferred
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        if deferred > 0 {
+            let base = self.buffers.logits().0;
+            let end = base.saturating_add(self.buffers.sizes().logits as u64);
+            if logits_ptr.0 >= base && logits_ptr.0 < end {
+                let stream = self.gpu.default_stream();
+                self.lm_head_batched_tp(self.buffers.norm_output(), deferred, stream)?;
+                self.gpu.synchronize(stream)?;
+            }
+        }
         self.gpu.copy_d2h(logits_ptr, dst)
     }
 

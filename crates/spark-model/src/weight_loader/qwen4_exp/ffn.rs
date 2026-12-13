@@ -74,6 +74,7 @@ fn mxfp8_shared(store: &WeightStore, lp: &str, inter: usize, h: usize) -> Result
 pub(super) fn build_moe(
     store: &WeightStore,
     lp: &str,
+    layer_idx: usize,
     config: &ModelConfig,
     gpu: &dyn GpuBackend,
     variant: Nvfp4Variant,
@@ -240,6 +241,20 @@ pub(super) fn build_moe(
             Mxfp8ProjKernels::resolve(gpu)?,
             scratch,
         )?;
+    }
+    if !native_fp8_routed
+        && config.tp_world_size <= 1
+        && config.ep_world_size <= 1
+        && let Some(qtip_dir) = crate::layers::moe::qtip_backend::qtip_moe_dir_from_env()
+    {
+        let skip_mask = crate::layers::moe::qtip_backend::qtip_skip_layers_mask_from_env()?;
+        if (skip_mask & (1u64 << layer_idx)) == 0 {
+            let qtip = crate::layers::moe::qtip_backend::load_qwen4_qtip_layer(
+                &qtip_dir, layer_idx, config, gpu,
+            )
+            .with_context(|| format!("qwen4_exp: QTIP decode MoE at {lp}"))?;
+            moe.attach_qtip_routed(qtip)?;
+        }
     }
     Ok(FfnComponent::Moe(moe))
 }

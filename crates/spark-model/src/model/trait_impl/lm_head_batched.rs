@@ -109,6 +109,8 @@ impl TransformerModel {
         bf16: usize,
         stream: u64,
     ) -> Result<DevicePtr> {
+        self.verify_logits_deferred
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         let logits = self.buffers.logits();
         if self.worker_bf16_lm_head_freed() {
             return Ok(logits);

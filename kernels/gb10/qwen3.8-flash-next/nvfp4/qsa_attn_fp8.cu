@@ -384,6 +384,17 @@ static __device__ __forceinline__ void qsa_prefill_attn_fp8_body(
             const unsigned int k0 = ks * 32u + tid_in_group * 4u;
             const unsigned int b0 = *reinterpret_cast<const unsigned int*>(k_row + k0);
             const unsigned int b1 = *reinterpret_cast<const unsigned int*>(k_row + k0 + 16u);
+#if __CUDA_ARCH__ >= 1200
+            asm volatile(
+                "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13}, {%14}, {0, 0}, {%14}, {0, 0};"
+                : "=f"(acc_s[0]), "=f"(acc_s[1]), "=f"(acc_s[2]), "=f"(acc_s[3])
+                : "r"(qf[ks][0]), "r"(qf[ks][1]), "r"(qf[ks][2]), "r"(qf[ks][3]),
+                  "r"(b0), "r"(b1),
+                  "f"(acc_s[0]), "f"(acc_s[1]), "f"(acc_s[2]), "f"(acc_s[3]),
+                  "r"(0x7fu)
+            );
+#else
             asm volatile(
                 "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
@@ -392,6 +403,7 @@ static __device__ __forceinline__ void qsa_prefill_attn_fp8_body(
                   "r"(b0), "r"(b1),
                   "f"(acc_s[0]), "f"(acc_s[1]), "f"(acc_s[2]), "f"(acc_s[3])
             );
+#endif
         }
 
         const float ks0 = smem_Ks[buf][qk_c0];
@@ -506,6 +518,16 @@ static __device__ __forceinline__ void qsa_prefill_attn_fp8_body(
             const unsigned int b0 = v0_row[d];
             const unsigned int b1 = v1_row[d];
             float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+#if __CUDA_ARCH__ >= 1200
+            asm volatile(
+                "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13}, {%14}, {0, 0}, {%14}, {0, 0};"
+                : "=f"(t0), "=f"(t1), "=f"(t2), "=f"(t3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                  "f"(t0), "f"(t1), "f"(t2), "f"(t3),
+                  "r"(0x7fu)
+            );
+#else
             asm volatile(
                 "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
@@ -513,6 +535,7 @@ static __device__ __forceinline__ void qsa_prefill_attn_fp8_body(
                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
                   "f"(t0), "f"(t1), "f"(t2), "f"(t3)
             );
+#endif
             acc_o[nt][0] = fmaf(t0, ps0, acc_o[nt][0]);
             acc_o[nt][1] = fmaf(t1, ps0, acc_o[nt][1]);
             acc_o[nt][2] = fmaf(t2, ps1, acc_o[nt][2]);

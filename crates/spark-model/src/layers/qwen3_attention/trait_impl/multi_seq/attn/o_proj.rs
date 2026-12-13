@@ -174,17 +174,18 @@ impl Qwen3AttentionLayer {
                 ops::q2_0_gemv_vec(fwd.gpu, self.q2_0_gemv_k, attn_out_i, q2, o_out_i, stream)?;
             }
         } else if let Some(o_bf16) = self.o_dense_bf16.as_ref() {
-            // ATLAS_FP8_DEQUANT_ATTN_TO_BF16: O-proj dequanted to BF16 at load.
-            // attn_out is contiguous [n, q_dim] and o_out is [n, h], so a single
-            // batched GEMM reads the BF16 o_proj weight ONCE for all n sequences
-            // instead of once per sequence (per-seq dense_gemv re-read it N×).
-            //
-            // At small n the batched GEMV beats dense_gemm: dense_gemm's grid is
-            // [ceil(N/16), ceil(M/16)] with a 16-row tile, so M<=8 wastes >=50%
-            // of every tile and it is a scalar FFMA kernel (~89 GB/s measured)
-            // against a ~274 GB/s streaming GEMV. o_proj is N=h=3072, K=nq*hd,
-            // i.e. the same weight bytes as q_proj -- worth the branch.
-            if (2..=8).contains(&n)
+            // ATLAS_FP8_DEQUANT_ATTN_TO_BF16 / strict BF16 O-proj: prefer
+            // row-invariant MMA `bf16_gemv_m32` across all verify/C8 widths
+            // before falling back to scalar batchm/dense_gemm.
+            if self.wide_rows.try_bf16_m32(
+                fwd.gpu,
+                attn_out,
+                o_bf16,
+                o_out,
+                (n as u32, h as u32, nq * hd, h as u32),
+                stream,
+            )? {
+            } else if (2..=8).contains(&n)
                 && self.dense_gemv_batchm_k.0 != 0
                 && super::super::qkv::bf16_batchm_enabled()
             {

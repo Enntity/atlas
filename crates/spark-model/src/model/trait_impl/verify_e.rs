@@ -700,53 +700,61 @@ impl TransformerModel {
             // Vocab-split over a TP pair when admitted (both ranks run this
             // forward in lockstep), single-row arithmetic per row under
             // ATLAS_QWEN4EXP_BATCH_FAST.
-            self.lm_head_batched_tp(normed, r_total, stream)?;
-
-            if k4_diag && let Err(e) = self.gpu.synchronize(stream) {
-                anyhow::bail!("K4_DIAG(batched): CUDA error after lm_head_batched: {e:#}");
-            }
-
             let vocab = self.config.vocab_size;
-            // MAPPED-ARGMAX (2026-07-30, the 130 ms stall fix that finally
-            // held): the argmax kernel writes its 4 B/row results DIRECTLY to
-            // page-locked host-mapped memory (UMA device alias), so the step
-            // ends with a kernel, not a copy-engine op. Traced root cause
-            // (PROGRESS_LOG 6.16): a 128-320 B tail-of-queue DtoH sat ~137 ms
-            // on a FREE copy engine before being picked up (1.8 us to execute
-            // once it ran) — invariant to pageable/pinned/stream/spin/graph/
-            // keep-awake arms, all buried by experiment. No copy op, no
-            // pickup. Kill switch ATLAS_NO_MAPPED_ARGMAX=1 restores scratch +
-            // on-stream copy. The mapped blob is allocated once (before the
-            // first graph capture, so replays bake the same fixed address).
             let argmax_out = match mapped_argmax {
                 Some((_, dev)) => dev,
                 None => self.buffers.scratch(),
             };
-            // ONE launch, one block per row (single-row argmax is a one-CTA
-            // scan; R serial calls = R single-SM scans, ~100 us each at this
-            // vocab). Byte-identical per-row body; loop fallback when the
-            // kernel is absent.
-            if self.argmax_batch_kernel.0 != 0 {
-                ops::argmax_bf16_batch(
+            let use_1bit_head = self.lm_head_fp8.is_none()
+                && self.lm_head_nvfp4.is_none()
+                && super::super::qwen4_lm_head_1bit::is_ready_for(
+                    self.lm_head_weight.weight,
+                    r_total,
+                    vocab,
+                    self.config.final_logit_softcapping,
+                );
+            if use_1bit_head {
+                super::super::qwen4_lm_head_1bit::run_argmax(
                     self.gpu.as_ref(),
-                    self.argmax_batch_kernel,
-                    self.buffers.logits(),
+                    normed,
+                    self.lm_head_weight.weight,
                     argmax_out,
-                    vocab as u32,
-                    r_total as u32,
-                    vocab as u32,
+                    r_total,
                     stream,
                 )?;
             } else {
-                for r in 0..r_total {
-                    ops::argmax_bf16(
+                self.lm_head_batched_tp(normed, r_total, stream)?;
+
+                if k4_diag && let Err(e) = self.gpu.synchronize(stream) {
+                    anyhow::bail!("K4_DIAG(batched): CUDA error after lm_head_batched: {e:#}");
+                }
+
+                // ONE launch, one block per row (single-row argmax is a one-CTA
+                // scan; R serial calls = R single-SM scans, ~100 us each at this
+                // vocab). Byte-identical per-row body; loop fallback when the
+                // kernel is absent.
+                if self.argmax_batch_kernel.0 != 0 {
+                    ops::argmax_bf16_batch(
                         self.gpu.as_ref(),
-                        self.argmax_kernel,
-                        self.buffers.logits().offset(r * vocab * bf16),
-                        argmax_out.offset(r * 4),
+                        self.argmax_batch_kernel,
+                        self.buffers.logits(),
+                        argmax_out,
+                        vocab as u32,
+                        r_total as u32,
                         vocab as u32,
                         stream,
                     )?;
+                } else {
+                    for r in 0..r_total {
+                        ops::argmax_bf16(
+                            self.gpu.as_ref(),
+                            self.argmax_kernel,
+                            self.buffers.logits().offset(r * vocab * bf16),
+                            argmax_out.offset(r * 4),
+                            vocab as u32,
+                            stream,
+                        )?;
+                    }
                 }
             }
 
@@ -788,6 +796,19 @@ impl TransformerModel {
         let live_keys = graphs.as_ref().map(|g| g.0.len()).unwrap_or(0);
         drop(graphs);
         super::verify_e2::record_verify_graph_outcome(n, live_keys, outcome);
+
+        let deferred_1bit = self.lm_head_fp8.is_none()
+            && self.lm_head_nvfp4.is_none()
+            && super::super::qwen4_lm_head_1bit::is_ready_for(
+                self.lm_head_weight.weight,
+                r_total,
+                self.config.vocab_size,
+                self.config.final_logit_softcapping,
+            );
+        self.verify_logits_deferred.store(
+            if deferred_1bit { r_total } else { 0 },
+            std::sync::atomic::Ordering::Release,
+        );
 
         // ── Phase 5: D2H + host bookkeeping ──
         // Argmax landed at scratch row 0 (graph replay and eager both write

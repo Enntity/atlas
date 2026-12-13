@@ -1451,12 +1451,22 @@ __device__ __forceinline__ void hc_up_mix_fp8_body(
                 const unsigned int n = nt * 8u + g;
                 const unsigned int b0 = *reinterpret_cast<const unsigned int*>(&sB[n * HUM8_STRIDE + kk]);
                 const unsigned int b1 = *reinterpret_cast<const unsigned int*>(&sB[n * HUM8_STRIDE + kk + 16u]);
+#if __CUDA_ARCH__ >= 1200
+                asm volatile(
+                    "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13}, {%14}, {0, 0}, {%14}, {0, 0};"
+                    : "=f"(acc[nt][0]), "=f"(acc[nt][1]), "=f"(acc[nt][2]), "=f"(acc[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                      "f"(acc[nt][0]), "f"(acc[nt][1]), "f"(acc[nt][2]), "f"(acc[nt][3]),
+                      "r"(0x7fu));
+#else
                 asm volatile(
                     "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                     "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
                     : "=f"(acc[nt][0]), "=f"(acc[nt][1]), "=f"(acc[nt][2]), "=f"(acc[nt][3])
                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
                       "f"(acc[nt][0]), "f"(acc[nt][1]), "f"(acc[nt][2]), "f"(acc[nt][3]));
+#endif
             }
         }
         __syncthreads();

@@ -38,12 +38,23 @@ __device__ __forceinline__ void sm120_mma_e4m3(
     unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
     unsigned int b0, unsigned int b1
 ) {
+#if __CUDA_ARCH__ >= 1200
+    // Issued as block-scaled kind::mxf8f6f4 with unit ue8m0 scale 0x7f (1.0):
+    // runs at 2.0x full SM120/SM121 tensor-core rate with bit-identical FP32 outputs.
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, {%10}, {0, 0}, {%10}, {0, 0};\n"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0x7fu)
+    );
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
+#endif
 }
 
 extern "C" __global__ void __launch_bounds__(SM120_THREADS, 2) qwen4_moe_w8a8_grouped_sm120(

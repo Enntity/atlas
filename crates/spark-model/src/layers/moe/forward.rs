@@ -425,6 +425,26 @@ impl MoeLayer {
             input
         };
 
+        // ── Dual-resident QTIP 3.25-bpw Hadamard-64 decode MoE ──
+        if self.lora.is_none()
+            && self.pre_expert_norm.is_none()
+            && self.has_separate_shared_expert()
+            && ctx.config.ep_world_size <= 1
+            && let Some(qtip) = self.qtip_routed()
+        {
+            return self.forward_qtip_decode_rows(
+                &qtip,
+                expert_input,
+                indices_dev,
+                weights_dev,
+                shared_out,
+                output,
+                1,
+                ctx,
+                stream,
+            );
+        }
+
         // ── Batched expert FFN: 3 GEMV + 1 activation + 1 weighted sum ──
         let expert_gate_out = ctx.buffers.expert_gate_out();
         let expert_up_out = ctx.buffers.expert_up_out();

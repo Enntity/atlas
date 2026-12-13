@@ -191,6 +191,18 @@ impl Qwen3AttentionLayer {
                         stream,
                     )?;
                 }
+            } else if !self.q_lora_active()
+                && self.wide_rows.try_bf16_m32_qg(
+                    ctx.gpu,
+                    normed,
+                    &self.attn.q_proj,
+                    q_out,
+                    (1, q_proj_dim, h, q_proj_dim),
+                    hd,
+                    stream,
+                )?
+            {
+                // Row-invariant MMA BF16 Q+gate + fused deinterleave (`M=1` bit-identical to `M>=2`).
             } else {
                 ops::dense_gemv(
                     ctx.gpu,

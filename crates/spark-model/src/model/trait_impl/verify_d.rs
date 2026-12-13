@@ -420,11 +420,43 @@ impl TransformerModel {
             // LM head + argmax for K tokens, inside the graph (fixed device
             // address — graph-safe; host-mapped on UMA for zero-copy readback).
             let argmax_out = self.verify_argmax_out(k);
-            let split_argmax =
-                self.glm_split_head_argmax(normed, k, argmax_out, (ban_rows, &ban), allow, stream)?;
-            if split_argmax && self.native_glm_mtp {
-                self.glm_split_head_full_rows(k, stream)?;
-            }
+            let vocab = self.config.vocab_size;
+            let use_1bit_head = allow.is_none()
+                && ban_rows == 0
+                && !det_on
+                && !self.native_glm_mtp
+                && self.lm_head_fp8.is_none()
+                && self.lm_head_nvfp4.is_none()
+                && super::super::qwen4_lm_head_1bit::is_ready_for(
+                    self.lm_head_weight.weight,
+                    k,
+                    vocab,
+                    self.config.final_logit_softcapping,
+                );
+            let split_argmax = if use_1bit_head {
+                super::super::qwen4_lm_head_1bit::run_argmax(
+                    self.gpu.as_ref(),
+                    normed,
+                    self.lm_head_weight.weight,
+                    argmax_out,
+                    k,
+                    stream,
+                )?;
+                true
+            } else {
+                let s = self.glm_split_head_argmax(
+                    normed,
+                    k,
+                    argmax_out,
+                    (ban_rows, &ban),
+                    allow,
+                    stream,
+                )?;
+                if s && self.native_glm_mtp {
+                    self.glm_split_head_full_rows(k, stream)?;
+                }
+                s
+            };
             if !split_argmax {
                 anyhow::ensure!(
                     !self.native_glm_mtp,
@@ -435,7 +467,6 @@ impl TransformerModel {
                     "masked verify needs the GLM vocab-split head, which declined"
                 );
                 self.lm_head_batched_tp(normed, k, stream)?;
-                let vocab = self.config.vocab_size;
                 if det_on {
                     det.tap("v_logits", self.buffers.logits(), (0, k), vocab * bf16);
                 }
@@ -481,6 +512,24 @@ impl TransformerModel {
                 }
             }
         }
+
+        // Record whether full-vocab BF16 logits were deferred to on-demand
+        // materialization in `copy_logits_to_host_dispatch` (both capture and replay).
+        let deferred_1bit = allow.is_none()
+            && ban_rows == 0
+            && !self.native_glm_mtp
+            && self.lm_head_fp8.is_none()
+            && self.lm_head_nvfp4.is_none()
+            && super::super::qwen4_lm_head_1bit::is_ready_for(
+                self.lm_head_weight.weight,
+                k,
+                self.config.vocab_size,
+                self.config.final_logit_softcapping,
+            );
+        self.verify_logits_deferred.store(
+            if deferred_1bit { k } else { 0 },
+            std::sync::atomic::Ordering::Release,
+        );
 
         // ── Phase 3: Post-graph (D2H copy only) ──
         self.kgamma_finish(tokens, seq, allow, stream)
