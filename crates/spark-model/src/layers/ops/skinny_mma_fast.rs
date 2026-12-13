@@ -76,7 +76,12 @@ static FAST: OnceLock<FastKernels> = OnceLock::new();
 
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ATLAS_SKINNY_FAST").as_deref() != Ok("0"))
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("ATLAS_SKINNY_FAST").as_deref(),
+            Ok("1") | Ok("all")
+        )
+    })
 }
 
 fn wide_k_enabled() -> bool {

@@ -240,6 +240,17 @@ __device__ __forceinline__ unsigned int w4_e2m1x2_pack(float lo, float hi) {
     return out;
 }
 
+__device__ __forceinline__ void w4_st_u64_ef(void* dst, unsigned int lo, unsigned int hi,
+                                             unsigned long long pol_ef) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
+                 :: "l"(dst), "r"(lo), "r"(hi), "l"(pol_ef) : "memory");
+#else
+    (void)pol_ef;
+    *reinterpret_cast<uint2*>(dst) = make_uint2(lo, hi);
+#endif
+}
+
 // ── 3a-fp4. Compact per-16 E2M1 + UE8M0 down output (3.55x smaller than BF16) ──
 // Writes slot_q [rows, N/2] and slot_s [rows, N/16] inside existing expert_down_out,
 // cutting down-write + unpermute-read DRAM traffic from 86 GB -> 24 GB per 32K prefill.
@@ -271,6 +282,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_down_fp4(
     const unsigned int grp1 = (n0 + 64u + 16u * wn) >> 4;
     const size_t q_stride = N >> 1;
     const size_t s_stride = N >> 4;
+    const unsigned long long pol_ef = w4_pol_ef();
 
     for (unsigned int m0 = blockIdx.y * W4_BM; m0 < (unsigned int)M; m0 += gridDim.y * W4_BM) {
         const unsigned int rows_left = (unsigned int)M - m0;
@@ -312,8 +324,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_down_fp4(
                         const unsigned int grp = (blk == 0u) ? grp0 : grp1;
                         const unsigned int lo = (pair & 0xFFFFu) | (other << 16);
                         const unsigned int hi = (pair >> 16) | (other & 0xFFFF0000u);
-                        *reinterpret_cast<uint2*>(slot_q + row * q_stride + (size_t)grp * 8u) =
-                            make_uint2(lo, hi);
+                        w4_st_u64_ef(slot_q + row * q_stride + (size_t)grp * 8u, lo, hi, pol_ef);
                         slot_s[row * s_stride + grp] = (unsigned char)sf;
                     }
                 }
@@ -581,6 +592,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_down_fp4_wl(
     const unsigned int q = lane >> 2, c = lane & 3u, wm = warp & 1u, wn = warp >> 1;
     const size_t q_stride = N >> 1;
     const size_t s_stride = N >> 4;
+    const unsigned long long pol_ef = w4_pol_ef();
     for (int w = (int)blockIdx.x; w < tot; w += (int)gridDim.x) {
         const unsigned int e = worklist[(size_t)w * 2u];
         const unsigned int pack = worklist[(size_t)w * 2u + 1u];
@@ -632,8 +644,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) moe_w4a4_down_fp4_wl(
                         const unsigned int grp = (blk == 0u) ? grp0 : grp1;
                         const unsigned int lo = (pair & 0xFFFFu) | (other << 16);
                         const unsigned int hi = (pair >> 16) | (other & 0xFFFF0000u);
-                        *reinterpret_cast<uint2*>(slot_q + row * q_stride + (size_t)grp * 8u) =
-                            make_uint2(lo, hi);
+                        w4_st_u64_ef(slot_q + row * q_stride + (size_t)grp * 8u, lo, hi, pol_ef);
                         slot_s[row * s_stride + grp] = (unsigned char)sf;
                     }
                 }

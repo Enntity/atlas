@@ -74,24 +74,27 @@ __device__ __forceinline__ float qdf_conv_silu(const float (&win)[QDF_DCONV],
     return acc * sigmoid_acc;
 }
 
-// The conv kernel's per-head L2 norm over 128 channels held one per thread.
-// `ws` is 4 floats of shared.
-__device__ __forceinline__ float qdf_l2(float silu, float* ws, float l2_eps) {
+// Fused Q+K per-head L2 norm over 128 channels (1 barrier instead of 6,
+// bit-identical IEEE reduction order to two calls of `qdf_l2`).
+__device__ __forceinline__ void qdf_l2_qk(float q_silu, float k_silu, float* ws,
+                                          float* smem_q, float* smem_k, float l2_eps) {
     const unsigned int tid = threadIdx.x;
-    float sq = silu * silu;
-    for (int offset = 16; offset >= 1; offset >>= 1)
-        sq += __shfl_down_sync(0xFFFFFFFF, sq, offset);
-    if ((tid & 31u) == 0) ws[tid >> 5] = sq;
-    __syncthreads();
-    if (tid == 0) {
-        float total = ws[0] + ws[1] + ws[2] + ws[3];
-        ws[0] = rsqrtf(total + l2_eps);
+    float sq_q = q_silu * q_silu;
+    float sq_k = k_silu * k_silu;
+    #pragma unroll
+    for (int offset = 16; offset >= 1; offset >>= 1) {
+        sq_q += __shfl_down_sync(0xFFFFFFFF, sq_q, offset);
+        sq_k += __shfl_down_sync(0xFFFFFFFF, sq_k, offset);
+    }
+    if ((tid & 31u) == 0) {
+        ws[tid >> 5] = sq_q;
+        ws[4u + (tid >> 5)] = sq_k;
     }
     __syncthreads();
-    float r = silu;
-    r *= ws[0];
-    __syncthreads();  // ws is reused by the next head
-    return r;
+    const float rq = rsqrtf((ws[0] + ws[1] + ws[2] + ws[3]) + l2_eps);
+    const float rk = rsqrtf((ws[4] + ws[5] + ws[6] + ws[7]) + l2_eps);
+    smem_q[tid] = q_silu * rq;
+    smem_k[tid] = k_silu * rk;
 }
 
 __device__ __forceinline__ void qdf_load_window(const float* p, float (&old)[QDF_DCONV]) {
@@ -120,9 +123,8 @@ __device__ __forceinline__ float qdf_conv_step(float (&wq)[QDF_DCONV], float (&w
     const float q_silu = qdf_conv_silu(wq, conv_w + (unsigned long long)cq * QDF_DCONV);
     const float k_silu = qdf_conv_silu(wk, conv_w + (unsigned long long)ck * QDF_DCONV);
     const float v_i = qdf_conv_silu(wv, conv_w + (unsigned long long)cv * QDF_DCONV);
-    __shared__ float ws[4];
-    smem_q[threadIdx.x] = qdf_l2(q_silu, ws, l2_eps);
-    smem_k[threadIdx.x] = qdf_l2(k_silu, ws, l2_eps);
+    __shared__ float ws[8];
+    qdf_l2_qk(q_silu, k_silu, ws, smem_q, smem_k, l2_eps);
     return v_i;
 }
 
@@ -173,95 +175,159 @@ __device__ __forceinline__ float qdf_recur(float (&H_reg)[QDF_D], const float* s
     return q_dot * inv_sqrt_d;
 }
 
-// `gated_rms_norm_f32_input_sigmoid` over one head (block = 128): `x` per
-// thread, the head's Z gate and output rows.
+// `gated_rms_norm_f32_input_sigmoid` over one head (block = 128): all 4 warps
+// compute their own channel's `expf` in parallel (1 barrier, zero x_cache SMEM,
+// bit-identical to the single-warp quad loop).
 __device__ __forceinline__ void qdf_gated_norm(const float x,
                                                const __nv_bfloat16* __restrict__ z_head,
                                                const __nv_bfloat16* __restrict__ norm_w,
                                                __nv_bfloat16* __restrict__ out_head,
                                                const unsigned int head_dim, const float eps) {
     const unsigned int tid = threadIdx.x;
-    __shared__ float x_cache[QDF_D];
-    x_cache[tid] = x;
-    float sum_sq = 0.0f;
-    sum_sq += x * x;
+    float sum_sq = x * x;
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         sum_sq += __shfl_xor_sync(0xFFFFFFFF, sum_sq, offset);
     }
-    __shared__ float warp_sums[32];
-    const unsigned int warp_id = tid / 32;
-    const unsigned int lane_id = tid % 32;
+    __shared__ float warp_sums[4];
+    const unsigned int warp_id = tid >> 5;
+    const unsigned int lane_id = tid & 31u;
     if (lane_id == 0) warp_sums[warp_id] = sum_sq;
     __syncthreads();
-    if (warp_id == 0) {
-        float val = (lane_id < (blockDim.x + 31) / 32) ? warp_sums[lane_id] : 0.0f;
+    const float total = (warp_sums[0] + warp_sums[2]) + (warp_sums[1] + warp_sums[3]);
+    const float rms = rsqrtf(total / (float)head_dim + eps);
+    const float w = __bfloat162float(norm_w[tid]);
+    const float g = __bfloat162float(z_head[tid]);
+    const float s = 1.0f / (1.0f + expf(-g));
+    out_head[tid] = __float2bfloat16(x * rms * w * s);
+}
+
+// Warp-local 4 KiB transpose scratch for 128-bit streaming H load/store
+// (zero __syncthreads(), zero bank conflicts, L2::evict_first + L2::256B).
+union QdfTrSmem {
+    float f32[4][8][32];
+    unsigned short u16[4][16][32];
+};
+
+__device__ __forceinline__ unsigned long long qdf_pol_ef() {
+    unsigned long long p = 0ull;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+#endif
+    return p;
+}
+
+__device__ __forceinline__ uint4 qdf_ld128_ef(const void* src, unsigned long long pol_ef) {
+    uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(src), "l"(pol_ef));
+#else
+    (void)pol_ef;
+    v = *reinterpret_cast<const uint4*>(src);
+#endif
+    return v;
+}
+
+__device__ __forceinline__ void qdf_st128_ef(void* dst, uint4 v, unsigned long long pol_ef) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol_ef) : "memory");
+#else
+    (void)pol_ef;
+    *reinterpret_cast<uint4*>(dst) = v;
+#endif
+}
+
+template <bool H_BF16>
+__device__ __forceinline__ void qdf_h_load_all(const float* __restrict__ h_state,
+                                               unsigned long long head,
+                                               float (&H_reg)[QDF_D],
+                                               QdfTrSmem& s_tr) {
+    const unsigned int tid = threadIdx.x;
+    const unsigned int w = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    const unsigned long long pol_ef = qdf_pol_ef();
+    if constexpr (H_BF16) {
+        const __nv_bfloat16* base = reinterpret_cast<const __nv_bfloat16*>(h_state) + head;
+        const unsigned int lr = lane >> 2;
+        const unsigned int lc = (lane & 3u) * 8u;
         #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            val += __shfl_xor_sync(0xFFFFFFFF, val, offset);
+        for (unsigned int j0 = 0; j0 < QDF_D; j0 += 16u) {
+            const uint4 v0 = qdf_ld128_ef(base + (size_t)(j0 + lr) * QDF_D + w * 32u + lc, pol_ef);
+            const uint4 v1 = qdf_ld128_ef(base + (size_t)(j0 + lr + 8u) * QDF_D + w * 32u + lc, pol_ef);
+            *reinterpret_cast<uint4*>(&s_tr.u16[w][lr][lc]) = v0;
+            *reinterpret_cast<uint4*>(&s_tr.u16[w][lr + 8u][lc]) = v1;
+            __syncwarp();
+            #pragma unroll
+            for (unsigned int r = 0; r < 16u; ++r) {
+                H_reg[j0 + r] = __bfloat162float(__ushort_as_bfloat16(s_tr.u16[w][r][lane]));
+            }
+            __syncwarp();
         }
-        if (lane_id == 0) warp_sums[0] = val;
-    }
-    __syncthreads();
-
-    float rms = rsqrtf(warp_sums[0] / (float)head_dim + eps);
-
-    const unsigned long long* g64 = (const unsigned long long*)z_head;
-    const unsigned long long* w64 = (const unsigned long long*)norm_w;
-    unsigned long long* out64 = (unsigned long long*)out_head;
-    const unsigned int quad_size = QDF_D / 4;
-    for (unsigned int i = tid; i < quad_size; i += blockDim.x) {
-        unsigned int base = i * 4;
-        float f0 = x_cache[base];
-        float f1 = x_cache[base + 1];
-        float f2 = x_cache[base + 2];
-        float f3 = x_cache[base + 3];
-
-        unsigned long long wv64 = w64[i];
-        float w0 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(wv64 & 0xFFFF)));
-        float w1 = __bfloat162float(__ushort_as_bfloat16((unsigned short)((wv64 >> 16) & 0xFFFF)));
-        float w2 = __bfloat162float(__ushort_as_bfloat16((unsigned short)((wv64 >> 32) & 0xFFFF)));
-        float w3 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(wv64 >> 48)));
-
-        unsigned long long gv = g64[i];
-        float g0 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(gv & 0xFFFF)));
-        float g1 = __bfloat162float(__ushort_as_bfloat16((unsigned short)((gv >> 16) & 0xFFFF)));
-        float g2 = __bfloat162float(__ushort_as_bfloat16((unsigned short)((gv >> 32) & 0xFFFF)));
-        float g3 = __bfloat162float(__ushort_as_bfloat16((unsigned short)(gv >> 48)));
-
-        float s0 = 1.0f / (1.0f + expf(-g0));
-        float s1 = 1.0f / (1.0f + expf(-g1));
-        float s2 = 1.0f / (1.0f + expf(-g2));
-        float s3 = 1.0f / (1.0f + expf(-g3));
-
-        unsigned int lo = (unsigned int)__bfloat16_as_ushort(__float2bfloat16(f0 * rms * w0 * s0))
-                        | ((unsigned int)__bfloat16_as_ushort(__float2bfloat16(f1 * rms * w1 * s1)) << 16);
-        unsigned int hi = (unsigned int)__bfloat16_as_ushort(__float2bfloat16(f2 * rms * w2 * s2))
-                        | ((unsigned int)__bfloat16_as_ushort(__float2bfloat16(f3 * rms * w3 * s3)) << 16);
-        out64[i] = ((unsigned long long)hi << 32) | (unsigned long long)lo;
-    }
-}
-
-// One block (value head blockIdx.x) of the fused step for one token: the
-// body of `qwen4exp_gdn_decode_fused` and, a token per blockIdx.y, of
-// `qwen4exp_gdn_decode_fused_rows`. The caller is a (QDF_REPEAT, 1, 1)
-// cluster of QDF_D-thread blocks.
-// h-state storage dtype: with H_BF16 the [nv, 128, 128] state is held as
-// BF16 while the register recurrence stays FP32 — decode/verify/commit move
-// half the bytes per step, at the price of one round-to-nearest on store.
-template <bool H_BF16>
-__device__ __forceinline__ float qdf_h_load(const float* p, unsigned long long i) {
-    if constexpr (H_BF16) {
-        return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(p)[i]);
-    }
-    return p[i];
-}
-template <bool H_BF16>
-__device__ __forceinline__ void qdf_h_store(float* p, unsigned long long i, float v) {
-    if constexpr (H_BF16) {
-        reinterpret_cast<__nv_bfloat16*>(p)[i] = __float2bfloat16_rn(v);
     } else {
-        p[i] = v;
+        const float* base = h_state + head;
+        const unsigned int lr = lane >> 3;
+        const unsigned int lc = (lane & 7u) * 4u;
+        #pragma unroll
+        for (unsigned int j0 = 0; j0 < QDF_D; j0 += 8u) {
+            const uint4 v0 = qdf_ld128_ef(base + (size_t)(j0 + lr) * QDF_D + w * 32u + lc, pol_ef);
+            const uint4 v1 = qdf_ld128_ef(base + (size_t)(j0 + lr + 4u) * QDF_D + w * 32u + lc, pol_ef);
+            *reinterpret_cast<uint4*>(&s_tr.f32[w][lr][lc]) = v0;
+            *reinterpret_cast<uint4*>(&s_tr.f32[w][lr + 4u][lc]) = v1;
+            __syncwarp();
+            #pragma unroll
+            for (unsigned int r = 0; r < 8u; ++r) {
+                H_reg[j0 + r] = s_tr.f32[w][r][lane];
+            }
+            __syncwarp();
+        }
+    }
+}
+
+template <bool H_BF16>
+__device__ __forceinline__ void qdf_h_store_all(float* __restrict__ h_state,
+                                                unsigned long long head,
+                                                const float (&H_reg)[QDF_D],
+                                                QdfTrSmem& s_tr) {
+    const unsigned int tid = threadIdx.x;
+    const unsigned int w = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    const unsigned long long pol_ef = qdf_pol_ef();
+    if constexpr (H_BF16) {
+        __nv_bfloat16* base = reinterpret_cast<__nv_bfloat16*>(h_state) + head;
+        const unsigned int lr = lane >> 2;
+        const unsigned int lc = (lane & 3u) * 8u;
+        #pragma unroll
+        for (unsigned int j0 = 0; j0 < QDF_D; j0 += 16u) {
+            #pragma unroll
+            for (unsigned int r = 0; r < 16u; ++r) {
+                s_tr.u16[w][r][lane] = __bfloat16_as_ushort(__float2bfloat16_rn(H_reg[j0 + r]));
+            }
+            __syncwarp();
+            const uint4 v0 = *reinterpret_cast<const uint4*>(&s_tr.u16[w][lr][lc]);
+            const uint4 v1 = *reinterpret_cast<const uint4*>(&s_tr.u16[w][lr + 8u][lc]);
+            qdf_st128_ef(base + (size_t)(j0 + lr) * QDF_D + w * 32u + lc, v0, pol_ef);
+            qdf_st128_ef(base + (size_t)(j0 + lr + 8u) * QDF_D + w * 32u + lc, v1, pol_ef);
+            __syncwarp();
+        }
+    } else {
+        float* base = h_state + head;
+        const unsigned int lr = lane >> 3;
+        const unsigned int lc = (lane & 7u) * 4u;
+        #pragma unroll
+        for (unsigned int j0 = 0; j0 < QDF_D; j0 += 8u) {
+            #pragma unroll
+            for (unsigned int r = 0; r < 8u; ++r) {
+                s_tr.f32[w][r][lane] = H_reg[j0 + r];
+            }
+            __syncwarp();
+            const uint4 v0 = *reinterpret_cast<const uint4*>(&s_tr.f32[w][lr][lc]);
+            const uint4 v1 = *reinterpret_cast<const uint4*>(&s_tr.f32[w][lr + 4u][lc]);
+            qdf_st128_ef(base + (size_t)(j0 + lr) * QDF_D + w * 32u + lc, v0, pol_ef);
+            qdf_st128_ef(base + (size_t)(j0 + lr + 4u) * QDF_D + w * 32u + lc, v1, pol_ef);
+            __syncwarp();
+        }
     }
 }
 
@@ -295,15 +361,13 @@ __device__ __forceinline__ void qdf_gdn_block(
     const unsigned int vpg = num_v_heads / num_k_heads;
     const unsigned int kh = vh / vpg;
     const unsigned int key_dim = num_k_heads * QDF_D;
-    float* H_global = h_state + (unsigned long long)vh * QDF_D * QDF_D;
+    const unsigned long long head = (unsigned long long)vh * QDF_D * QDF_D;
 
     // The recurrence state is this block's alone and the bulk of its traffic:
-    // issue it first so it streams while the gates and the conv run.
+    // stream it with 128-bit L2::evict_first loads before BA gates and conv.
+    __shared__ __align__(16) QdfTrSmem s_tr;
     float H_reg[QDF_D];
-    #pragma unroll
-    for (int j = 0; j < QDF_D; j++) {
-        H_reg[j] = qdf_h_load<H_BF16>(H_global, (unsigned long long)j * QDF_D + tid);
-    }
+    qdf_h_load_all<H_BF16>(h_state, head, H_reg, s_tr);
 
     // ── BA gates: half 0 the beta row, half 1 the alpha row of v-head vh ──
     __shared__ float smem_ba[4];
@@ -385,10 +449,7 @@ __device__ __forceinline__ void qdf_gdn_block(
     // ── gated_rms_norm_f32_input_sigmoid over this head (block = 128) ──
     qdf_gated_norm(x, z_gate + vh * QDF_D, norm_w, out + vh * QDF_D, head_dim, eps);
 
-    #pragma unroll
-    for (int j = 0; j < QDF_D; j++) {
-        qdf_h_store<H_BF16>(H_global, (unsigned long long)j * QDF_D + tid, H_reg[j]);
-    }
+    qdf_h_store_all<H_BF16>(h_state, head, H_reg, s_tr);
 }
 
 extern "C" __global__ void __cluster_dims__(QDF_REPEAT, 1, 1) __launch_bounds__(QDF_D, 1)
@@ -693,11 +754,9 @@ __device__ __forceinline__ void qdf_verify_fused_rows_body(
     const unsigned long long head = (unsigned long long)vh * QDF_D * QDF_D;
     const bool lead = cg::this_cluster().block_rank() == 0;
 
+    __shared__ __align__(16) QdfTrSmem s_tr;
     float H_reg[QDF_D];
-    #pragma unroll
-    for (int j = 0; j < QDF_D; j++) {
-        H_reg[j] = sq.h[head + j * QDF_D + tid];
-    }
+    qdf_h_load_all<false>(sq.h, head, H_reg, s_tr);
     const unsigned int cq = kh * QDF_D + tid;
     const unsigned int ck = key_dim + kh * QDF_D + tid;
     const unsigned int cv = 2u * key_dim + vh * QDF_D + tid;
@@ -724,10 +783,7 @@ __device__ __forceinline__ void qdf_verify_fused_rows_body(
         const float* g = gates + row * 2u * num_v_heads;
         const float x = qdf_recur(H_reg, smem_k, smem_q, g[vh], g[num_v_heads + vh], v_i, head_dim);
         if (snap) {
-            #pragma unroll
-            for (int j = 0; j < QDF_D; j++) {
-                sq.h_snap[t][head + j * QDF_D + tid] = H_reg[j];
-            }
+            qdf_h_store_all<false>(sq.h_snap[t], head, H_reg, s_tr);
         }
         qdf_gated_norm(x, qkv + conv_dim + vh * QDF_D, norm_w,
                        out + row * num_v_heads * QDF_D + vh * QDF_D, head_dim, eps);
@@ -740,10 +796,7 @@ __device__ __forceinline__ void qdf_verify_fused_rows_body(
         qdf_store_window(sq.conv + (unsigned long long)ck * QDF_DCONV, wk);
     }
     qdf_store_window(sq.conv + (unsigned long long)cv * QDF_DCONV, wv);
-    #pragma unroll
-    for (int j = 0; j < QDF_D; j++) {
-        sq.h[head + j * QDF_D + tid] = H_reg[j];
-    }
+    qdf_h_store_all<false>(sq.h, head, H_reg, s_tr);
 }
 
 extern "C" __global__ void __cluster_dims__(QDF_REPEAT, 1, 1) __launch_bounds__(QDF_D, 1)
@@ -856,11 +909,9 @@ __device__ __forceinline__ void qdf_defer_seq_body(
     const unsigned long long head = (unsigned long long)vh * QDF_D * QDF_D;
     const bool lead = cg::this_cluster().block_rank() == 0;
 
+    __shared__ __align__(16) QdfTrSmem s_tr;
     float H_reg[QDF_D];
-    #pragma unroll
-    for (int j = 0; j < QDF_D; j++) {
-        H_reg[j] = qdf_h_load<H_BF16>(sq.h, head + (unsigned long long)j * QDF_D + tid);
-    }
+    qdf_h_load_all<H_BF16>(sq.h, head, H_reg, s_tr);
     const unsigned int cq = kh * QDF_D + tid;
     const unsigned int ck = key_dim + kh * QDF_D + tid;
     const unsigned int cv = 2u * key_dim + vh * QDF_D + tid;
@@ -889,10 +940,7 @@ __device__ __forceinline__ void qdf_defer_seq_body(
             qdf_store_window(sq.conv + (unsigned long long)ck * QDF_DCONV, wk);
         }
         qdf_store_window(sq.conv + (unsigned long long)cv * QDF_DCONV, wv);
-        #pragma unroll
-        for (int j = 0; j < QDF_D; j++) {
-            qdf_h_store<H_BF16>(sq.h, head + (unsigned long long)j * QDF_D + tid, H_reg[j]);
-        }
+        qdf_h_store_all<H_BF16>(sq.h, head, H_reg, s_tr);
     }
     for (unsigned int t = 0; t < sq.k; t++) {
         const unsigned long long row = sq.row0 + t;
@@ -1010,11 +1058,9 @@ __device__ __forceinline__ void qdf_commit_layers_body(
     const unsigned long long head = (unsigned long long)vh * QDF_D * QDF_D;
     const bool lead = cg::this_cluster().block_rank() == 0;
 
+    __shared__ __align__(16) QdfTrSmem s_tr;
     float H_reg[QDF_D];
-    #pragma unroll
-    for (int j = 0; j < QDF_D; j++) {
-        H_reg[j] = qdf_h_load<H_BF16>(L.h, head + (unsigned long long)j * QDF_D + tid);
-    }
+    qdf_h_load_all<H_BF16>(L.h, head, H_reg, s_tr);
     const unsigned int cq = kh * QDF_D + tid;
     const unsigned int ck = key_dim + kh * QDF_D + tid;
     const unsigned int cv = 2u * key_dim + vh * QDF_D + tid;
@@ -1041,10 +1087,7 @@ __device__ __forceinline__ void qdf_commit_layers_body(
         qdf_store_window(L.conv + (unsigned long long)ck * QDF_DCONV, wk);
     }
     qdf_store_window(L.conv + (unsigned long long)cv * QDF_DCONV, wv);
-    #pragma unroll
-    for (int j = 0; j < QDF_D; j++) {
-        qdf_h_store<H_BF16>(L.h, head + (unsigned long long)j * QDF_D + tid, H_reg[j]);
-    }
+    qdf_h_store_all<H_BF16>(L.h, head, H_reg, s_tr);
 }
 
 extern "C" __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(QDF_D, 1)

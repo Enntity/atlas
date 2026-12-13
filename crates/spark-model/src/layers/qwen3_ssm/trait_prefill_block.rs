@@ -1,30 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The GDN block body — steps 2-10 of the SSM prefill.
-//!
-//! Split out of `trait_prefill.rs` because TWO entry paths need it and
-//! neither is a wrapper around the other.
-//!
-//! `prefill_inner` fuses its residual bookkeeping into its norms:
-//!
-//! ```text
-//! rms_norm_residual(hidden, input_norm) -> normed, residual      # step 1
-//!   ... THIS FILE ...                   -> out_proj_buf          # steps 2-10
-//! residual_add_rms_norm(hidden, out_proj_buf, post_attn_norm)    # step 11
-//! ffn.forward_prefill(norm_output)                               # step 12
-//! residual_add(hidden, moe_output)                               # step 13
-//! ```
-//!
-//! Under an mHC highway (Qwen3.8-Flash-Next) the highway IS the residual and
-//! the block output must reach it through `hc_post`, so steps 1, 11 and 13
-//! double-count. `prefill_inner_hc` therefore replaces them wholesale rather
-//! than wrapping them.
-//!
-//! What makes the split cheap is that the block itself is residual-free: it
-//! reads `normed`, writes `out_proj_buf`, and touches neither `hidden` nor
-//! `residual`. This file is that body moved VERBATIM — no logic changed, so
-//! a GDN regression on any existing model would be a transcription error and
-//! nothing else.
+//! The GDN block body — steps 2-10 of the SSM prefill, shared by
+//! `prefill_inner` (residual-fused norms) and `prefill_inner_hc` (mHC highway).
+//! Reads `normed`, writes `out_proj_buf`, touches neither `hidden` nor `residual`.
 
 // Same glob the sibling prefill files use — this body was moved verbatim out
 // of `trait_prefill.rs` and resolves the same names it always did.
@@ -103,10 +81,7 @@ impl Qwen3SsmLayer {
             ctx,
             stream,
         )?;
-        // ATLAS_GDN_DUMP hook #0c: post-qkvz GEMM (deinterleaved input
-        // to conv1d). qkvz_size = key_dim*2 + value_dim*2 = 12288 for A3B
-        // (Q+K+V+Z, head-major within each segment). Compare against HF's
-        // in_proj_qkv output (only 8192 — Q+K+V; HF has separate in_proj_z).
+        // ATLAS_GDN_DUMP hook #0c: post-qkvz GEMM (deinterleaved input to conv1d).
         super::debug::maybe_dump_gdn_buf(
             ctx.gpu,
             deinterleaved,
@@ -118,10 +93,6 @@ impl Qwen3SsmLayer {
             stream,
         )?;
 
-        // Bisect taps. `L00_block_out` diverges at cosine 0.845 while hc_pre's
-        // outputs are bit-exact, so the fault is inside this block. These
-        // split it: the projection is a pure GEMM (cheap to reproduce), the
-        // pre-out_proj buffer is everything after it.
         crate::layers::ple::dump::tap_bf16(
             ctx.gpu,
             deinterleaved,
@@ -183,11 +154,6 @@ impl Qwen3SsmLayer {
                 stream,
             )?;
         }
-        // Bisect tap: the gates as the recurrence will read them,
-        // [g(nv), beta(nv)] FP32 per token. Everything upstream of the
-        // recurrence except these is already verified, so this is the last
-        // split: gates wrong => the BA GEMM/transforms; gates right => the
-        // recurrence kernel itself.
         crate::layers::ple::dump::tap_f32(
             ctx.gpu,
             gates_buf,
@@ -224,6 +190,23 @@ impl Qwen3SsmLayer {
         if use_fast_conv {
             det.tap("x_qkvz", deinterleaved, (0, num_tokens), qkvz_size * bf16);
             let ssm_state = ssm_state_of(&mut *segs[0].2)?;
+            let out_proj_buf = ctx.buffers.moe_output();
+            if self.try_gdn_chunk_tc_fast_conv_mx_out_proj(
+                ssm_state.h_state,
+                ssm_state.conv_state,
+                deinterleaved,
+                qkvz_size,
+                gates_buf,
+                out_proj_buf,
+                num_tokens,
+                eps,
+                midcap_idx,
+                ctx,
+                stream,
+            )? {
+                prof!("gdn_conv_mx_out", t0);
+                return Ok(out_proj_buf);
+            }
             self.run_gdn_chunk_tc_fast_conv_single(
                 ssm_state.h_state,
                 ssm_state.conv_state,
@@ -358,15 +341,7 @@ impl Qwen3SsmLayer {
             }
         }
 
-        // Bisect tap: the RAW recurrence output, before the gated norm.
-        //
-        // At token 0 the recurrent state is zero, so the raw output must be
-        // beta * (q . k) * v — EXACTLY parallel to that head's v — in any
-        // correct implementation. The post-norm taps show per-head cosines of
-        // 0.63-0.98 against the reference, which parallel vectors cannot
-        // produce (RMS-norm of parallel vectors matches to +-1). Either the
-        // state is NOT zero at prefill start, or the recurrence reads
-        // something it should not. This tap decides which stage lies.
+        // Bisect tap: raw recurrence output before gated norm.
         crate::layers::ple::dump::tap_bf16(
             ctx.gpu,
             gdn_out_buf,
@@ -437,11 +412,7 @@ impl Qwen3SsmLayer {
             qkvz_size as u32,
             stream,
         )?;
-        // ATLAS_GDN_DUMP hook #4: post-gated-RMSNorm. Downstream
-        // `prefill_out_proj_dispatch` (line ~411) consumes this buffer
-        // as `[num_tokens, value_dim]`, so the row stride is value_dim
-        // (= nv*vd = 4096 for A3B). normed_out_buf aliases conv_out_buf
-        // (in-place reuse — conv_out is dead by this point).
+        // ATLAS_GDN_DUMP hook #4: post-gated-RMSNorm (`[num_tokens, value_dim]`).
         super::debug::maybe_dump_gdn_buf(
             ctx.gpu,
             normed_out_buf,
