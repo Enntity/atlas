@@ -268,7 +268,7 @@ impl MoeLayer {
             return self.run_router_bn4(router_in, gate_logits, ctx, stream);
         }
         if self.dense_gemm_router.0 != 0 {
-            if num_tokens >= 64 {
+            if num_tokens >= 64 && ctx.config.model_type == "qwen4_exp" {
                 let k2d = crate::layers::try_kernel(
                     ctx.gpu,
                     "gemm",
