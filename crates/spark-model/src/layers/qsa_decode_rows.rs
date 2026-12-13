@@ -64,6 +64,7 @@ pub(super) struct RowsPath {
     k_score_dec: KernelHandle,
     k_radix_rows: KernelHandle,
     k_sparse_attn: KernelHandle,
+    k_sparse_attn_gqa8: KernelHandle,
     scratch: Mutex<RowsScratch>,
 }
 
@@ -124,14 +125,15 @@ impl RowsPath {
              (selection {sel_cap} <= {QSA_SPARSE_MAX_SEL}, attention head_dim {hd_attn} == 256, \
              indexer heads {n_heads} <= 4, indexer head_dim {hd} % 32 == 0)"
         );
-        let [k_score_dec, k_radix_rows, k_sparse_attn] = if decode_rows {
+        let [k_score_dec, k_radix_rows, k_sparse_attn, k_sparse_attn_gqa8] = if decode_rows {
             [
                 gpu.kernel("qsa_decode_rows", "qsa_score_rows_dec")?,
                 gpu.kernel("qsa_decode_rows", "qsa_select_topk_radix_rows")?,
                 gpu.kernel("qsa_decode_rows", "qsa_sparse_decode_attn")?,
+                crate::layers::try_kernel(gpu, "qsa_decode_rows", "qsa_sparse_decode_attn_gqa8"),
             ]
         } else {
-            [KernelHandle(0); 3]
+            [KernelHandle(0); 4]
         };
         let scratch = if decode_rows {
             RowsScratch {
@@ -155,6 +157,7 @@ impl RowsPath {
             k_score_dec,
             k_radix_rows,
             k_sparse_attn,
+            k_sparse_attn_gqa8,
             scratch: Mutex::new(scratch),
         })
     }
@@ -345,20 +348,39 @@ impl QsaIndexer {
         gpu: &dyn GpuBackend,
         stream: u64,
     ) -> Result<()> {
+        let ptrs = [q, k_pool, v_pool, out, block_table, sel.sel];
+        let geo = [
+            sel.sel_stride,
+            sel.first_pos,
+            self.ratio,
+            self.block_topk,
+            nq,
+            nkv,
+            self.hd_attn,
+            block_size,
+        ];
+        if self.rows.k_sparse_attn_gqa8.0 != 0
+            && self.hd_attn == 256
+            && nkv > 0
+            && nq == nkv * 8
+            && std::env::var("ATLAS_QSA_DECODE_GQA8").as_deref() != Ok("0")
+        {
+            return ops::qsa_sparse_decode_attn_gqa8(
+                gpu,
+                self.rows.k_sparse_attn_gqa8,
+                ptrs,
+                geo,
+                inv_sqrt_d,
+                q_stride,
+                sel.rows,
+                stream,
+            );
+        }
         ops::qsa_sparse_decode_attn(
             gpu,
             self.rows.k_sparse_attn,
-            [q, k_pool, v_pool, out, block_table, sel.sel],
-            [
-                sel.sel_stride,
-                sel.first_pos,
-                self.ratio,
-                self.block_topk,
-                nq,
-                nkv,
-                self.hd_attn,
-                block_size,
-            ],
+            ptrs,
+            geo,
             inv_sqrt_d,
             q_stride,
             sel.rows,

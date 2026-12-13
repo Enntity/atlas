@@ -25,6 +25,7 @@ extern "C" __global__ void __launch_bounds__(MX_WARPS * MX_WARP) mxfp8_gemv_tc8_
     const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W,
     const unsigned char* __restrict__ S, __nv_bfloat16* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K, unsigned int out_stride) {
+    atlas_pdl_enter();
     mxfp8_gemv_tc_cta<1, false, false, true>(A, W, S, C, M, N, K, K, out_stride, blockIdx.x);
 }
 
@@ -32,6 +33,7 @@ extern "C" __global__ void __launch_bounds__(MX_WARPS * MX_WARP) mxfp8_gemv_tc16
     const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W,
     const unsigned char* __restrict__ S, __nv_bfloat16* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K, unsigned int out_stride) {
+    atlas_pdl_enter();
     mxfp8_gemv_tc_cta<2, false, false, true>(A, W, S, C, M, N, K, K, out_stride, blockIdx.x);
 }
 
@@ -39,6 +41,7 @@ extern "C" __global__ void __launch_bounds__(MX_WARPS * MX_WARP) mxfp8_gemv_tc32
     const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W,
     const unsigned char* __restrict__ S, __nv_bfloat16* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K, unsigned int out_stride) {
+    atlas_pdl_enter();
     mxfp8_gemv_tc_cta<4, false, false, true>(A, W, S, C, M, N, K, K, out_stride, blockIdx.x);
 }
 

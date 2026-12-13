@@ -675,6 +675,195 @@ extern "C" __global__ void __launch_bounds__(128 * HCM_FN_WK) hc_mma_finish_fp8(
     }
 }
 
+// 3-CTA cluster K-split twin of `hc_mma_finish_fp8`: for H=2048 (64 output tiles),
+// launches (64, 3, 1) = 192 CTAs = exact 4.00 CTAs/SM on GB10's 48 SMs (eliminating
+// the 64 = 48+16 1.33-wave tail imbalance). Fixed rank-order distributed-SMEM reduction.
+template <unsigned NT>
+__device__ __forceinline__ void hcm8_finish_cl3(
+    const float* __restrict__ normed,
+    const float* __restrict__ low,
+    const uint8_t* __restrict__ up_fp8,
+    const float* __restrict__ up_s,
+    __nv_bfloat16* __restrict__ y_out,
+    const unsigned H, const unsigned rank, const unsigned T, unsigned char* smem
+) {
+    constexpr unsigned DW = HCM_FN_DW, MT = DW / 16u;
+    constexpr unsigned TOK = NT * 8u;
+    cooperative_groups::cluster_group cluster = cooperative_groups::this_cluster();
+    const unsigned crank = cluster.block_rank();
+    const unsigned lane = threadIdx.x & 31u, s = threadIdx.x >> 5;
+    const unsigned g = lane >> 2, q = lane & 3u;
+    const unsigned hc_dim = 4u * H;
+    const unsigned d0 = blockIdx.x * DW;
+    const unsigned total_ks = rank >> 4;
+    const unsigned base = total_ks / 3u, rem = total_ks % 3u;
+    const unsigned ks0 = crank * base + (crank < rem ? crank : rem);
+    const unsigned nks = base + (crank < rem ? 1u : 0u);
+
+    const uint8_t* ub =
+        up_fp8 + ((((size_t)blockIdx.x * 4u + s) * total_ks + ks0) * 512u) + (size_t)lane * 4u;
+    const float* up_s_blk = up_s + (size_t)blockIdx.x * rank;
+
+    unsigned ur[2][4];
+    #pragma unroll
+    for (unsigned u = 0; u < 2u; ++u) {
+        if (u < nks) {
+            #pragma unroll
+            for (unsigned e = 0; e < 4; ++e)
+                hcm8_ld_u32(ub + (size_t)u * 512u + (size_t)e * 128u, ur[u][e]);
+        }
+    }
+
+    uint2* s_b = reinterpret_cast<uint2*>(smem);
+    const unsigned nb = nks * NT * 32u;
+    for (unsigned i = threadIdx.x; i < nb; i += 128u) {
+        const unsigned lk = (i >> 5) / NT;
+        const unsigned nt = (i >> 5) % NT;
+        const unsigned l = i & 31u;
+        const unsigned t = min(nt * 8u + (l >> 2), T - 1u);
+        const unsigned r_off = 16u * (ks0 + lk) + 4u * (l & 3u);
+        const float4 f = hcm8_ld4(low + (size_t)t * rank + r_off);
+        const float4 sc = *reinterpret_cast<const float4*>(up_s_blk + r_off);
+        uint2 b;
+        b.x = hcm8_pack_f16(f.x * sc.x, f.y * sc.y);
+        b.y = hcm8_pack_f16(f.z * sc.z, f.w * sc.w);
+        s_b[i] = b;
+    }
+    __syncthreads();
+
+    float acc[MT][NT][4];
+    #pragma unroll
+    for (unsigned j = 0; j < MT; ++j)
+        #pragma unroll
+        for (unsigned nt = 0; nt < NT; ++nt)
+            #pragma unroll
+            for (unsigned c = 0; c < 4; ++c) acc[j][nt][c] = 0.0f;
+
+    for (unsigned k = 0; k < nks; ++k) {
+        const unsigned slot = k & 1u;
+        unsigned raw[4];
+        #pragma unroll
+        for (unsigned e = 0; e < 4; ++e) raw[e] = ur[slot][e];
+        if (k + 2u < nks) {
+            #pragma unroll
+            for (unsigned e = 0; e < 4; ++e)
+                hcm8_ld_u32(ub + (size_t)(k + 2u) * 512u + (size_t)e * 128u, ur[slot][e]);
+        }
+        unsigned w[4][MT];
+        #pragma unroll
+        for (unsigned e = 0; e < 4; ++e) {
+            w[e][0] = hcm8_widen2_f16(static_cast<uint16_t>(raw[e] & 0xFFFFu));
+            w[e][1] = hcm8_widen2_f16(static_cast<uint16_t>(raw[e] >> 16));
+        }
+        uint2 b[NT];
+        #pragma unroll
+        for (unsigned nt = 0; nt < NT; ++nt) b[nt] = s_b[(k * NT + nt) * 32u + lane];
+        #pragma unroll
+        for (unsigned j = 0; j < MT; ++j) {
+            const unsigned a[4] = {
+                __byte_perm(w[0][j], w[1][j], 0x5410), __byte_perm(w[0][j], w[1][j], 0x7632),
+                __byte_perm(w[2][j], w[3][j], 0x5410), __byte_perm(w[2][j], w[3][j], 0x7632)
+            };
+            #pragma unroll
+            for (unsigned nt = 0; nt < NT; ++nt) hcm8_mma_f16(acc[j][nt], a, b[nt].x, b[nt].y);
+        }
+    }
+    __syncthreads();
+
+    float v[MT][NT][4];
+    #pragma unroll
+    for (unsigned j = 0; j < MT; ++j)
+        #pragma unroll
+        for (unsigned nt = 0; nt < NT; ++nt)
+            #pragma unroll
+            for (unsigned c = 0; c < 4; ++c) v[j][nt][c] = acc[j][nt][c] * HCM8_UP_INV_BOOST;
+
+    float* s_red = reinterpret_cast<float*>(smem);
+    constexpr unsigned PW = MT * NT * 4u * 32u;
+    if (crank > 0u) {
+        #pragma unroll
+        for (unsigned j = 0; j < MT; ++j)
+            #pragma unroll
+            for (unsigned nt = 0; nt < NT; ++nt)
+                #pragma unroll
+                for (unsigned c = 0; c < 4; ++c)
+                    s_red[s * PW + ((j * NT + nt) * 4u + c) * 32u + lane] = v[j][nt][c];
+    }
+    cluster.sync();
+    if (crank == 0u) {
+        const float* r1 = cluster.map_shared_rank(s_red, 1u);
+        const float* r2 = cluster.map_shared_rank(s_red, 2u);
+        #pragma unroll
+        for (unsigned j = 0; j < MT; ++j)
+            #pragma unroll
+            for (unsigned nt = 0; nt < NT; ++nt)
+                #pragma unroll
+                for (unsigned c = 0; c < 4; ++c) {
+                    const unsigned idx = s * PW + ((j * NT + nt) * 4u + c) * 32u + lane;
+                    v[j][nt][c] += r1[idx];
+                    v[j][nt][c] += r2[idx];
+                }
+    }
+    cluster.sync();
+    if (crank != 0u) return;
+
+    float* s_p = s_red;
+    #pragma unroll
+    for (unsigned nt = 0; nt < NT; ++nt) {
+        #pragma unroll
+        for (unsigned c = 0; c < 2; ++c) {
+            const unsigned tok = nt * 8u + 2u * q + c;
+            const float* nrow = normed + (size_t)min(tok, T - 1u) * hc_dim + s * H + d0 + 2u * MT * g;
+            float n[2 * MT];
+            #pragma unroll
+            for (unsigned x = 0; x < 2 * MT; x += 2) {
+                const float2 f = hcm8_ld2(nrow + x);
+                n[x] = f.x; n[x + 1] = f.y;
+            }
+            float* dst = s_p + (s * TOK + tok) * DW + 2u * MT * g;
+            #pragma unroll
+            for (unsigned j = 0; j < MT; ++j) {
+                dst[2 * j] = hcm8_sigmoid(v[j][nt][c]) * n[2 * j];
+                dst[2 * j + 1] = hcm8_sigmoid(v[j][nt][2 + c]) * n[2 * j + 1];
+            }
+        }
+    }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < TOK * DW / 2u; i += 128u) {
+        const unsigned tok = i / (DW / 2u), dl = 2u * (i % (DW / 2u));
+        if (tok >= T) continue;
+        float m[2];
+        #pragma unroll
+        for (unsigned e = 0; e < 2; ++e) {
+            float mixed = 0.0f;
+            mixed += s_p[(0u * TOK + tok) * DW + dl + e];
+            mixed += s_p[(1u * TOK + tok) * DW + dl + e];
+            mixed += s_p[(2u * TOK + tok) * DW + dl + e];
+            mixed += s_p[(3u * TOK + tok) * DW + dl + e];
+            m[e] = mixed * 0.25f;
+        }
+        *reinterpret_cast<__nv_bfloat162*>(y_out + (size_t)tok * H + d0 + dl) = __floats2bfloat162_rn(m[0], m[1]);
+    }
+}
+
+extern "C" __global__ void __cluster_dims__(1, 3, 1) __launch_bounds__(128) hc_mma_finish_fp8_cl3(
+    const float* __restrict__ normed,
+    const float* __restrict__ low,
+    const uint8_t* __restrict__ up_fp8,
+    const float* __restrict__ up_s,
+    __nv_bfloat16* __restrict__ y_out,
+    const unsigned hidden_size, const unsigned rank, const unsigned T
+) {
+    atlas_pdl_enter();
+    extern __shared__ __align__(16) unsigned char hcm8_smem[];
+    switch ((T + 7u) / 8u) {
+    case 1: hcm8_finish_cl3<1>(normed, low, up_fp8, up_s, y_out, hidden_size, rank, T, hcm8_smem); break;
+    case 2: hcm8_finish_cl3<2>(normed, low, up_fp8, up_s, y_out, hidden_size, rank, T, hcm8_smem); break;
+    case 3: hcm8_finish_cl3<3>(normed, low, up_fp8, up_s, y_out, hidden_size, rank, T, hcm8_smem); break;
+    default: hcm8_finish_cl3<4>(normed, low, up_fp8, up_s, y_out, hidden_size, rank, T, hcm8_smem); break;
+    }
+}
+
 // ── wide verify rows (33..=64/96 rows in ONE single FP8 pass) ─────────────
 extern "C" __global__ void __cluster_dims__(1, HCM_DN_CL, 1)
 __launch_bounds__(32 * HCM_ROWS_WM * HCM_DN_WK) hc_mma_down_fp8_rows(

@@ -85,7 +85,7 @@ fn kernel(slot: &OnceLock<KernelHandle>, gpu: &dyn GpuBackend, name: &str) -> Ke
 }
 
 fn module_of(name: &str) -> &'static str {
-    if name == "hc_post_stage_vec" || name == "hc_post_stage_vec_1blk" {
+    if name.starts_with("hc_post_stage_vec") {
         "hyper_connection"
     } else {
         "qwen4exp_decode_fuse"
@@ -300,6 +300,8 @@ pub struct HcPostFold {
 }
 
 static HC_POST_STAGE: OnceLock<KernelHandle> = OnceLock::new();
+static HC_POST_STAGE_4BLK: OnceLock<KernelHandle> = OnceLock::new();
+static HC_POST_STAGE_2BLK: OnceLock<KernelHandle> = OnceLock::new();
 static HC_POST_STAGE_1BLK: OnceLock<KernelHandle> = OnceLock::new();
 
 /// Whether the mHC seam group is on and [`hc_post_stage`] can take this
@@ -344,11 +346,31 @@ pub(super) fn hc_post_stage(
     eps: f32,
     stream: u64,
 ) -> Result<()> {
-    let k1 = kernel(&HC_POST_STAGE_1BLK, gpu, "hc_post_stage_vec_1blk");
-    let (k, split) = if num_tokens > 4 && k1.0 != 0 {
-        (k1, 1u32)
-    } else {
+    let (k, split) = if num_tokens <= 6 {
         (kernel(&HC_POST_STAGE, gpu, "hc_post_stage_vec"), HC_SPLIT)
+    } else if num_tokens <= 12 {
+        let k4 = kernel(&HC_POST_STAGE_4BLK, gpu, "hc_post_stage_vec_4blk");
+        if k4.0 != 0 {
+            (k4, 4u32)
+        } else {
+            let k1 = kernel(&HC_POST_STAGE_1BLK, gpu, "hc_post_stage_vec_1blk");
+            (k1, 1u32)
+        }
+    } else if num_tokens <= 24 {
+        let k2 = kernel(&HC_POST_STAGE_2BLK, gpu, "hc_post_stage_vec_2blk");
+        if k2.0 != 0 {
+            (k2, 2u32)
+        } else {
+            let k1 = kernel(&HC_POST_STAGE_1BLK, gpu, "hc_post_stage_vec_1blk");
+            (k1, 1u32)
+        }
+    } else {
+        let k1 = kernel(&HC_POST_STAGE_1BLK, gpu, "hc_post_stage_vec_1blk");
+        if k1.0 != 0 {
+            (k1, 1u32)
+        } else {
+            (kernel(&HC_POST_STAGE, gpu, "hc_post_stage_vec"), HC_SPLIT)
+        }
     };
     KernelLaunch::new(gpu, k)
         .grid([num_tokens, split, 1])

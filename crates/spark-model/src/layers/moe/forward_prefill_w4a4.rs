@@ -54,13 +54,13 @@ fn parse(value: Option<&str>) -> bool {
 
 /// `ATLAS_QWEN4EXP_PREFILL_W4A4_SCATTER`: direct SM120 128-bit BF16 atomic
 /// scatter from `moe_w4a4_down_scatter` into `moe_output`, bypassing
-/// `expert_down_out` and `moe_unpermute_reduce`. Default ON when W4A4 is active;
-/// set `=0` to revert to two-pass `moe_w4a4_down` + unpermute.
+/// `expert_down_out` and `moe_unpermute_reduce`. Default OFF (global BF16
+/// atomic contention regresses 32K prefill on GB10); set `=1` to opt in.
 pub(crate) fn direct_scatter_requested() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         requested()
-            && std::env::var("ATLAS_QWEN4EXP_PREFILL_W4A4_SCATTER").as_deref() != Ok("0")
+            && std::env::var("ATLAS_QWEN4EXP_PREFILL_W4A4_SCATTER").as_deref() == Ok("1")
     })
 }
 

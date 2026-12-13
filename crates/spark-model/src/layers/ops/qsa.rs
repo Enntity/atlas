@@ -312,3 +312,47 @@ pub fn qsa_sparse_decode_attn(
         .arg_u32(q_stride)
         .launch(stream)
 }
+
+/// GQA=8 tensor-core selected-set decode attention (`qsa_sparse_decode_attn_gqa8`).
+pub fn qsa_sparse_decode_attn_gqa8(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    ptrs: [DevicePtr; 6],
+    geo: [u32; 8],
+    inv_sqrt_d: f32,
+    q_stride: u32,
+    rows: u32,
+    stream: u64,
+) -> Result<()> {
+    let [q, k_pool, v_pool, out, table, sel] = ptrs;
+    let [
+        sel_stride,
+        first_pos,
+        ratio,
+        block_topk,
+        nq,
+        nkv,
+        hd,
+        block_size,
+    ] = geo;
+    KernelLaunch::new(gpu, kernel)
+        .grid([rows, nkv, 1])
+        .block([64, 1, 1])
+        .arg_ptr(q)
+        .arg_ptr(k_pool)
+        .arg_ptr(v_pool)
+        .arg_ptr(out)
+        .arg_ptr(table)
+        .arg_ptr(sel)
+        .arg_u32(sel_stride)
+        .arg_u32(first_pos)
+        .arg_u32(ratio)
+        .arg_u32(block_topk)
+        .arg_u32(nq)
+        .arg_u32(nkv)
+        .arg_u32(hd)
+        .arg_u32(block_size)
+        .arg_f32(inv_sqrt_d)
+        .arg_u32(q_stride)
+        .launch(stream)
+}

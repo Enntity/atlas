@@ -75,7 +75,6 @@ fn hc_pre_vec(
     let hc_dim = hc_mult * hidden_size;
     let rank = w.rank as u32;
     let fits = num_tokens <= HC_V_ROWS_MAX
-        && (num_tokens <= HC_V_MAX || fold.is_none())
         && hc_mult == 4
         && hidden_size.is_multiple_of(HC_V_FIN_DPT)
         && hc_dim.is_multiple_of(4 * HC_V_STAGE_SPLIT)

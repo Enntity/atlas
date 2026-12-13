@@ -44,12 +44,20 @@ __device__ __forceinline__ void f8g_cp16(void* dst, const void* src) {
 
 // Two E4M3 values (low byte first) -> packed BF16x2 (exact: E4M3 fits BF16).
 __device__ __forceinline__ uint32_t f8g_widen(uint16_t two) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(two), __NV_E4M3);
-    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
-    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
-    return *reinterpret_cast<const uint32_t*>(&b);
+    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(two), __NV_E4M3);
+    const unsigned int h2 = *reinterpret_cast<const unsigned int*>(&hr);
+    const unsigned int h0 = h2 & 0xFFFFu;
+    const unsigned int h1 = h2 >> 16;
+    const unsigned int m0 = h0 & 0x7FFFu;
+    const unsigned int m1 = h1 & 0x7FFFu;
+    const unsigned int b0 = (m0 == 0u) ? (h0 & 0x8000u)
+                          : (m0 == 0x7E00u ? 0x7FC0u : ((h0 & 0x8000u) | ((m0 >> 3) + 0x3800u)));
+    const unsigned int b1 = (m1 == 0u) ? (h1 & 0x8000u)
+                          : (m1 == 0x7E00u ? 0x7FC0u : ((h1 & 0x8000u) | ((m1 >> 3) + 0x3800u)));
+    return b0 | (b1 << 16);
 }
 
+template <int MF>
 __device__ __forceinline__ void fp8_gemv_m32_impl(
     const __nv_bfloat16* __restrict__ A, const uint8_t* __restrict__ W8,
     const float* __restrict__ row_scale, __nv_bfloat16* __restrict__ C, int M, int N, int K) {
@@ -73,17 +81,17 @@ __device__ __forceinline__ void fp8_gemv_m32_impl(
         }
     };
 
-    const uint32_t* a_lo[2];
-    const uint32_t* a_hi[2];
+    const uint32_t* a_lo[MF];
+    const uint32_t* a_hi[MF];
 #pragma unroll
-    for (int mf = 0; mf < 2; mf++) {
+    for (int mf = 0; mf < MF; mf++) {
         a_lo[mf] = reinterpret_cast<const uint32_t*>(A + (size_t)min(mf * 16u + gid, Mm1) * K);
         a_hi[mf] = reinterpret_cast<const uint32_t*>(A + (size_t)min(mf * 16u + gid + 8u, Mm1) * K);
     }
 
-    float acc[2][NF][4];
+    float acc[MF][NF][4];
 #pragma unroll
-    for (int mf = 0; mf < 2; mf++)
+    for (int mf = 0; mf < MF; mf++)
 #pragma unroll
         for (int nf = 0; nf < NF; nf++)
             acc[mf][nf][0] = acc[mf][nf][1] = acc[mf][nf][2] = acc[mf][nf][3] = 0.0f;
@@ -101,9 +109,9 @@ __device__ __forceinline__ void fp8_gemv_m32_impl(
         for (int kk = 0; kk < F8G_KK; kk++) {
             const unsigned kl = (warp * F8G_KK + kk) * 16u;
             const unsigned kg = st * F8G_KS + kl;
-            uint32_t a[2][4];
+            uint32_t a[MF][4];
 #pragma unroll
-            for (int mf = 0; mf < 2; mf++) {
+            for (int mf = 0; mf < MF; mf++) {
                 a[mf][0] = __ldg(a_lo[mf] + (kg + 2u * tid) / 2u);
                 a[mf][1] = __ldg(a_hi[mf] + (kg + 2u * tid) / 2u);
                 a[mf][2] = __ldg(a_lo[mf] + (kg + 8u + 2u * tid) / 2u);
@@ -115,7 +123,7 @@ __device__ __forceinline__ void fp8_gemv_m32_impl(
                 const uint32_t b0 = f8g_widen(*reinterpret_cast<const uint16_t*>(row + kl + 2u * tid));
                 const uint32_t b1 = f8g_widen(*reinterpret_cast<const uint16_t*>(row + kl + 8u + 2u * tid));
 #pragma unroll
-                for (int mf = 0; mf < 2; mf++)
+                for (int mf = 0; mf < MF; mf++)
                     f8g_mma(acc[mf][nf], a[mf][0], a[mf][1], a[mf][2], a[mf][3], b0, b1);
             }
         }
@@ -126,12 +134,12 @@ __device__ __forceinline__ void fp8_gemv_m32_impl(
     asm volatile("cp.async.wait_group 0;");
     __syncthreads();
 
-    constexpr int PER_LANE = 2 * NF * 4;
+    constexpr int PER_LANE = MF * NF * 4;
     static_assert(2 * PER_LANE * 32 * sizeof(float) <= sizeof(sW), "reduction scratch");
     float (*red)[PER_LANE][32] = reinterpret_cast<float (*)[PER_LANE][32]>(&sW[0][0][0]);
     auto put = [&](unsigned slot) {
 #pragma unroll
-        for (int mf = 0; mf < 2; mf++)
+        for (int mf = 0; mf < MF; mf++)
 #pragma unroll
             for (int nf = 0; nf < NF; nf++)
 #pragma unroll
@@ -139,7 +147,7 @@ __device__ __forceinline__ void fp8_gemv_m32_impl(
     };
     auto add = [&](unsigned slot) {
 #pragma unroll
-        for (int mf = 0; mf < 2; mf++)
+        for (int mf = 0; mf < MF; mf++)
 #pragma unroll
             for (int nf = 0; nf < NF; nf++)
 #pragma unroll
@@ -155,7 +163,7 @@ __device__ __forceinline__ void fp8_gemv_m32_impl(
     add(0);
 
 #pragma unroll
-    for (int mf = 0; mf < 2; mf++)
+    for (int mf = 0; mf < MF; mf++)
 #pragma unroll
         for (int nf = 0; nf < NF; nf++)
 #pragma unroll
@@ -174,5 +182,9 @@ extern "C" __global__ void __launch_bounds__(128) fp8_gemv_m32(
     const unsigned char* __restrict__ row_scale, __nv_bfloat16* __restrict__ C, int M, int N, int K) {
     atlas_pdl_enter_touch({W8, F8G_STAGES * F8G_KS, (unsigned long long)K}, {row_scale, 0u, 0ull},
                           min((unsigned)N, F8G_TOUCH_CTAS * F8G_BN), blockIdx.x, F8G_TOUCH_CTAS);
-    fp8_gemv_m32_impl(A, W8, reinterpret_cast<const float*>(row_scale), C, M, N, K);
+    if (M <= 16) {
+        fp8_gemv_m32_impl<1>(A, W8, reinterpret_cast<const float*>(row_scale), C, M, N, K);
+    } else {
+        fp8_gemv_m32_impl<2>(A, W8, reinterpret_cast<const float*>(row_scale), C, M, N, K);
+    }
 }

@@ -511,6 +511,186 @@ extern "C" __global__ void __launch_bounds__(128 * HCM_FN_WK) hc_mma_finish(
     }
 }
 
+// 3-CTA cluster K-split twin of `hc_mma_finish`: for H=2048 (64 output tiles),
+// launches (64, 3, 1) = 192 CTAs = exact 4.00 CTAs/SM on GB10's 48 SMs,
+// eliminating the 64 = 48+16 1.33-wave tail imbalance (exact BF16 hi+lo MMAs,
+// fixed rank-order distributed-SMEM reduction, 100% row-invariant).
+template <unsigned NT>
+__device__ __forceinline__ void hcm_finish_cl3(
+    const float* __restrict__ normed, const float* __restrict__ low,
+    const __nv_bfloat16* __restrict__ up_w, __nv_bfloat16* __restrict__ y_out,
+    const unsigned H, const unsigned rank, const unsigned T, unsigned char* smem
+) {
+    constexpr unsigned DW = HCM_FN_DW, MT = DW / 16u;
+    constexpr unsigned TOK = NT * 8u;
+    cooperative_groups::cluster_group cluster = cooperative_groups::this_cluster();
+    const unsigned crank = cluster.block_rank();
+    const unsigned lane = threadIdx.x & 31u, s = threadIdx.x >> 5;
+    const unsigned g = lane >> 2, q = lane & 3u;
+    const unsigned hc_dim = 4u * H;
+    const unsigned d0 = blockIdx.x * DW;
+    const unsigned total_ks = rank >> 4;
+    const unsigned base = total_ks / 3u, rem = total_ks % 3u;
+    const unsigned ks0 = crank * base + (crank < rem ? crank : rem);
+    const unsigned nks = base + (crank < rem ? 1u : 0u);
+    const __nv_bfloat16* ub = up_w + (size_t)(16u * ks0 + 4u * q) * hc_dim + s * H + d0 + 2u * MT * g;
+
+    unsigned ur[2][4][MT];
+    #pragma unroll
+    for (unsigned u = 0; u < 2u; ++u) {
+        if (u < nks) {
+            #pragma unroll
+            for (unsigned e = 0; e < 4; ++e)
+                hcm_ldw<MT>(ub + (size_t)(16u * u + e) * hc_dim, ur[u][e]);
+        }
+    }
+
+    uint4* s_b = reinterpret_cast<uint4*>(smem);
+    const unsigned nb = nks * NT * 32u;
+    for (unsigned i = threadIdx.x; i < nb; i += 128u) {
+        const unsigned lk = (i >> 5) / NT;
+        const unsigned nt = (i >> 5) % NT;
+        const unsigned l = i & 31u;
+        const unsigned t = min(nt * 8u + (l >> 2), T - 1u);
+        const float4 f = hcm_ld4(low + (size_t)t * rank + 16u * (ks0 + lk) + 4u * (l & 3u));
+        uint4 b;
+        hcm_split(f.x, f.y, b.x, b.z);
+        hcm_split(f.z, f.w, b.y, b.w);
+        s_b[i] = b;
+    }
+    __syncthreads();
+
+    float ah[MT][NT][4], al[MT][NT][4];
+    #pragma unroll
+    for (unsigned j = 0; j < MT; ++j)
+        #pragma unroll
+        for (unsigned nt = 0; nt < NT; ++nt)
+            #pragma unroll
+            for (unsigned c = 0; c < 4; ++c) ah[j][nt][c] = al[j][nt][c] = 0.0f;
+
+    for (unsigned k = 0; k < nks; ++k) {
+        const unsigned slot = k & 1u;
+        unsigned w[4][MT];
+        #pragma unroll
+        for (unsigned e = 0; e < 4; ++e)
+            #pragma unroll
+            for (unsigned j = 0; j < MT; ++j) w[e][j] = ur[slot][e][j];
+        if (k + 2u < nks) {
+            #pragma unroll
+            for (unsigned e = 0; e < 4; ++e)
+                hcm_ldw<MT>(ub + (size_t)(16u * (k + 2u) + e) * hc_dim, ur[slot][e]);
+        }
+        uint4 b[NT];
+        #pragma unroll
+        for (unsigned nt = 0; nt < NT; ++nt) b[nt] = s_b[(k * NT + nt) * 32u + lane];
+        #pragma unroll
+        for (unsigned j = 0; j < MT; ++j) {
+            const unsigned a[4] = {
+                __byte_perm(w[0][j], w[1][j], 0x5410), __byte_perm(w[0][j], w[1][j], 0x7632),
+                __byte_perm(w[2][j], w[3][j], 0x5410), __byte_perm(w[2][j], w[3][j], 0x7632)
+            };
+            #pragma unroll
+            for (unsigned nt = 0; nt < NT; ++nt) {
+                hcm_mma(ah[j][nt], a, b[nt].x, b[nt].y);
+                hcm_mma(al[j][nt], a, b[nt].z, b[nt].w);
+            }
+        }
+    }
+    __syncthreads();
+
+    float v[MT][NT][4];
+    #pragma unroll
+    for (unsigned j = 0; j < MT; ++j)
+        #pragma unroll
+        for (unsigned nt = 0; nt < NT; ++nt)
+            #pragma unroll
+            for (unsigned c = 0; c < 4; ++c) v[j][nt][c] = ah[j][nt][c] + al[j][nt][c];
+
+    float* s_red = reinterpret_cast<float*>(smem);
+    constexpr unsigned PW = MT * NT * 4u * 32u;
+    if (crank > 0u) {
+        #pragma unroll
+        for (unsigned j = 0; j < MT; ++j)
+            #pragma unroll
+            for (unsigned nt = 0; nt < NT; ++nt)
+                #pragma unroll
+                for (unsigned c = 0; c < 4; ++c)
+                    s_red[s * PW + ((j * NT + nt) * 4u + c) * 32u + lane] = v[j][nt][c];
+    }
+    cluster.sync();
+    if (crank == 0u) {
+        const float* r1 = cluster.map_shared_rank(s_red, 1u);
+        const float* r2 = cluster.map_shared_rank(s_red, 2u);
+        #pragma unroll
+        for (unsigned j = 0; j < MT; ++j)
+            #pragma unroll
+            for (unsigned nt = 0; nt < NT; ++nt)
+                #pragma unroll
+                for (unsigned c = 0; c < 4; ++c) {
+                    const unsigned idx = s * PW + ((j * NT + nt) * 4u + c) * 32u + lane;
+                    v[j][nt][c] += r1[idx];
+                    v[j][nt][c] += r2[idx];
+                }
+    }
+    cluster.sync();
+    if (crank != 0u) return;
+
+    float* s_p = s_red;
+    #pragma unroll
+    for (unsigned nt = 0; nt < NT; ++nt) {
+        #pragma unroll
+        for (unsigned c = 0; c < 2; ++c) {
+            const unsigned tok = nt * 8u + 2u * q + c;
+            const float* nrow = normed + (size_t)min(tok, T - 1u) * hc_dim + s * H + d0 + 2u * MT * g;
+            float n[2 * MT];
+            #pragma unroll
+            for (unsigned x = 0; x < 2 * MT; x += 2) {
+                const float2 f = hcm_ld2(nrow + x);
+                n[x] = f.x; n[x + 1] = f.y;
+            }
+            float* dst = s_p + (s * TOK + tok) * DW + 2u * MT * g;
+            #pragma unroll
+            for (unsigned j = 0; j < MT; ++j) {
+                dst[2 * j] = hcm_sigmoid(v[j][nt][c]) * n[2 * j];
+                dst[2 * j + 1] = hcm_sigmoid(v[j][nt][2 + c]) * n[2 * j + 1];
+            }
+        }
+    }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < TOK * DW / 2u; i += 128u) {
+        const unsigned tok = i / (DW / 2u), dl = 2u * (i % (DW / 2u));
+        if (tok >= T) continue;
+        float m[2];
+        #pragma unroll
+        for (unsigned e = 0; e < 2; ++e) {
+            float mixed = 0.0f;
+            mixed += s_p[(0u * TOK + tok) * DW + dl + e];
+            mixed += s_p[(1u * TOK + tok) * DW + dl + e];
+            mixed += s_p[(2u * TOK + tok) * DW + dl + e];
+            mixed += s_p[(3u * TOK + tok) * DW + dl + e];
+            m[e] = mixed * 0.25f;
+        }
+        *reinterpret_cast<__nv_bfloat162*>(y_out + (size_t)tok * H + d0 + dl) = __floats2bfloat162_rn(m[0], m[1]);
+    }
+}
+
+extern "C" __global__ void __cluster_dims__(1, 3, 1) __launch_bounds__(128) hc_mma_finish_cl3(
+    const float* __restrict__ normed,
+    const float* __restrict__ low,
+    const __nv_bfloat16* __restrict__ up_w,
+    __nv_bfloat16* __restrict__ y_out,
+    const unsigned hidden_size, const unsigned rank, const unsigned T
+) {
+    atlas_pdl_enter();
+    extern __shared__ __align__(16) unsigned char hcm_smem[];
+    switch ((T + 7u) / 8u) {
+    case 1: hcm_finish_cl3<1>(normed, low, up_w, y_out, hidden_size, rank, T, hcm_smem); break;
+    case 2: hcm_finish_cl3<2>(normed, low, up_w, y_out, hidden_size, rank, T, hcm_smem); break;
+    case 3: hcm_finish_cl3<3>(normed, low, up_w, y_out, hidden_size, rank, T, hcm_smem); break;
+    default: hcm_finish_cl3<4>(normed, low, up_w, y_out, hidden_size, rank, T, hcm_smem); break;
+    }
+}
+
 // ── prefill rows (ATLAS_QWEN4EXP_PREFILL_ROWINV) ──────────────────────────
 // The two kernels above over any number of rows, so a prefill collapse is
 // byte for byte the decode collapse of each of its rows: groups of rows on

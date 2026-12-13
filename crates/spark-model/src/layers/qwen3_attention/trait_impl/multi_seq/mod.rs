@@ -330,79 +330,107 @@ impl Qwen3AttentionLayer {
             self.ms_qsa_ingest_rows(c, states, row_owner, seq_lens, kv_cache, meta)?;
         }
 
-        // Expand attention output back into multi-stream state.
-        ops::hc_post_site(
-            ctx.gpu,
-            self.hc_post_k,
-            hc,
-            o_out,
-            hc_streams,
-            post,
-            comb,
-            hc_streams,
-            n as u32,
-            h as u32,
-            stream,
-        )?;
-        if diag_this {
-            super::diag_norm_f32(
+        // Expand attention output back into multi-stream state — or fuse with
+        // the FFN site's mHC pre-stage via `hc_post_pre_site` when a low-rank
+        // FFN follows and decode-width fusion applies (T <= 32).
+        let fused_post_pre = !self.ffn.is_none()
+            && !diag_this
+            && ctx.levers.qwen4exp_batch_small
+            && n as u32 <= 32
+            && hc.ffn.lowrank.is_some()
+            && !ctx.levers.batch_bisect(ops::BISECT_HC);
+        if fused_post_pre {
+            ops::hc_post_pre_site(
                 ctx.gpu,
+                self.hc_post_k,
+                self.hc_pre_k,
+                hc,
+                o_out,
                 hc_streams,
-                h,
+                &hc.ffn,
+                c.hidden,
+                post,
+                comb,
+                ctx.buffers.hc_lowrank_scratch(),
+                n as u32,
+                h as u32,
+                eps,
                 stream,
-                &format!("V4-msdecode L{} hc_post-attn", self.attn_layer_idx),
-            );
-            super::diag_norm_f32(
+            )?;
+        } else {
+            ops::hc_post_site(
                 ctx.gpu,
+                self.hc_post_k,
+                hc,
+                o_out,
                 hc_streams,
-                n * (hc_mult as usize) * h,
+                post,
+                comb,
+                hc_streams,
+                n as u32,
+                h as u32,
                 stream,
-                &format!(
-                    "V4-msdecode L{} hc_post-attn ALL_STREAMS",
-                    self.attn_layer_idx
-                ),
-            );
-        }
-
-        // Standalone attention (no FFN)
-        if self.ffn.is_none() {
-            if is_last_layer && let Some(ref head) = hc.head {
-                ops::hc_head_site_rows(
+            )?;
+            if diag_this {
+                super::diag_norm_f32(
                     ctx.gpu,
-                    self.hc_head_k,
                     hc_streams,
-                    head,
-                    hc,
-                    c.hidden,
-                    ctx.buffers.hc_lowrank_scratch(),
-                    n as u32,
-                    h as u32,
-                    eps,
-                    ctx.levers.qwen4exp_hc_rows(),
+                    h,
                     stream,
-                )?;
-                if diag_this {
-                    super::diag_norm(
-                        ctx.gpu,
-                        c.hidden,
-                        n * h,
-                        stream,
-                        &format!("V4-msdecode L{} hc_head", self.attn_layer_idx),
-                    );
-                }
-            } else if is_last_layer {
-                tracing::warn!(
-                    "V4-msdecode L{}: hc_head SKIPPED (no head weights)",
-                    self.attn_layer_idx
+                    &format!("V4-msdecode L{} hc_post-attn", self.attn_layer_idx),
+                );
+                super::diag_norm_f32(
+                    ctx.gpu,
+                    hc_streams,
+                    n * (hc_mult as usize) * h,
+                    stream,
+                    &format!(
+                        "V4-msdecode L{} hc_post-attn ALL_STREAMS",
+                        self.attn_layer_idx
+                    ),
                 );
             }
-            return Ok(None);
-        }
 
-        // Phase 7: collapse/norm, with the variant-specific kernel ABI.
-        self.ms_hc_pre_site(
-            &hc.ffn, hc, hc_streams, c.hidden, post, comb, n, eps, ctx, stream,
-        )?;
+            // Standalone attention (no FFN)
+            if self.ffn.is_none() {
+                if is_last_layer && let Some(ref head) = hc.head {
+                    ops::hc_head_site_rows(
+                        ctx.gpu,
+                        self.hc_head_k,
+                        hc_streams,
+                        head,
+                        hc,
+                        c.hidden,
+                        ctx.buffers.hc_lowrank_scratch(),
+                        n as u32,
+                        h as u32,
+                        eps,
+                        ctx.levers.qwen4exp_hc_rows(),
+                        stream,
+                    )?;
+                    if diag_this {
+                        super::diag_norm(
+                            ctx.gpu,
+                            c.hidden,
+                            n * h,
+                            stream,
+                            &format!("V4-msdecode L{} hc_head", self.attn_layer_idx),
+                        );
+                    }
+                } else if is_last_layer {
+                    tracing::warn!(
+                        "V4-msdecode L{}: hc_head SKIPPED (no head weights)",
+                        self.attn_layer_idx
+                    );
+                }
+                return Ok(None);
+            }
+
+            // Phase 7: collapse/norm, with the variant-specific kernel ABI.
+            self.ms_hc_pre_site(
+                &hc.ffn, hc, hc_streams, c.hidden, post, comb, n, eps, ctx, stream,
+            )?;
+        }
         if diag_this {
             super::diag_norm(
                 ctx.gpu,

@@ -82,6 +82,8 @@ pub struct Qwen4ExpWideRows {
     /// `bf16_gemv_m32` (`ATLAS_QWEN4EXP_BF16_M32=1`): row-invariant MMA BF16
     /// GEMV up to 32 rows (`K % 512 == 0`).
     bf16_m32: KernelHandle,
+    /// `bf16_gemv_m32_bn8`: narrow-N (N <= 512) exact BN=8 twin for full SM fill.
+    bf16_m32_bn8: KernelHandle,
     /// `fp8_gemv_m32`: row-invariant MMA FP8 GEMV up to 32 rows (`K % 512 == 0`)
     /// for `--lm-head-dtype fp8` on non-HIP `qwen4_exp`.
     fp8_m32: KernelHandle,
@@ -110,6 +112,7 @@ impl Qwen4ExpWideRows {
         bf16: [KernelHandle(0); 2],
         bf16_tile: KernelHandle(0),
         bf16_m32: KernelHandle(0),
+        bf16_m32_bn8: KernelHandle(0),
         fp8_m32: KernelHandle(0),
         qg: [KernelHandle(0); 2],
         w4a16_16: KernelHandle(0),
@@ -130,6 +133,11 @@ impl Qwen4ExpWideRows {
         } else {
             KernelHandle(0)
         };
+        let bf16_m32_bn8 = if bf16_m32.0 != 0 {
+            try_kernel(gpu, "bf16_gemv_m32", "bf16_gemv_m32_bn8")
+        } else {
+            KernelHandle(0)
+        };
         let fp8_m32 = if bf16_m32_requested() {
             try_kernel(gpu, "fp8_gemv_m32", "fp8_gemv_m32")
         } else {
@@ -139,6 +147,7 @@ impl Qwen4ExpWideRows {
         if !crate::model::qwen4exp_batch_fast::requested() {
             return Self {
                 bf16_m32,
+                bf16_m32_bn8,
                 fp8_m32,
                 ..Self::OFF
             };
@@ -155,6 +164,7 @@ impl Qwen4ExpWideRows {
                 KernelHandle(0)
             },
             bf16_m32,
+            bf16_m32_bn8,
             fp8_m32,
             qg: if super::skinny_mma::active().is_some() {
                 [KernelHandle(0); 2]
@@ -210,20 +220,26 @@ impl Qwen4ExpWideRows {
         if self.bf16_m32.0 == 0 || m == 0 || !k.is_multiple_of(512) || out_stride < n {
             return Ok(false);
         }
+        let (k_handle, bn) = if n <= 512 && self.bf16_m32_bn8.0 != 0 {
+            (self.bf16_m32_bn8, 8u32)
+        } else {
+            (self.bf16_m32, 16u32)
+        };
         let mut first = 0u32;
         while first < m {
             let rows = (m - first).min(super::BF16_GEMV_MAX_M);
             let a = input.offset(first as usize * k as usize * 2);
             let c = output.offset(first as usize * out_stride as usize * 2);
-            super::bf16_gemv_m32(
+            super::bf16_gemv_m32_bn(
                 gpu,
-                self.bf16_m32,
+                k_handle,
                 a,
                 weight.weight,
                 c,
                 [rows, n, k],
                 out_stride,
                 qg_hd,
+                bn,
                 stream,
             )?;
             first += rows;

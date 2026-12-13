@@ -29,6 +29,22 @@ pub fn bf16_gemv_m32(
     qg_head_dim: u32,
     stream: u64,
 ) -> Result<()> {
+    bf16_gemv_m32_bn(gpu, kernel, act, weight, out, [m, n, k], ldc, qg_head_dim, 16, stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemv_m32_bn(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    act: DevicePtr,
+    weight: DevicePtr,
+    out: DevicePtr,
+    [m, n, k]: [u32; 3],
+    ldc: u32,
+    qg_head_dim: u32,
+    bn: u32,
+    stream: u64,
+) -> Result<()> {
     ensure!(
         (1..=BF16_GEMV_MAX_M).contains(&m) && k.is_multiple_of(512) && ldc >= n,
         "bf16_gemv_m32: m={m} n={n} k={k} ldc={ldc} unsupported"
@@ -38,7 +54,7 @@ pub fn bf16_gemv_m32(
         "bf16_gemv_m32: n={n} is not whole [Q|G] heads of {qg_head_dim}"
     );
     KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(n, 16), 1, 1]) // B16G_BN
+        .grid([div_ceil(n, bn), 1, 1])
         .block([128, 1, 1])
         .arg_ptr(act)
         .arg_ptr(weight)

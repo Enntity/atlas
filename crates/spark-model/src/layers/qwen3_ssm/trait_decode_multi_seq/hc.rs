@@ -180,7 +180,7 @@ impl Qwen3SsmLayer {
         // single-token decode's seam (`hc_post_pre_site`), every row's bytes
         // the two kernels' (not under BISECT_HC, which wants a row a launch).
         if ctx.levers.qwen4exp_batch_small
-            && n as u32 <= ops::HC_SPLIT_MAX_ROWS
+            && n as u32 <= 32
             && !ctx.levers.batch_bisect(ops::BISECT_HC)
         {
             ops::hc_post_pre_site(

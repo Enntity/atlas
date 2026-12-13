@@ -143,6 +143,22 @@ pub(crate) fn hc_fp8() -> bool {
     })
 }
 
+/// Dynamic shared bytes of `hc_mma_finish_cl3` / `hc_mma_finish_fp8_cl3` at `num_tokens`.
+fn hc_mma_finish_cl3_smem(rank: u32, num_tokens: u32) -> u32 {
+    let nt = num_tokens.div_ceil(8);
+    let nks_max = (rank / 16).div_ceil(3);
+    let frags = nks_max * nt * 32 * 16;
+    let red_or_mix = 4 * nt * 8 * FN_DW * 4;
+    frags.max(red_or_mix)
+}
+
+fn hc_fin_cl3_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !cfg!(atlas_hip) && std::env::var("ATLAS_QWEN4EXP_HC_FIN_CL3").as_deref() != Ok("0")
+    })
+}
+
 /// [`hc_mma_down_finish`] without the switch (the GPU test's entry).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn hc_mma_launch(
@@ -166,12 +182,18 @@ pub(super) fn hc_mma_launch(
         "hc_mma_down_finish: {num_tokens} rows, the kernels take 1..={HC_MMA_MAX_T}"
     );
     let rows = rank + if inj_out.is_null() { 0 } else { hc_mult };
+    let use_cl3 = hc_fin_cl3_enabled() && hidden_size == 2048 && rank >= 48;
     if hc_fp8()
         && let Some(fp8) = w.fp8
     {
         let k_down = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_mma_down_fp8");
+        let k_fin_cl3 = if use_cl3 {
+            crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_mma_finish_fp8_cl3")
+        } else {
+            spark_runtime::gpu::KernelHandle(0)
+        };
         let k_fin = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_mma_finish_fp8");
-        if k_down.0 != 0 && k_fin.0 != 0 {
+        if k_down.0 != 0 && (k_fin_cl3.0 != 0 || k_fin.0 != 0) {
             KernelLaunch::new(gpu, k_down)
                 .grid([rows.div_ceil(16).div_ceil(DN_WM), DN_CL, 1])
                 .block([32 * DN_WM * DN_WK, 1, 1])
@@ -190,25 +212,46 @@ pub(super) fn hc_mma_launch(
                 .arg_u32(rank)
                 .arg_u32(num_tokens)
                 .launch(stream)?;
-            KernelLaunch::new(gpu, k_fin)
-                .grid([hidden_size / FN_DW, 1, 1])
-                .block([128 * FN_WK, 1, 1])
-                .shared_mem(hc_mma_finish_smem(rank, num_tokens))
-                .arg_ptr(normed)
-                .arg_ptr(low)
-                .arg_ptr(fp8.up_w)
-                .arg_ptr(fp8.up_scale)
-                .arg_ptr(y_out)
-                .arg_u32(hidden_size)
-                .arg_u32(rank)
-                .arg_u32(num_tokens)
-                .launch(stream)?;
+            if k_fin_cl3.0 != 0 {
+                KernelLaunch::new(gpu, k_fin_cl3)
+                    .grid([hidden_size / FN_DW, 3, 1])
+                    .block([128, 1, 1])
+                    .shared_mem(hc_mma_finish_cl3_smem(rank, num_tokens))
+                    .arg_ptr(normed)
+                    .arg_ptr(low)
+                    .arg_ptr(fp8.up_w)
+                    .arg_ptr(fp8.up_scale)
+                    .arg_ptr(y_out)
+                    .arg_u32(hidden_size)
+                    .arg_u32(rank)
+                    .arg_u32(num_tokens)
+                    .launch(stream)?;
+            } else {
+                KernelLaunch::new(gpu, k_fin)
+                    .grid([hidden_size / FN_DW, 1, 1])
+                    .block([128 * FN_WK, 1, 1])
+                    .shared_mem(hc_mma_finish_smem(rank, num_tokens))
+                    .arg_ptr(normed)
+                    .arg_ptr(low)
+                    .arg_ptr(fp8.up_w)
+                    .arg_ptr(fp8.up_scale)
+                    .arg_ptr(y_out)
+                    .arg_u32(hidden_size)
+                    .arg_u32(rank)
+                    .arg_u32(num_tokens)
+                    .launch(stream)?;
+            }
             return Ok(true);
         }
     }
     let k_down = crate::layers::try_kernel(gpu, "qwen4exp_hc_mma", "hc_mma_down");
+    let k_fin_cl3 = if use_cl3 {
+        crate::layers::try_kernel(gpu, "qwen4exp_hc_mma", "hc_mma_finish_cl3")
+    } else {
+        spark_runtime::gpu::KernelHandle(0)
+    };
     let k_fin = crate::layers::try_kernel(gpu, "qwen4exp_hc_mma", "hc_mma_finish");
-    if k_down.0 == 0 || k_fin.0 == 0 {
+    if k_down.0 == 0 || (k_fin_cl3.0 == 0 && k_fin.0 == 0) {
         return Ok(false);
     }
     KernelLaunch::new(gpu, k_down)
@@ -228,18 +271,33 @@ pub(super) fn hc_mma_launch(
         .arg_u32(rank)
         .arg_u32(num_tokens)
         .launch(stream)?;
-    KernelLaunch::new(gpu, k_fin)
-        .grid([hidden_size / FN_DW, 1, 1])
-        .block([128 * FN_WK, 1, 1])
-        .shared_mem(hc_mma_finish_smem(rank, num_tokens))
-        .arg_ptr(normed)
-        .arg_ptr(low)
-        .arg_ptr(w.up_w)
-        .arg_ptr(y_out)
-        .arg_u32(hidden_size)
-        .arg_u32(rank)
-        .arg_u32(num_tokens)
-        .launch(stream)?;
+    if k_fin_cl3.0 != 0 {
+        KernelLaunch::new(gpu, k_fin_cl3)
+            .grid([hidden_size / FN_DW, 3, 1])
+            .block([128, 1, 1])
+            .shared_mem(hc_mma_finish_cl3_smem(rank, num_tokens))
+            .arg_ptr(normed)
+            .arg_ptr(low)
+            .arg_ptr(w.up_w)
+            .arg_ptr(y_out)
+            .arg_u32(hidden_size)
+            .arg_u32(rank)
+            .arg_u32(num_tokens)
+            .launch(stream)?;
+    } else {
+        KernelLaunch::new(gpu, k_fin)
+            .grid([hidden_size / FN_DW, 1, 1])
+            .block([128 * FN_WK, 1, 1])
+            .shared_mem(hc_mma_finish_smem(rank, num_tokens))
+            .arg_ptr(normed)
+            .arg_ptr(low)
+            .arg_ptr(w.up_w)
+            .arg_ptr(y_out)
+            .arg_u32(hidden_size)
+            .arg_u32(rank)
+            .arg_u32(num_tokens)
+            .launch(stream)?;
+    }
     Ok(true)
 }
 

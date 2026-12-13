@@ -52,62 +52,65 @@ __device__ __forceinline__ void b16g_cp16(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0],[%1],16;\n" : : "r"(d), "l"(src));
 }
 
+template <int MF, int BN = B16G_BN, int KK = B16G_KK, int STAGES = B16G_STAGES>
 __device__ __forceinline__ void bf16_gemv_m32_impl(
     const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ W,
     __nv_bfloat16* __restrict__ C, int M, int N, int K, int ldc, int qg_hd) {
-    constexpr int NF = B16G_BN / 8;
-    __shared__ __align__(16) uint8_t sW[B16G_STAGES][B16G_BN][B16G_PITCH];
+    constexpr int NF = BN / 8;
+    constexpr int KS = 4 * 16 * KK;
+    constexpr int PITCH = KS * 2 + 16;
+    __shared__ __align__(16) uint8_t sW[STAGES][BN][PITCH];
 
     const unsigned t = threadIdx.x;
     const unsigned warp = t / 32, lane = t % 32;
     const unsigned gid = lane >> 2, tid = lane & 3u;
-    const unsigned n0 = blockIdx.x * B16G_BN;
+    const unsigned n0 = blockIdx.x * BN;
     const unsigned Mm1 = (unsigned)(M - 1), Nm1 = (unsigned)(N - 1);
-    const unsigned stages = (unsigned)K / B16G_KS;
+    const unsigned stages = (unsigned)K / KS;
     const uint8_t* Wb = reinterpret_cast<const uint8_t*>(W);
     const size_t row_bytes = (size_t)K * 2;
 
     auto load = [&](unsigned buf, unsigned st) {
-        const size_t kb = (size_t)st * B16G_KS * 2;
-        constexpr unsigned CPR = B16G_KS * 2 / 16;  // 16-byte chunks per row
+        const size_t kb = (size_t)st * KS * 2;
+        constexpr unsigned CPR = KS * 2 / 16;  // 16-byte chunks per row
 #pragma unroll
-        for (unsigned c = t; c < B16G_BN * CPR; c += 128u) {
+        for (unsigned c = t; c < BN * CPR; c += 128u) {
             const unsigned r = c / CPR, off = (c % CPR) << 4;
             b16g_cp16(&sW[buf][r][off], Wb + (size_t)min(n0 + r, Nm1) * row_bytes + kb + off);
         }
     };
 
-    const uint32_t* a_lo[2];
-    const uint32_t* a_hi[2];
+    const uint32_t* a_lo[MF];
+    const uint32_t* a_hi[MF];
 #pragma unroll
-    for (int mf = 0; mf < 2; mf++) {
+    for (int mf = 0; mf < MF; mf++) {
         a_lo[mf] = reinterpret_cast<const uint32_t*>(A + (size_t)min(mf * 16u + gid, Mm1) * K);
         a_hi[mf] = reinterpret_cast<const uint32_t*>(A + (size_t)min(mf * 16u + gid + 8u, Mm1) * K);
     }
 
-    float acc[2][NF][4];
+    float acc[MF][NF][4];
 #pragma unroll
-    for (int mf = 0; mf < 2; mf++)
+    for (int mf = 0; mf < MF; mf++)
 #pragma unroll
         for (int nf = 0; nf < NF; nf++)
             acc[mf][nf][0] = acc[mf][nf][1] = acc[mf][nf][2] = acc[mf][nf][3] = 0.0f;
 
 #pragma unroll
-    for (unsigned s = 0; s < B16G_STAGES - 1; s++) {
+    for (unsigned s = 0; s < (unsigned)(STAGES - 1); s++) {
         if (s < stages) load(s, s);
         asm volatile("cp.async.commit_group;");
     }
     for (unsigned st = 0; st < stages; st++) {
-        asm volatile("cp.async.wait_group %0;" : : "n"(B16G_STAGES - 2));
+        asm volatile("cp.async.wait_group %0;" : : "n"(STAGES - 2));
         __syncthreads();
-        const unsigned buf = st % B16G_STAGES;
+        const unsigned buf = st % STAGES;
 #pragma unroll
-        for (int kk = 0; kk < B16G_KK; kk++) {
-            const unsigned kl = (warp * B16G_KK + kk) * 16u;      // K within the stage
-            const unsigned kg = st * B16G_KS + kl;                // global K
-            uint32_t a[2][4];
+        for (int kk = 0; kk < KK; kk++) {
+            const unsigned kl = (warp * KK + kk) * 16u;      // K within the stage
+            const unsigned kg = st * KS + kl;                // global K
+            uint32_t a[MF][4];
 #pragma unroll
-            for (int mf = 0; mf < 2; mf++) {
+            for (int mf = 0; mf < MF; mf++) {
                 a[mf][0] = __ldg(a_lo[mf] + (kg + 2u * tid) / 2u);
                 a[mf][1] = __ldg(a_hi[mf] + (kg + 2u * tid) / 2u);
                 a[mf][2] = __ldg(a_lo[mf] + (kg + 8u + 2u * tid) / 2u);
@@ -119,24 +122,24 @@ __device__ __forceinline__ void bf16_gemv_m32_impl(
                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(row + (kl + 2u * tid) * 2u);
                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(row + (kl + 8u + 2u * tid) * 2u);
 #pragma unroll
-                for (int mf = 0; mf < 2; mf++)
+                for (int mf = 0; mf < MF; mf++)
                     b16g_mma(acc[mf][nf], a[mf][0], a[mf][1], a[mf][2], a[mf][3], b0, b1);
             }
         }
-        const unsigned nx = st + B16G_STAGES - 1;
-        if (nx < stages) load(nx % B16G_STAGES, nx);
+        const unsigned nx = st + STAGES - 1;
+        if (nx < stages) load(nx % STAGES, nx);
         asm volatile("cp.async.commit_group;");
     }
     asm volatile("cp.async.wait_group 0;");
     __syncthreads();
 
-    constexpr int PER_LANE = 2 * NF * 4;
+    constexpr int PER_LANE = MF * NF * 4;
     static_assert(2 * PER_LANE * 32 * sizeof(float) <= sizeof(sW), "reduction scratch");
-    static_assert(B16G_BN % 8 == 0, "panel rows");
+    static_assert(BN % 8 == 0, "panel rows");
     float (*red)[PER_LANE][32] = reinterpret_cast<float (*)[PER_LANE][32]>(&sW[0][0][0]);
     auto put = [&](unsigned slot) {
 #pragma unroll
-        for (int mf = 0; mf < 2; mf++)
+        for (int mf = 0; mf < MF; mf++)
 #pragma unroll
             for (int nf = 0; nf < NF; nf++)
 #pragma unroll
@@ -144,7 +147,7 @@ __device__ __forceinline__ void bf16_gemv_m32_impl(
     };
     auto add = [&](unsigned slot) {
 #pragma unroll
-        for (int mf = 0; mf < 2; mf++)
+        for (int mf = 0; mf < MF; mf++)
 #pragma unroll
             for (int nf = 0; nf < NF; nf++)
 #pragma unroll
@@ -160,7 +163,7 @@ __device__ __forceinline__ void bf16_gemv_m32_impl(
     add(0);
 
 #pragma unroll
-    for (int mf = 0; mf < 2; mf++)
+    for (int mf = 0; mf < MF; mf++)
 #pragma unroll
         for (int nf = 0; nf < NF; nf++)
 #pragma unroll
@@ -188,5 +191,25 @@ extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32(
     __nv_bfloat16* __restrict__ C, int M, int N, int K, int ldc, int qg_hd) {
     atlas_pdl_enter_touch({W, B16G_STAGES * B16G_KS * 2u, (unsigned long long)K * 2u}, {W, 0u, 0ull},
                           min((unsigned)N, B16G_TOUCH_CTAS * B16G_BN), blockIdx.x, B16G_TOUCH_CTAS);
-    bf16_gemv_m32_impl(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd);
+    if (M <= 16) {
+        bf16_gemv_m32_impl<1>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd);
+    } else {
+        bf16_gemv_m32_impl<2>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd);
+    }
+}
+
+// Narrow-N (N <= 512: router, k/v, shared gate/up) exact twin with BN=8 (2x CTAs on 48 SMs,
+// bit-identical K reduction to bf16_gemv_m32) and MF=1 specialization for M <= 16.
+extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32_bn8(
+    const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W,
+    __nv_bfloat16* __restrict__ C, int M, int N, int K, int ldc, int qg_hd) {
+    atlas_pdl_enter_touch({W, B16G_STAGES * B16G_KS * 2u, (unsigned long long)K * 2u}, {W, 0u, 0ull},
+                          min((unsigned)N, B16G_TOUCH_CTAS * 8u), blockIdx.x, B16G_TOUCH_CTAS);
+    if (M <= 16) {
+        bf16_gemv_m32_impl<1, 8, B16G_KK, B16G_STAGES>(
+            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd);
+    } else {
+        bf16_gemv_m32_impl<2, 8, B16G_KK, B16G_STAGES>(
+            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd);
+    }
 }

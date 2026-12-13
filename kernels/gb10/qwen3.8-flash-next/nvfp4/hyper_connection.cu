@@ -2577,13 +2577,13 @@ extern "C" __global__ void hc_post_vec(
 #define HC_V_STAGE_SPLIT 8u
 #endif
 
-extern "C" __global__ void __cluster_dims__(1, HC_V_STAGE_SPLIT, 1) __launch_bounds__(QHC_WBLOCK, 1)
-hc_post_stage_vec(
-    const __nv_bfloat16* __restrict__ block_out, // [T, H]
-    float* streams,                              // [T, hc, H]: residual in, post out
-    const float* __restrict__ inj,               // [T, hc]
-    const float* __restrict__ hc_norm_w, // [hc*H]
-    float* __restrict__ normed_out,              // [T, hc*H]
+// Shared cluster body for `hc_post_stage_vec` (S=8, 4, 2): bit-identical across splits.
+__device__ __forceinline__ void hc_post_stage_vec_cluster_impl(
+    const __nv_bfloat16* __restrict__ block_out,
+    float* streams,
+    const float* __restrict__ inj,
+    const float* __restrict__ hc_norm_w,
+    float* __restrict__ normed_out,
     const unsigned int hidden_size,
     const unsigned int hc,
     const float eps
@@ -2664,6 +2664,48 @@ hc_post_stage_vec(
         o.w = v.w * rms * (1.0f + nw.w);
         *reinterpret_cast<float4*>(out + i) = o;
     }
+}
+
+extern "C" __global__ void __cluster_dims__(1, HC_V_STAGE_SPLIT, 1) __launch_bounds__(QHC_WBLOCK, 1)
+hc_post_stage_vec(
+    const __nv_bfloat16* __restrict__ block_out,
+    float* streams,
+    const float* __restrict__ inj,
+    const float* __restrict__ hc_norm_w,
+    float* __restrict__ normed_out,
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    hc_post_stage_vec_cluster_impl(block_out, streams, inj, hc_norm_w, normed_out, hidden_size, hc, eps);
+}
+
+extern "C" __global__ void __cluster_dims__(1, 4, 1) __launch_bounds__(QHC_WBLOCK, 1)
+hc_post_stage_vec_4blk(
+    const __nv_bfloat16* __restrict__ block_out,
+    float* streams,
+    const float* __restrict__ inj,
+    const float* __restrict__ hc_norm_w,
+    float* __restrict__ normed_out,
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    hc_post_stage_vec_cluster_impl(block_out, streams, inj, hc_norm_w, normed_out, hidden_size, hc, eps);
+}
+
+extern "C" __global__ void __cluster_dims__(1, 2, 1) __launch_bounds__(QHC_WBLOCK, 1)
+hc_post_stage_vec_2blk(
+    const __nv_bfloat16* __restrict__ block_out,
+    float* streams,
+    const float* __restrict__ inj,
+    const float* __restrict__ hc_norm_w,
+    float* __restrict__ normed_out,
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    hc_post_stage_vec_cluster_impl(block_out, streams, inj, hc_norm_w, normed_out, hidden_size, hc, eps);
 }
 
 // Single-block-per-token (non-clustered) twin of `hc_post_stage_vec` for wider
