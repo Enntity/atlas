@@ -104,21 +104,20 @@ pub fn bf16_hw_active() -> bool {
 pub fn prefill_mx_requested() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        bf16_hw_requested()
-            && matches!(
-                std::env::var("ATLAS_QWEN4EXP_PREFILL_HC_MX8").as_deref(),
-                Ok("1") | Ok("true")
-            )
+        matches!(
+            std::env::var("ATLAS_QWEN4EXP_PREFILL_HC_MX8").as_deref(),
+            Ok("1") | Ok("true")
+        )
     })
 }
 
 pub(super) fn uses_prefill_mx(w: &HcLowRank, hidden: u32, hc_mult: u32) -> bool {
-    bf16_hw_active()
-        && prefill_mx_requested()
-        && hidden == 2560
-        && hc_mult == 4
-        && w.rank.is_multiple_of(64)
-        && w.prefill_mx.is_some()
+    let hw_ok = match hidden {
+        2560 => bf16_hw_active() && bf16_hw_requested(),
+        2048 => !bf16_hw_active(),
+        _ => false,
+    };
+    hw_ok && prefill_mx_requested() && hc_mult == 4 && w.rank.is_multiple_of(64) && w.prefill_mx.is_some()
 }
 
 /// `ATLAS_QWEN4EXP_PREFILL_HC_CHECK=<n>`: slabs left to cross-check (`1` or
@@ -472,20 +471,33 @@ fn slab_fast_mx(c: &HcPrefillCall, io: &HcSlabIo, stream: u64) -> Result<()> {
     } else {
         DevicePtr::NULL
     };
+    let (post_name, pre_name, block_threads) = if c.hidden == 2048 {
+        (
+            "hc_post_stage_inject_f32_h2048_mx",
+            "hc_pre_stage_f32_h2048_mx",
+            256u32,
+        )
+    } else {
+        (
+            "hc_post_stage_inject_bf16_hw_h2560_mx",
+            "hc_pre_stage_bf16_hw_h2560_mx",
+            320u32,
+        )
+    };
     match io.fold {
         Some(f) => {
             let k_hw = crate::layers::try_shipped_kernel(
                 gpu,
                 "hc_post_stage_inject",
-                "hc_post_stage_inject_bf16_hw_h2560_mx",
+                post_name,
             );
             anyhow::ensure!(
                 k_hw.0 != 0,
-                "ATLAS_QWEN4EXP_PREFILL_HC_MX8: hc_post_stage_inject_bf16_hw_h2560_mx missing"
+                "ATLAS_QWEN4EXP_PREFILL_HC_MX8: {post_name} missing"
             );
             KernelLaunch::new(gpu, k_hw)
                 .grid([ts, 1, 1])
-                .block([320, 1, 1])
+                .block([block_threads, 1, 1])
                 .arg_ptr(f.block_out)
                 .arg_ptr(io.streams)
                 .arg_ptr(f.inj)
@@ -503,15 +515,15 @@ fn slab_fast_mx(c: &HcPrefillCall, io: &HcSlabIo, stream: u64) -> Result<()> {
             let k_hw = crate::layers::try_shipped_kernel(
                 gpu,
                 "hc_post_stage_inject",
-                "hc_pre_stage_bf16_hw_h2560_mx",
+                pre_name,
             );
             anyhow::ensure!(
                 k_hw.0 != 0,
-                "ATLAS_QWEN4EXP_PREFILL_HC_MX8: hc_pre_stage_bf16_hw_h2560_mx missing"
+                "ATLAS_QWEN4EXP_PREFILL_HC_MX8: {pre_name} missing"
             );
             KernelLaunch::new(gpu, k_hw)
                 .grid([ts, 1, 1])
-                .block([320, 1, 1])
+                .block([block_threads, 1, 1])
                 .arg_ptr(io.streams)
                 .arg_ptr(c.w.norm_w)
                 .arg_ptr(inject_w)

@@ -838,3 +838,245 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_stage_inject_bf16_h
         }
     }
 }
+
+
+// FP32-highway hc_pre_stage + exact BF16 inject emitting MXFP8 normed for H=2048 (Qwen4-35B-A3B).
+// Keeps the 4-stream highway in exact FP32 (preserving DFlash/DSpark capture and layer-slice yield)
+// while feeding SM120 MXFP8 hc_low and FP8 hc_up_mix_fp8_nt[_mx].
+// Grid: (T, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 4) hc_pre_stage_f32_h2048_mx(
+    const float* __restrict__ streams,           // [T, 4, 2048] FP32
+    const float* __restrict__ hc_norm_w,         // [8192] FP32
+    const __nv_bfloat16* __restrict__ inject_w,  // [4, 8192] BF16 or NULL
+    unsigned char* __restrict__ normed_q,        // [T, 8192] E4M3
+    unsigned char* __restrict__ normed_sf,       // tiled UE8M0 scales (inner_pad=256)
+    float* inj_out,                              // [T, 4] FP32
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    if (hidden_size != 2048u || hc != 4u) return;
+    const unsigned int t = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5;
+    const unsigned int d8 = tid * 8u;
+    const unsigned int blk_s = tid >> 2;
+    const bool write_sf = (tid & 3u) == 0u;
+    constexpr unsigned int H = 2048u;
+    constexpr unsigned int HC_DIM = 8192u;
+
+    const float* x = streams + (size_t)t * HC_DIM;
+    unsigned char* qout = normed_q + (size_t)t * HC_DIM;
+
+    __shared__ float smem_rms[4];
+    __shared__ float smem_red[4][8];
+
+    float sv[4][8];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float* sp = x + (size_t)s * H + d8;
+        const float4 a0 = *reinterpret_cast<const float4*>(sp);
+        const float4 a1 = *reinterpret_cast<const float4*>(sp + 4u);
+        sv[s][0] = a0.x; sv[s][1] = a0.y; sv[s][2] = a0.z; sv[s][3] = a0.w;
+        sv[s][4] = a1.x; sv[s][5] = a1.y; sv[s][6] = a1.z; sv[s][7] = a1.w;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[s] += sv[s][j] * sv[s][j];
+    }
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float a = acc[s];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+        if (lane == 0u) smem_red[s][warp] = a;
+    }
+    __syncthreads();
+    if (tid < 4u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (unsigned int w = 0u; w < 8u; ++w) tot += smem_red[tid][w];
+        smem_rms[tid] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+
+    float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const unsigned int i = (unsigned int)s * H + d8;
+        const float rms = smem_rms[s];
+        const float4 nw0 = *reinterpret_cast<const float4*>(hc_norm_w + i);
+        const float4 nw1 = *reinterpret_cast<const float4*>(hc_norm_w + i + 4u);
+        const float nw[8] = {nw0.x, nw0.y, nw0.z, nw0.w, nw1.x, nw1.y, nw1.z, nw1.w};
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = sv[s][j] * rms * (1.0f + nw[j]);
+        uint2 packed;
+        const unsigned char e8m0 = mx_quant8_quad(v, packed);
+        *reinterpret_cast<uint2*>(qout + i) = packed;
+        if (write_sf) {
+            normed_sf[mx_sf_offset(t, (unsigned int)s * 64u + blk_s, 256u)] = e8m0;
+        }
+        if (inject_w != nullptr) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 iw = *reinterpret_cast<const uint4*>(inject_w + (size_t)j * HC_DIM + i);
+                const unsigned int iww[4] = {iw.x, iw.y, iw.z, iw.w};
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float2 iwf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&iww[p]));
+                    inj_acc[j] += v[2 * p] * iwf.x + v[2 * p + 1] * iwf.y;
+                }
+            }
+        }
+    }
+    if (inject_w != nullptr) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float a = inj_acc[j];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+            if (lane == 0u) smem_red[j][warp] = a;
+        }
+        __syncthreads();
+        if (tid < 4u) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (unsigned int w = 0u; w < 8u; ++w) tot += smem_red[tid][w];
+            inj_out[(size_t)t * 4u + tid] = 2.0f * qhpi_sigmoid(tot * 0.25f);
+        }
+    }
+}
+
+// FP32-highway fused hc_post + hc_pre_stage + exact BF16 inject emitting MXFP8 normed for H=2048.
+// Grid: (T, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_f32_h2048_mx(
+    const __nv_bfloat16* __restrict__ block_out, // [T, 2048] BF16
+    float* __restrict__ streams,                 // [T, 4, 2048] FP32 (in-place)
+    const float* inj_in,                         // [T, 4] FP32 (may alias inj_out)
+    const float* __restrict__ hc_norm_w,         // [8192] FP32
+    const __nv_bfloat16* __restrict__ inject_w,  // [4, 8192] BF16 or NULL
+    unsigned char* __restrict__ normed_q,        // [T, 8192] E4M3
+    unsigned char* __restrict__ normed_sf,       // tiled UE8M0 scales (inner_pad=256)
+    float* inj_out,                              // [T, 4] FP32 (may alias inj_in)
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    if (hidden_size != 2048u || hc != 4u) return;
+    const unsigned int t = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5;
+    const unsigned int d8 = tid * 8u;
+    const unsigned int blk_s = tid >> 2;
+    const bool write_sf = (tid & 3u) == 0u;
+    constexpr unsigned int H = 2048u;
+    constexpr unsigned int HC_DIM = 8192u;
+
+    const __nv_bfloat16* xb = block_out + (size_t)t * H;
+    float* x = streams + (size_t)t * HC_DIM;
+    unsigned char* qout = normed_q + (size_t)t * HC_DIM;
+
+    __shared__ float smem_rms[4];
+    __shared__ float smem_red[4][8];
+
+    const float4 w4 = *reinterpret_cast<const float4*>(inj_in + (size_t)t * 4u);
+    const float wv[4] = {w4.x, w4.y, w4.z, w4.w};
+
+    const uint4 xbu = *reinterpret_cast<const uint4*>(xb + d8);
+    const unsigned int xbw[4] = {xbu.x, xbu.y, xbu.z, xbu.w};
+    float xf[8];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xbw[p]));
+        xf[2 * p] = f.x;
+        xf[2 * p + 1] = f.y;
+    }
+
+    float sv[4][8];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float* sp = x + (size_t)s * H + d8;
+        const float4 a0 = *reinterpret_cast<const float4*>(sp);
+        const float4 a1 = *reinterpret_cast<const float4*>(sp + 4u);
+        const float ws = wv[s];
+        sv[s][0] = a0.x + xf[0] * ws;
+        sv[s][1] = a0.y + xf[1] * ws;
+        sv[s][2] = a0.z + xf[2] * ws;
+        sv[s][3] = a0.w + xf[3] * ws;
+        sv[s][4] = a1.x + xf[4] * ws;
+        sv[s][5] = a1.y + xf[5] * ws;
+        sv[s][6] = a1.z + xf[6] * ws;
+        sv[s][7] = a1.w + xf[7] * ws;
+        *reinterpret_cast<float4*>(sp) = make_float4(sv[s][0], sv[s][1], sv[s][2], sv[s][3]);
+        *reinterpret_cast<float4*>(sp + 4u) = make_float4(sv[s][4], sv[s][5], sv[s][6], sv[s][7]);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[s] += sv[s][j] * sv[s][j];
+    }
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float a = acc[s];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+        if (lane == 0u) smem_red[s][warp] = a;
+    }
+    __syncthreads();
+    if (tid < 4u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (unsigned int w = 0u; w < 8u; ++w) tot += smem_red[tid][w];
+        smem_rms[tid] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+
+    float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const unsigned int i = (unsigned int)s * H + d8;
+        const float rms = smem_rms[s];
+        const float4 nw0 = *reinterpret_cast<const float4*>(hc_norm_w + i);
+        const float4 nw1 = *reinterpret_cast<const float4*>(hc_norm_w + i + 4u);
+        const float nw[8] = {nw0.x, nw0.y, nw0.z, nw0.w, nw1.x, nw1.y, nw1.z, nw1.w};
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = sv[s][j] * rms * (1.0f + nw[j]);
+        uint2 packed;
+        const unsigned char e8m0 = mx_quant8_quad(v, packed);
+        *reinterpret_cast<uint2*>(qout + i) = packed;
+        if (write_sf) {
+            normed_sf[mx_sf_offset(t, (unsigned int)s * 64u + blk_s, 256u)] = e8m0;
+        }
+        if (inject_w != nullptr) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 iw = *reinterpret_cast<const uint4*>(inject_w + (size_t)j * HC_DIM + i);
+                const unsigned int iww[4] = {iw.x, iw.y, iw.z, iw.w};
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float2 iwf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&iww[p]));
+                    inj_acc[j] += v[2 * p] * iwf.x + v[2 * p + 1] * iwf.y;
+                }
+            }
+        }
+    }
+
+    if (inject_w != nullptr) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float a = inj_acc[j];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+            if (lane == 0u) smem_red[j][warp] = a;
+        }
+        __syncthreads();
+        if (tid < 4u) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (unsigned int w = 0u; w < 8u; ++w) tot += smem_red[tid][w];
+            inj_out[(size_t)t * 4u + tid] = 2.0f * qhpi_sigmoid(tot * 0.25f);
+        }
+    }
+}

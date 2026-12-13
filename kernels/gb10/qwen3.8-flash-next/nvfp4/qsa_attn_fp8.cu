@@ -50,19 +50,20 @@ __device__ __forceinline__ float warp_sum_f32(float v) {
     return v;
 }
 
-// Grid: (n_blocks, 1, 1) where n_blocks = ceil(total / 4). Block: (128, 1, 1).
-// Requires nkv == 1, hd == 256.
-extern "C" __global__ void __launch_bounds__(128, 4)
-qsa_kv_to_fp8_contig(
+// Grid: (n_blocks, nkv, 1) where n_blocks = ceil(total / 4). Block: (128, 1, 1).
+// Requires hd == 256. Paged KV pool layout: [page, block_size, nkv, 256].
+static __device__ __forceinline__ void qsa_kv_to_fp8_contig_body(
     const __nv_bfloat16* __restrict__ k_pool,
     const __nv_bfloat16* __restrict__ v_pool,
     const int* __restrict__ block_table,
-    unsigned char* __restrict__ k_fp8,       // [n_blocks * 4, 256]
+    unsigned char* __restrict__ k_fp8,       // [n_blocks * 4, 256] (for this kv head)
     unsigned int* __restrict__ v_fp8,        // [n_blocks, 256] (4 tok packed/u32)
     float* __restrict__ k_scale,             // [n_blocks * 4]
     float* __restrict__ v_scale,             // [n_blocks * 4]
     const unsigned int total,
-    const unsigned int block_size
+    const unsigned int block_size,
+    const unsigned int nkv,
+    const unsigned int kvh
 ) {
     __shared__ unsigned char sV[4][256];
 
@@ -76,7 +77,7 @@ qsa_kv_to_fp8_contig(
         const unsigned int pg = t / block_size;
         const unsigned int inb = t - pg * block_size;
         const size_t phys_off =
-            ((size_t)(unsigned int)block_table[pg] * (size_t)block_size + (size_t)inb) * 256u;
+            (((size_t)(unsigned int)block_table[pg] * (size_t)block_size + (size_t)inb) * (size_t)nkv + (size_t)kvh) * 256u;
 
         // K: 8 BF16 elements per lane -> 256 dims across warp.
         const uint4 kw = *reinterpret_cast<const uint4*>(k_pool + phys_off + lane_id * 8u);
@@ -148,42 +149,82 @@ qsa_kv_to_fp8_contig(
     }
 }
 
+extern "C" __global__ void __launch_bounds__(128, 4)
+qsa_kv_to_fp8_contig(
+    const __nv_bfloat16* __restrict__ k_pool,
+    const __nv_bfloat16* __restrict__ v_pool,
+    const int* __restrict__ block_table,
+    unsigned char* __restrict__ k_fp8,
+    unsigned int* __restrict__ v_fp8,
+    float* __restrict__ k_scale,
+    float* __restrict__ v_scale,
+    const unsigned int total,
+    const unsigned int block_size
+) {
+    qsa_kv_to_fp8_contig_body(k_pool, v_pool, block_table, k_fp8, v_fp8, k_scale, v_scale, total, block_size, 1u, 0u);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+qsa_kv_to_fp8_contig_nkv(
+    const __nv_bfloat16* __restrict__ k_pool,
+    const __nv_bfloat16* __restrict__ v_pool,
+    const int* __restrict__ block_table,
+    unsigned char* __restrict__ k_fp8,
+    unsigned int* __restrict__ v_fp8,
+    float* __restrict__ k_scale,
+    float* __restrict__ v_scale,
+    const unsigned int total,
+    const unsigned int block_size,
+    const unsigned int nkv,
+    const unsigned int n_blocks
+) {
+    const unsigned int kvh = blockIdx.y;
+    const size_t total_pad = (size_t)n_blocks * 4u;
+    qsa_kv_to_fp8_contig_body(
+        k_pool,
+        v_pool,
+        block_table,
+        k_fp8 + (size_t)kvh * total_pad * 256u,
+        v_fp8 + (size_t)kvh * (size_t)n_blocks * 256u,
+        k_scale + (size_t)kvh * total_pad,
+        v_scale + (size_t)kvh * total_pad,
+        total,
+        block_size,
+        nkv,
+        kvh
+    );
+}
+
 #define QFP8_HD 256u
 #define QFP8_K_STRIDE 272u  // 256 + 16B pad -> 68 u32s/row, 0-way bank conflicts
 #define QFP8_V_STRIDE 260u  // 256 + 4 u32s (16B) pad -> 0-way bank conflicts
 #define QFP8_BC 32u         // 8 QSA blocks per iteration
 #define QFP8_MAX_LIST 520u  // up to 512 topk + 1 tail + 7 padding for 8-block tiles
 
-// Grid: (rows, 1, 1), Block: (128, 1, 1).
-// Requires nkv == 1, nq <= 16, hd == 256, ratio == 4, topk <= 512.
-extern "C" __global__ void __launch_bounds__(128, 3)
-qsa_prefill_attn_fp8_tp2(
-    const __nv_bfloat16* __restrict__ Q,       // [rows, nq, 256]
-    const unsigned char* __restrict__ k_fp8,   // [n_blocks * 4, 256]
-    const unsigned int* __restrict__ v_fp8,    // [n_blocks, 256]
-    const float* __restrict__ k_scale,         // [n_blocks * 4]
-    const float* __restrict__ v_scale,         // [n_blocks * 4]
-    const int* __restrict__ lists,             // [rows, topk]
-    __nv_bfloat16* __restrict__ O,             // [rows, nq, 256]
-    const unsigned int first_pos,
+static __device__ __forceinline__ void qsa_prefill_attn_fp8_body(
+    const __nv_bfloat16* __restrict__ q_row_ptr, // [gqa, 256]
+    const unsigned char* __restrict__ k_fp8,     // [n_blocks * 4, 256]
+    const unsigned int* __restrict__ v_fp8,      // [n_blocks, 256]
+    const float* __restrict__ k_scale,           // [n_blocks * 4]
+    const float* __restrict__ v_scale,           // [n_blocks * 4]
+    const int* __restrict__ my_list,             // [topk]
+    __nv_bfloat16* __restrict__ o_row_ptr,       // [gqa, 256]
+    const unsigned int pos,
     const unsigned int topk,
     const unsigned int nq,
     const float inv_sqrt_d
 ) {
-    const unsigned int r = blockIdx.x;
     const unsigned int tid = threadIdx.x;
     const unsigned int warp_id = tid >> 5;
     const unsigned int lane_id = tid & 31u;
     const unsigned int group_id = lane_id >> 2;
     const unsigned int tid_in_group = lane_id & 3u;
 
-    const unsigned int pos = first_pos + r;
     const unsigned int complete = (pos + 1u) >> 2;
     const unsigned int tail = (pos + 1u) & 3u;
     const unsigned int seq_len = topk * 4u + tail;
     if (seq_len == 0u) return;
     const unsigned int num_kv_blocks = (seq_len + QFP8_BC - 1u) / QFP8_BC;
-    const int* my_list = lists + (size_t)r * topk;
 
     __shared__ __align__(16) unsigned char smem_K[2][QFP8_BC][QFP8_K_STRIDE];
     // smem_Q (4 KB) is only live during init; alias with smem_V (8.3 KB) for the main loop.
@@ -214,7 +255,6 @@ qsa_prefill_attn_fp8_tp2(
     }
 
     // ── 1. Quantize Q[r, 0..nq-1, 0..255] -> smem_qv.q + smem_Qscale (with inv_sqrt_d) ──
-    const __nv_bfloat16* q_row_ptr = Q + (size_t)r * nq * QFP8_HD;
     #pragma unroll
     for (unsigned int hi = 0u; hi < 4u; ++hi) {
         const unsigned int h = warp_id * 4u + hi;
@@ -490,7 +530,6 @@ qsa_prefill_attn_fp8_tp2(
     const float l1 = smem_l[group_id + 8u];
     const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
-    __nv_bfloat16* o_row_ptr = O + (size_t)r * nq * QFP8_HD;
 
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
@@ -506,4 +545,71 @@ qsa_prefill_attn_fp8_tp2(
             *reinterpret_cast<unsigned int*>(o_row_ptr + (size_t)(group_id + 8u) * QFP8_HD + col0) = lo | (hi << 16);
         }
     }
+}
+
+// Grid: (rows, 1, 1), Block: (128, 1, 1). Requires nkv == 1, nq <= 16, hd == 256, ratio == 4.
+extern "C" __global__ void __launch_bounds__(128, 3)
+qsa_prefill_attn_fp8_tp2(
+    const __nv_bfloat16* __restrict__ Q,
+    const unsigned char* __restrict__ k_fp8,
+    const unsigned int* __restrict__ v_fp8,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
+    const int* __restrict__ lists,
+    __nv_bfloat16* __restrict__ O,
+    const unsigned int first_pos,
+    const unsigned int topk,
+    const unsigned int nq,
+    const float inv_sqrt_d
+) {
+    const unsigned int r = blockIdx.x;
+    qsa_prefill_attn_fp8_body(
+        Q + (size_t)r * nq * QFP8_HD,
+        k_fp8,
+        v_fp8,
+        k_scale,
+        v_scale,
+        lists + (size_t)r * topk,
+        O + (size_t)r * nq * QFP8_HD,
+        first_pos + r,
+        topk,
+        nq,
+        inv_sqrt_d
+    );
+}
+
+// Grid: (rows, nkv, 1), Block: (128, 1, 1). Requires gqa = nq/nkv <= 16, hd == 256, ratio == 4.
+extern "C" __global__ void __launch_bounds__(128, 3)
+qsa_prefill_attn_fp8_nkv(
+    const __nv_bfloat16* __restrict__ Q,
+    const unsigned char* __restrict__ k_fp8,
+    const unsigned int* __restrict__ v_fp8,
+    const float* __restrict__ k_scale,
+    const float* __restrict__ v_scale,
+    const int* __restrict__ lists,
+    __nv_bfloat16* __restrict__ O,
+    const unsigned int first_pos,
+    const unsigned int topk,
+    const unsigned int nq,
+    const float inv_sqrt_d,
+    const unsigned int nkv,
+    const unsigned int n_blocks
+) {
+    const unsigned int r = blockIdx.x;
+    const unsigned int kvh = blockIdx.y;
+    const unsigned int gqa = nq / nkv;
+    const size_t total_pad = (size_t)n_blocks * 4u;
+    qsa_prefill_attn_fp8_body(
+        Q + ((size_t)r * nq + (size_t)kvh * gqa) * QFP8_HD,
+        k_fp8 + (size_t)kvh * total_pad * QFP8_HD,
+        v_fp8 + (size_t)kvh * (size_t)n_blocks * QFP8_HD,
+        k_scale + (size_t)kvh * total_pad,
+        v_scale + (size_t)kvh * total_pad,
+        lists + (size_t)r * topk,
+        O + ((size_t)r * nq + (size_t)kvh * gqa) * QFP8_HD,
+        first_pos + r,
+        topk,
+        gqa,
+        inv_sqrt_d
+    );
 }

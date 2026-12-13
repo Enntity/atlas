@@ -107,7 +107,7 @@ impl<'a> UpTranspose<'a> {
             Ok("1") | Ok("true")
         );
         let (mx_quant_act, mx_quant_up_row) =
-            if mx_on && config.hc_mult == 4 && hidden == 2560 && cols.is_multiple_of(64) {
+            if mx_on && config.hc_mult == 4 && (hidden == 2048 || hidden == 2560) && cols.is_multiple_of(64) {
                 let ka = crate::layers::try_kernel(gpu, ops::MXFP8_ACT_MODULE, ops::MX_QUANT_KERNEL);
                 let ku = crate::layers::try_shipped_kernel(
                     gpu,

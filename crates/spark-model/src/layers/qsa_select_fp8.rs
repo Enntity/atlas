@@ -17,6 +17,8 @@ pub(super) struct QsaFp8Shadow {
     k_scale: DevicePtr,
     v_scale: DevicePtr,
     k_attn: KernelHandle,
+    nkv: u32,
+    n_blocks: u32,
 }
 
 pub(super) fn enabled() -> bool {
@@ -31,7 +33,7 @@ pub(super) fn enabled() -> bool {
 
 impl QsaFp8Shadow {
     /// Build the one-layer contiguous FP8 shadow for `[0..total)` when the flag
-    /// is set and the geometry matches `(nkv == 1, nq <= 16, hd == 256, ratio == 4)`.
+    /// is set and the geometry matches `(nkv >= 1, gqa = nq/nkv <= 16, hd == 256, ratio == 4)`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_build(
         gpu: &dyn GpuBackend,
@@ -48,9 +50,10 @@ impl QsaFp8Shadow {
         stream: u64,
     ) -> Result<Option<Self>> {
         if !enabled()
-            || nkv != 1
+            || nkv == 0
             || nq == 0
-            || nq > 16
+            || !nq.is_multiple_of(nkv)
+            || (nq / nkv) > 16
             || hd != 256
             || ratio != 4
             || topk == 0
@@ -59,17 +62,22 @@ impl QsaFp8Shadow {
         {
             return Ok(None);
         }
-        let k_conv = crate::layers::try_kernel(gpu, "qsa_attn_fp8", "qsa_kv_to_fp8_contig");
-        let k_attn = crate::layers::try_kernel(gpu, "qsa_attn_fp8", "qsa_prefill_attn_fp8_tp2");
+        let (conv_name, attn_name) = if nkv == 1 {
+            ("qsa_kv_to_fp8_contig", "qsa_prefill_attn_fp8_tp2")
+        } else {
+            ("qsa_kv_to_fp8_contig_nkv", "qsa_prefill_attn_fp8_nkv")
+        };
+        let k_conv = crate::layers::try_kernel(gpu, "qsa_attn_fp8", conv_name);
+        let k_attn = crate::layers::try_kernel(gpu, "qsa_attn_fp8", attn_name);
         if k_conv.0 == 0 || k_attn.0 == 0 {
             return Ok(None);
         }
 
         let n_blocks = total.div_ceil(4);
         let total_pad = n_blocks * 4;
-        let k_bytes = (total_pad * 256).next_multiple_of(256);
-        let v_bytes = (n_blocks * 256 * 4).next_multiple_of(256);
-        let s_bytes = (total_pad * 4).next_multiple_of(256);
+        let k_bytes = (nkv as usize * total_pad * 256).next_multiple_of(256);
+        let v_bytes = (nkv as usize * n_blocks * 256 * 4).next_multiple_of(256);
+        let s_bytes = (nkv as usize * total_pad * 4).next_multiple_of(256);
         let need = k_bytes + v_bytes + 2 * s_bytes;
         let base = gpu.op_cache().scratch(gpu, "qsa_prefill_fp8_shadow", need)?;
         let k_fp8 = base;
@@ -77,8 +85,8 @@ impl QsaFp8Shadow {
         let k_scale = v_fp8.offset(v_bytes);
         let v_scale = k_scale.offset(s_bytes);
 
-        KernelLaunch::new(gpu, k_conv)
-            .grid([n_blocks as u32, 1, 1])
+        let mut launch = KernelLaunch::new(gpu, k_conv)
+            .grid([n_blocks as u32, nkv, 1])
             .block([128, 1, 1])
             .arg_ptr(k_pool)
             .arg_ptr(v_pool)
@@ -88,8 +96,11 @@ impl QsaFp8Shadow {
             .arg_ptr(k_scale)
             .arg_ptr(v_scale)
             .arg_u32(total as u32)
-            .arg_u32(block_size)
-            .launch(stream)?;
+            .arg_u32(block_size);
+        if nkv > 1 {
+            launch = launch.arg_u32(nkv).arg_u32(n_blocks as u32);
+        }
+        launch.launch(stream)?;
 
         Ok(Some(Self {
             k_fp8,
@@ -97,6 +108,8 @@ impl QsaFp8Shadow {
             k_scale,
             v_scale,
             k_attn,
+            nkv,
+            n_blocks: n_blocks as u32,
         }))
     }
 
@@ -117,8 +130,8 @@ impl QsaFp8Shadow {
         if rows == 0 {
             return Ok(());
         }
-        KernelLaunch::new(gpu, self.k_attn)
-            .grid([rows, 1, 1])
+        let mut launch = KernelLaunch::new(gpu, self.k_attn)
+            .grid([rows, self.nkv, 1])
             .block([128, 1, 1])
             .arg_ptr(q)
             .arg_ptr(self.k_fp8)
@@ -130,7 +143,10 @@ impl QsaFp8Shadow {
             .arg_u32(first_pos)
             .arg_u32(topk)
             .arg_u32(nq)
-            .arg_f32(inv_sqrt_d)
-            .launch(stream)
+            .arg_f32(inv_sqrt_d);
+        if self.nkv > 1 {
+            launch = launch.arg_u32(self.nkv).arg_u32(self.n_blocks);
+        }
+        launch.launch(stream)
     }
 }
