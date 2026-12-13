@@ -56,11 +56,9 @@ template <int MF, int BN = B16G_BN, int KK = B16G_KK, int STAGES = B16G_STAGES>
 __device__ __forceinline__ void bf16_gemv_m32_impl(
     const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ W,
     __nv_bfloat16* __restrict__ C, int M, int N, int K, int ldc, int qg_hd,
-    unsigned bx) {
+    unsigned bx, uint8_t (&sW)[STAGES][BN][4 * 16 * KK * 2 + 16]) {
     constexpr int NF = BN / 8;
     constexpr int KS = 4 * 16 * KK;
-    constexpr int PITCH = KS * 2 + 16;
-    __shared__ __align__(16) uint8_t sW[STAGES][BN][PITCH];
 
     const unsigned t = threadIdx.x;
     const unsigned warp = t / 32, lane = t % 32;
@@ -190,16 +188,17 @@ __device__ __forceinline__ void bf16_gemv_m32_impl(
 extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32(
     const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W,
     __nv_bfloat16* __restrict__ C, int M, int N, int K, int ldc, int qg_hd) {
+    __shared__ __align__(16) uint8_t sW[B16G_STAGES][B16G_BN][B16G_PITCH];
     atlas_pdl_enter_touch({W, B16G_STAGES * B16G_KS * 2u, (unsigned long long)K * 2u}, {W, 0u, 0ull},
                           min((unsigned)N, B16G_TOUCH_CTAS * B16G_BN), blockIdx.x, B16G_TOUCH_CTAS);
     if (M <= 16) {
-        bf16_gemv_m32_impl<1>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+        bf16_gemv_m32_impl<1>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x, sW);
     } else if (M <= 32) {
-        bf16_gemv_m32_impl<2>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+        bf16_gemv_m32_impl<2>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x, sW);
     } else if (M <= 48) {
-        bf16_gemv_m32_impl<3>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+        bf16_gemv_m32_impl<3>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x, sW);
     } else {
-        bf16_gemv_m32_impl<4>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+        bf16_gemv_m32_impl<4>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x, sW);
     }
 }
 
@@ -208,20 +207,21 @@ extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32(
 extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32_bn8(
     const __nv_bfloat16* __restrict__ A, const unsigned char* __restrict__ W,
     __nv_bfloat16* __restrict__ C, int M, int N, int K, int ldc, int qg_hd) {
+    __shared__ __align__(16) uint8_t sW[B16G_STAGES][8][B16G_PITCH];
     atlas_pdl_enter_touch({W, B16G_STAGES * B16G_KS * 2u, (unsigned long long)K * 2u}, {W, 0u, 0ull},
                           min((unsigned)N, B16G_TOUCH_CTAS * 8u), blockIdx.x, B16G_TOUCH_CTAS);
     if (M <= 16) {
         bf16_gemv_m32_impl<1, 8, B16G_KK, B16G_STAGES>(
-            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x, sW);
     } else if (M <= 32) {
         bf16_gemv_m32_impl<2, 8, B16G_KK, B16G_STAGES>(
-            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x, sW);
     } else if (M <= 48) {
         bf16_gemv_m32_impl<3, 8, B16G_KK, B16G_STAGES>(
-            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x, sW);
     } else {
         bf16_gemv_m32_impl<4, 8, B16G_KK, B16G_STAGES>(
-            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x, sW);
     }
 }
 
@@ -234,6 +234,7 @@ extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32_dual_bn8(
     __nv_bfloat16* __restrict__ C0,
     __nv_bfloat16* __restrict__ C1,
     int M, int N, int K, int ldc) {
+    __shared__ __align__(16) uint8_t sW[B16G_STAGES][8][B16G_PITCH];
     atlas_pdl_enter();
     const unsigned n_ctas = ((unsigned)N + 7u) >> 3;
     const bool second = blockIdx.x >= n_ctas;
@@ -241,13 +242,13 @@ extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32_dual_bn8(
     const __nv_bfloat16* W = reinterpret_cast<const __nv_bfloat16*>(second ? W1 : W0);
     __nv_bfloat16* C = second ? C1 : C0;
     if (M <= 16) {
-        bf16_gemv_m32_impl<1, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx);
+        bf16_gemv_m32_impl<1, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx, sW);
     } else if (M <= 32) {
-        bf16_gemv_m32_impl<2, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx);
+        bf16_gemv_m32_impl<2, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx, sW);
     } else if (M <= 48) {
-        bf16_gemv_m32_impl<3, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx);
+        bf16_gemv_m32_impl<3, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx, sW);
     } else {
-        bf16_gemv_m32_impl<4, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx);
+        bf16_gemv_m32_impl<4, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx, sW);
     }
 }
 
@@ -261,14 +262,13 @@ __device__ __forceinline__ void bf16_gemv_m32_swiglu_impl(
     const __nv_bfloat16* __restrict__ Wg,
     const __nv_bfloat16* __restrict__ Wu,
     __nv_bfloat16* __restrict__ C,
-    int M, int N, int K, int ldc) {
+    int M, int N, int K, int ldc,
+    uint8_t (&sWg)[3][8][B16G_PITCH],
+    uint8_t (&sWu)[3][8][B16G_PITCH]) {
     constexpr int BN = 8;
     constexpr int KK = B16G_KK;
     constexpr int STAGES = 3;
     constexpr int KS = 4 * 16 * KK;
-    constexpr int PITCH = KS * 2 + 16;
-    __shared__ __align__(16) uint8_t sWg[STAGES][BN][PITCH];
-    __shared__ __align__(16) uint8_t sWu[STAGES][BN][PITCH];
 
     const unsigned t = threadIdx.x;
     const unsigned warp = t / 32, lane = t % 32;
@@ -399,14 +399,16 @@ extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32_swiglu_bn8(
     const unsigned char* __restrict__ Wu,
     __nv_bfloat16* __restrict__ C,
     int M, int N, int K, int ldc) {
+    __shared__ __align__(16) uint8_t sWg[3][8][B16G_PITCH];
+    __shared__ __align__(16) uint8_t sWu[3][8][B16G_PITCH];
     atlas_pdl_enter();
     if (M <= 16) {
         bf16_gemv_m32_swiglu_impl<1>(
             A, reinterpret_cast<const __nv_bfloat16*>(Wg),
-            reinterpret_cast<const __nv_bfloat16*>(Wu), C, M, N, K, ldc);
+            reinterpret_cast<const __nv_bfloat16*>(Wu), C, M, N, K, ldc, sWg, sWu);
     } else {
         bf16_gemv_m32_swiglu_impl<2>(
             A, reinterpret_cast<const __nv_bfloat16*>(Wg),
-            reinterpret_cast<const __nv_bfloat16*>(Wu), C, M, N, K, ldc);
+            reinterpret_cast<const __nv_bfloat16*>(Wu), C, M, N, K, ldc, sWg, sWu);
     }
 }
