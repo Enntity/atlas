@@ -481,6 +481,24 @@ impl MoeLayer {
             && self.moe_w8a8_grouped_gemm_k.0 != 0
             && self.per_token_group_quant_fp8_k.0 != 0;
         let buf_sizes = ctx.buffers.sizes();
+        let fused_gu_k = if force_w8a8
+            && max_m_tiles > 0
+            && self.moe_build_tile_worklist_k.0 != 0
+            && self.lora.is_none()
+            && !self.gelu_activation
+            && ctx.config.ep_world_size == 1
+            && inter.is_multiple_of(128)
+            && h.is_multiple_of(128)
+        {
+            crate::layers::try_shipped_kernel(
+                ctx.gpu,
+                "qwen4_moe_w8a8_sm120",
+                "qwen4_moe_w8a8_gate_up_silu_fp8_sm120",
+            )
+        } else {
+            KernelHandle(0)
+        };
+        let mut fused_down_in: Option<(DevicePtr, DevicePtr, bool)> = None;
 
         if force_w8a8 && max_m_tiles > 0 {
             // Quant input [num_tokens, h] → input_fp8 + input_a_scale ONCE,
@@ -508,7 +526,77 @@ impl MoeLayer {
                 h,
                 stream,
             )?;
-            if self.moe_w8a8_grouped_gemm_pm4_k.0 != 0 && self.moe_build_tile_worklist_k.0 != 0 {
+            if fused_gu_k.0 != 0 {
+                const FGU_M_TILE: u32 = 64;
+                const FGU_N_TILE: u32 = 128;
+                let n_tiles_gu = inter / FGU_N_TILE;
+                let wl_cap_items =
+                    (te.div_ceil(FGU_M_TILE as usize) + ne + 1) * n_tiles_gu as usize;
+                let wl_bytes = wl_cap_items * 2 * 4;
+                let tt_off = wl_bytes.div_ceil(256) * 256;
+                let use_arena_wl = tt_off + 16 <= buf_sizes.moe_router_in_f32
+                    && !ctx.buffers.moe_router_in_f32().is_null();
+                let (wl_gu, tt_gu) = if use_arena_wl {
+                    let base = ctx.buffers.moe_router_in_f32();
+                    (base, base.offset(tt_off))
+                } else {
+                    (ctx.gpu.alloc(wl_bytes)?, ctx.gpu.alloc(4)?)
+                };
+                let d_fp8_bytes = te * inter as usize;
+                let d_scale_bytes = te * (inter as usize / 128) * 4;
+                let d_scale_off = d_fp8_bytes.div_ceil(256) * 256;
+                let use_arena_down = d_scale_off + d_scale_bytes <= buf_sizes.ssm_deinterleaved
+                    && !ctx.buffers.ssm_deinterleaved().is_null();
+                let (down_in_fp8, down_in_scale) = if use_arena_down {
+                    let base = ctx.buffers.ssm_deinterleaved();
+                    (base, base.offset(d_scale_off))
+                } else {
+                    (ctx.gpu.alloc(d_fp8_bytes)?, ctx.gpu.alloc(d_scale_bytes)?)
+                };
+                ops::moe_build_tile_worklist(
+                    ctx.gpu,
+                    self.moe_build_tile_worklist_k,
+                    expert_offsets,
+                    gp.weight_ptrs,
+                    wl_gu,
+                    tt_gu,
+                    num_experts,
+                    n_tiles_gu,
+                    FGU_M_TILE,
+                    stream,
+                )?;
+                mprof!("tile_worklist");
+                ops::moe_w8a8_gate_up_silu_fp8(
+                    ctx.gpu,
+                    fused_gu_k,
+                    input_fp8,
+                    input_a_scale,
+                    gp.weight_ptrs,
+                    gp.scale_ptrs,
+                    up.weight_ptrs,
+                    up.scale_ptrs,
+                    down_in_fp8,
+                    down_in_scale,
+                    expert_offsets,
+                    sorted_token_ids,
+                    num_experts,
+                    inter,
+                    h,
+                    wl_gu,
+                    tt_gu,
+                    wl_cap_items as u32,
+                    stream,
+                )?;
+                mprof!("fused_gate_up_silu_w8a8");
+                if !use_arena_wl || !use_arena_a {
+                    ctx.gpu.synchronize(stream)?;
+                }
+                if !use_arena_wl {
+                    ctx.gpu.free(wl_gu)?;
+                    ctx.gpu.free(tt_gu)?;
+                }
+                fused_down_in = Some((down_in_fp8, down_in_scale, use_arena_down));
+            } else if self.moe_w8a8_grouped_gemm_pm4_k.0 != 0 && self.moe_build_tile_worklist_k.0 != 0 {
                 // PM4-geometry W8A8 over the compacted work-list. Build the
                 // work-list ONCE (gate and up share expert_offsets / N=inter),
                 // reusing `moe_router_in_f32` as arena scratch (router_in is
@@ -717,62 +805,67 @@ impl MoeLayer {
         // 6. Activation+mul + down GEMM
         let expert_down_out = ctx.buffers.expert_down_out();
         if force_w8a8 && max_m_tiles > 0 {
-            // Quant the permuted post-silu intermediate. Length is
-            // total_expanded, K is `inter` (down_proj input dim). Prefer
-            // `ssm_deinterleaved` as arena scratch (dead once shared_expert
-            // finished at the top of this function).
-            let m: usize = total_expanded as usize;
-            let a_fp8_bytes: usize = m * inter as usize;
-            let a_scale_bytes: usize = m * (inter as usize / 128) * 4;
-            let scale_off = a_fp8_bytes.div_ceil(256) * 256;
-            let use_arena_down = scale_off + a_scale_bytes <= buf_sizes.ssm_deinterleaved
-                && !ctx.buffers.ssm_deinterleaved().is_null();
-            let (down_in_fp8, down_in_scale) = if use_arena_down {
-                let base = ctx.buffers.ssm_deinterleaved();
-                (base, base.offset(scale_off))
+            let (down_in_fp8, down_in_scale, use_arena_down) = if let Some(fused) = fused_down_in {
+                fused
             } else {
-                (ctx.gpu.alloc(a_fp8_bytes)?, ctx.gpu.alloc(a_scale_bytes)?)
-            };
-            if self.fused_silu_quant_ok(inter) {
-                let lora_bf16_out = if self.lora.is_some() {
-                    expert_gate_out
+                // Quant the permuted post-silu intermediate. Length is
+                // total_expanded, K is `inter` (down_proj input dim). Prefer
+                // `ssm_deinterleaved` as arena scratch (dead once shared_expert
+                // finished at the top of this function).
+                let m: usize = total_expanded as usize;
+                let a_fp8_bytes: usize = m * inter as usize;
+                let a_scale_bytes: usize = m * (inter as usize / 128) * 4;
+                let scale_off = a_fp8_bytes.div_ceil(256) * 256;
+                let use_arena_down = scale_off + a_scale_bytes <= buf_sizes.ssm_deinterleaved
+                    && !ctx.buffers.ssm_deinterleaved().is_null();
+                let (down_in_fp8, down_in_scale) = if use_arena_down {
+                    let base = ctx.buffers.ssm_deinterleaved();
+                    (base, base.offset(scale_off))
                 } else {
-                    spark_runtime::gpu::DevicePtr::NULL
+                    (ctx.gpu.alloc(a_fp8_bytes)?, ctx.gpu.alloc(a_scale_bytes)?)
                 };
-                ops::silu_mul_quant_fp8(
-                    ctx.gpu,
-                    self.silu_mul_quant_fp8_k,
-                    expert_gate_out,
-                    expert_up_out,
-                    down_in_fp8,
-                    down_in_scale,
-                    lora_bf16_out,
-                    m as u32,
-                    inter,
-                    stream,
-                )?;
-            } else {
-                ops::silu_mul(
-                    ctx.gpu,
-                    self.moe_act_mul,
-                    expert_gate_out,
-                    expert_up_out,
-                    expert_gate_out,
-                    total_expanded * inter,
-                    stream,
-                )?;
-                ops::per_token_group_quant_fp8(
-                    ctx.gpu,
-                    self.per_token_group_quant_fp8_k,
-                    expert_gate_out,
-                    down_in_fp8,
-                    down_in_scale,
-                    m as u32,
-                    inter,
-                    stream,
-                )?;
-            }
-            mprof!("silu_mul_quant");
+                if self.fused_silu_quant_ok(inter) {
+                    let lora_bf16_out = if self.lora.is_some() {
+                        expert_gate_out
+                    } else {
+                        spark_runtime::gpu::DevicePtr::NULL
+                    };
+                    ops::silu_mul_quant_fp8(
+                        ctx.gpu,
+                        self.silu_mul_quant_fp8_k,
+                        expert_gate_out,
+                        expert_up_out,
+                        down_in_fp8,
+                        down_in_scale,
+                        lora_bf16_out,
+                        m as u32,
+                        inter,
+                        stream,
+                    )?;
+                } else {
+                    ops::silu_mul(
+                        ctx.gpu,
+                        self.moe_act_mul,
+                        expert_gate_out,
+                        expert_up_out,
+                        expert_gate_out,
+                        total_expanded * inter,
+                        stream,
+                    )?;
+                    ops::per_token_group_quant_fp8(
+                        ctx.gpu,
+                        self.per_token_group_quant_fp8_k,
+                        expert_gate_out,
+                        down_in_fp8,
+                        down_in_scale,
+                        m as u32,
+                        inter,
+                        stream,
+                    )?;
+                }
+                mprof!("silu_mul_quant");
+                (down_in_fp8, down_in_scale, use_arena_down)
+            };
             if self.moe_w8a8_grouped_gemm_pm4_k.0 != 0 && self.moe_build_tile_worklist_k.0 != 0 {
                 let n_tiles_dn = h.div_ceil(PM4_N_TILE);
                 let wl_cap_items =

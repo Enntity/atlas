@@ -102,6 +102,7 @@ pub(super) struct LmHead1BitKernels {
     pub(super) tc_top32_m8: KernelHandle,
     pub(super) tc_top32_m16: KernelHandle,
     pub(super) tc_top32_m24: KernelHandle,
+    pub(super) tc_top32_m32: KernelHandle,
     pub(super) merge_top128: KernelHandle,
     pub(super) bf16_refine: KernelHandle,
     pub(super) argmax_top128: KernelHandle,
@@ -176,8 +177,10 @@ fn launch_pass1_and_refine(
             st.kernels.tc_top32_m8
         } else if mc <= 16 {
             st.kernels.tc_top32_m16
-        } else {
+        } else if mc <= 24 {
             st.kernels.tc_top32_m24
+        } else {
+            st.kernels.tc_top32_m32
         };
         let xh_ptr = x_had_h2.offset(m0 * (st.hidden / 2) * 4);
         let xs_ptr = x_sc.offset(m0 * 4);
@@ -201,12 +204,12 @@ fn launch_pass1_and_refine(
             .launch(stream)
     };
 
-    if rows <= 24 {
+    if rows <= 32 {
         launch_strip(0, rows)?;
     } else {
         let mut m0 = 0usize;
         while m0 < rows {
-            let mc = (rows - m0).min(24);
+            let mc = (rows - m0).min(32);
             launch_strip(m0, mc)?;
             m0 += mc;
         }

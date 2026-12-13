@@ -724,6 +724,54 @@ pub fn moe_w8a8_grouped_gemm_pm4(
         .launch(stream)
 }
 
+/// Fused W8A8 Gate + Up + SiLU*mul + per-128-group FP8 quant grouped GEMM
+/// (`qwen4_moe_w8a8_gate_up_silu_fp8_sm120`), producing `down_in_fp8` and
+/// `down_in_scale` directly without materializing BF16 gate/up intermediates.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_w8a8_gate_up_silu_fp8(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    a_fp8: DevicePtr,
+    a_scale: DevicePtr,
+    bg_weight_ptrs: DevicePtr,
+    bg_scale_ptrs: DevicePtr,
+    bu_weight_ptrs: DevicePtr,
+    bu_scale_ptrs: DevicePtr,
+    out_fp8: DevicePtr,
+    out_scale: DevicePtr,
+    expert_offsets: DevicePtr,
+    sorted_token_ids: DevicePtr,
+    num_experts: u32,
+    n: u32,
+    k: u32,
+    worklist: DevicePtr,
+    total_tiles: DevicePtr,
+    max_tiles: u32,
+    stream: u64,
+) -> Result<()> {
+    const MAX_GRID_CTAS: u32 = 16384;
+    let grid_ctas = max_tiles.clamp(1, MAX_GRID_CTAS);
+    KernelLaunch::new(gpu, kernel)
+        .grid([grid_ctas, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(a_fp8)
+        .arg_ptr(a_scale)
+        .arg_ptr(bg_weight_ptrs)
+        .arg_ptr(bg_scale_ptrs)
+        .arg_ptr(bu_weight_ptrs)
+        .arg_ptr(bu_scale_ptrs)
+        .arg_ptr(out_fp8)
+        .arg_ptr(out_scale)
+        .arg_ptr(expert_offsets)
+        .arg_ptr(sorted_token_ids)
+        .arg_u32(num_experts)
+        .arg_u32(n)
+        .arg_u32(k)
+        .arg_ptr(worklist)
+        .arg_ptr(total_tiles)
+        .launch(stream)
+}
+
 /// BF16 grouped GEMM for sorted MoE prefill (FP8-dequant-on-load path).
 ///
 /// BF16 activations × BF16 expert weights via pointer table. No scale.

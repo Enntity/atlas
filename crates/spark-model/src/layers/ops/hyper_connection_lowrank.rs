@@ -127,7 +127,9 @@ pub fn hc_pre_lowrank(
         return Ok(());
     }
     // ATLAS_QWEN4EXP_PREFILL_ROWINV: the prefill formulation at every width.
-    let split = num_tokens <= HC_DECODE_MAX_T && !super::qwen4exp_rowinv::active();
+    let split = num_tokens <= HC_DECODE_MAX_T
+        && !super::qwen4exp_rowinv::active()
+        && !super::qwen4exp_prefill_hc::bf16_hw_active();
     if split && !scratch.is_null() {
         return hc_pre_split(
             gpu,
@@ -224,7 +226,9 @@ pub fn hc_head_lowrank(
         return Ok(());
     }
     // ATLAS_QWEN4EXP_PREFILL_ROWINV: the prefill formulation at every width.
-    let split = num_tokens <= HC_DECODE_MAX_T && !super::qwen4exp_rowinv::active();
+    let split = num_tokens <= HC_DECODE_MAX_T
+        && !super::qwen4exp_rowinv::active()
+        && !super::qwen4exp_prefill_hc::bf16_hw_active();
     if split && !scratch.is_null() {
         return hc_pre_split(
             gpu,
@@ -299,19 +303,23 @@ pub fn hc_post_lowrank(
     stream: u64,
 ) -> Result<()> {
     // SP-scoped BF16 mHC prefill highway (`ATLAS_QWEN4EXP_PREFILL_HC_BF16=1`).
-    if super::qwen4exp_prefill_hc::bf16_hw_active() && hidden_size == 2560 && hc_mult == 4 {
-        let k_hw = crate::layers::try_shipped_kernel(
-            gpu,
-            "hc_post_stage_inject",
-            "hc_post_bf16_hw_h2560",
-        );
+    if super::qwen4exp_prefill_hc::bf16_hw_active()
+        && (hidden_size == 2048 || hidden_size == 2560)
+        && hc_mult == 4
+    {
+        let (k_name, block_threads) = if hidden_size == 2048 {
+            ("hc_post_bf16_hw_h2048", 256u32)
+        } else {
+            ("hc_post_bf16_hw_h2560", 320u32)
+        };
+        let k_hw = crate::layers::try_shipped_kernel(gpu, "hc_post_stage_inject", k_name);
         anyhow::ensure!(
             k_hw.0 != 0,
-            "ATLAS_QWEN4EXP_PREFILL_HC_BF16: hc_post_bf16_hw_h2560 missing"
+            "ATLAS_QWEN4EXP_PREFILL_HC_BF16: {k_name} missing"
         );
         return KernelLaunch::new(gpu, k_hw)
             .grid([num_tokens, 1, 1])
-            .block([320, 1, 1])
+            .block([block_threads, 1, 1])
             .arg_ptr(block_out)
             .arg_ptr(residual)
             .arg_ptr(inj)

@@ -36,6 +36,15 @@ impl TransformerModel {
             if dstate.max_ctx_len == 0 {
                 return Ok(());
             }
+            // Exact-direct Marconi hits skip the layer loop, so no DFlash
+            // captures ran and `ctx_hidden_acc` was never allocated. Keep the
+            // accumulator empty rather than sliding a NULL device pointer.
+            if dstate.ctx_hidden_acc.is_null() || dstate.ctx_acc_rows == 0 {
+                dstate.ctx_len = 0;
+                dstate.ctx_positions.clear();
+                dstate.ctx_committed = 0;
+                return Ok(());
+            }
             dstate.first_append_at = Some(seq.seq_len);
             let chunk_end = chunk_start + proc_count;
             // Pure/idempotent: rows [0..base) are the adopted carry (their
@@ -61,20 +70,25 @@ impl TransformerModel {
                 // ctx_acc_rows (== max_ctx_len) and an all-cached-chunks
                 // turn can push formula ctx_len one row past it.
                 let phys = dstate.ctx_len.min(dstate.ctx_acc_rows);
-                let drop_n = phys - keep;
-                let slot = dstate.ctx_slot_bytes;
-                let src = dstate.ctx_hidden_acc.offset(drop_n * slot);
-                let stream = self.gpu.default_stream();
-                self.gpu
-                    .copy_d2d_async(src, dstate.ctx_hidden_acc, keep * slot, stream)?;
-                let pos_drop = drop_n.min(dstate.ctx_positions.len());
-                dstate.ctx_positions.drain(..pos_drop);
-                dstate.ctx_len = keep;
-                dstate.ctx_committed = 0;
-                tracing::info!(
-                    "DFlash ctx prefill watermark: slid ctx window \
-                     (dropped {drop_n} oldest, keep {keep})",
-                );
+                if phys > keep {
+                    let drop_n = phys - keep;
+                    let slot = dstate.ctx_slot_bytes;
+                    let src = dstate.ctx_hidden_acc.offset(drop_n * slot);
+                    let stream = self.gpu.default_stream();
+                    self.gpu
+                        .copy_d2d_async(src, dstate.ctx_hidden_acc, keep * slot, stream)?;
+                    let pos_drop = drop_n.min(dstate.ctx_positions.len());
+                    dstate.ctx_positions.drain(..pos_drop);
+                    dstate.ctx_len = keep;
+                    dstate.ctx_committed = 0;
+                    tracing::info!(
+                        "DFlash ctx prefill watermark: slid ctx window \
+                         (dropped {drop_n} oldest, keep {keep})",
+                    );
+                } else {
+                    dstate.ctx_len = phys;
+                    dstate.ctx_positions.truncate(phys);
+                }
             }
         }
         Ok(())

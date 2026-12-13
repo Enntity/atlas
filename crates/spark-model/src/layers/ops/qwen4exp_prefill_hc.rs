@@ -114,7 +114,7 @@ pub fn prefill_mx_requested() -> bool {
 pub(super) fn uses_prefill_mx(w: &HcLowRank, hidden: u32, hc_mult: u32) -> bool {
     let hw_ok = match hidden {
         2560 => bf16_hw_active() && bf16_hw_requested(),
-        2048 => !bf16_hw_active(),
+        2048 => true,
         _ => false,
     };
     hw_ok && prefill_mx_requested() && hc_mult == 4 && w.rank.is_multiple_of(64) && w.prefill_mx.is_some()
@@ -341,7 +341,7 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
         && !c.w.inject_w.is_null();
     // 1. normed (and, folded, the previous sublayer's post into the highway,
     //    plus fused inject_w dot product into io.inj when available).
-    let bf16_hw = bf16_hw_active() && c.hidden == 2560 && c.hc_mult == 4;
+    let bf16_hw = bf16_hw_active() && (c.hidden == 2048 || c.hidden == 2560) && c.hc_mult == 4;
     let fused_inject = if bf16_hw {
         io.fold.is_some() && c.inject && k.up_mix.is_some() && !c.w.inject_w.is_null()
     } else {
@@ -349,18 +349,19 @@ fn slab_fast(c: &HcPrefillCall, k: &HcFastKernels, io: &HcSlabIo, stream: u64) -
     };
     match io.fold {
         Some(f) if bf16_hw => {
-            let k_hw = crate::layers::try_shipped_kernel(
-                gpu,
-                "hc_post_stage_inject",
-                "hc_post_stage_inject_bf16_hw_h2560",
-            );
+            let (k_name, block_threads) = if c.hidden == 2048 {
+                ("hc_post_stage_inject_bf16_hw_h2048", 256u32)
+            } else {
+                ("hc_post_stage_inject_bf16_hw_h2560", 320u32)
+            };
+            let k_hw = crate::layers::try_shipped_kernel(gpu, "hc_post_stage_inject", k_name);
             anyhow::ensure!(
                 k_hw.0 != 0,
-                "ATLAS_QWEN4EXP_PREFILL_HC_BF16: hc_post_stage_inject_bf16_hw_h2560 missing"
+                "ATLAS_QWEN4EXP_PREFILL_HC_BF16: {k_name} missing"
             );
             KernelLaunch::new(gpu, k_hw)
                 .grid([ts, 1, 1])
-                .block([320, 1, 1])
+                .block([block_threads, 1, 1])
                 .arg_ptr(f.block_out)
                 .arg_ptr(io.streams)
                 .arg_ptr(f.inj)
@@ -472,11 +473,19 @@ fn slab_fast_mx(c: &HcPrefillCall, io: &HcSlabIo, stream: u64) -> Result<()> {
         DevicePtr::NULL
     };
     let (post_name, pre_name, block_threads) = if c.hidden == 2048 {
-        (
-            "hc_post_stage_inject_f32_h2048_mx",
-            "hc_pre_stage_f32_h2048_mx",
-            256u32,
-        )
+        if bf16_hw_active() {
+            (
+                "hc_post_stage_inject_bf16_hw_h2048_mx",
+                "hc_pre_stage_bf16_hw_h2048_mx",
+                256u32,
+            )
+        } else {
+            (
+                "hc_post_stage_inject_f32_h2048_mx",
+                "hc_pre_stage_f32_h2048_mx",
+                256u32,
+            )
+        }
     } else {
         (
             "hc_post_stage_inject_bf16_hw_h2560_mx",

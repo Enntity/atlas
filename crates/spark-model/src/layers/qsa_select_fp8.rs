@@ -17,6 +17,7 @@ pub(super) struct QsaFp8Shadow {
     k_scale: DevicePtr,
     v_scale: DevicePtr,
     k_attn: KernelHandle,
+    k_attn_q2: KernelHandle,
     nkv: u32,
     n_blocks: u32,
 }
@@ -69,6 +70,11 @@ impl QsaFp8Shadow {
         };
         let k_conv = crate::layers::try_kernel(gpu, "qsa_attn_fp8", conv_name);
         let k_attn = crate::layers::try_kernel(gpu, "qsa_attn_fp8", attn_name);
+        let k_attn_q2 = if nkv > 1 && (nq / nkv) <= 8 {
+            crate::layers::try_kernel(gpu, "qsa_attn_fp8", "qsa_prefill_attn_fp8_nkv_q2")
+        } else {
+            KernelHandle(0)
+        };
         if k_conv.0 == 0 || k_attn.0 == 0 {
             return Ok(None);
         }
@@ -108,6 +114,7 @@ impl QsaFp8Shadow {
             k_scale,
             v_scale,
             k_attn,
+            k_attn_q2,
             nkv,
             n_blocks: n_blocks as u32,
         }))
@@ -129,6 +136,26 @@ impl QsaFp8Shadow {
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
+        }
+        if self.k_attn_q2.0 != 0 && self.nkv > 1 && rows >= 2 && (nq / self.nkv) <= 8 {
+            return KernelLaunch::new(gpu, self.k_attn_q2)
+                .grid([rows.div_ceil(2), self.nkv, 1])
+                .block([128, 1, 1])
+                .arg_ptr(q)
+                .arg_ptr(self.k_fp8)
+                .arg_ptr(self.v_fp8)
+                .arg_ptr(self.k_scale)
+                .arg_ptr(self.v_scale)
+                .arg_ptr(lists)
+                .arg_ptr(attn_out)
+                .arg_u32(first_pos)
+                .arg_u32(topk)
+                .arg_u32(nq)
+                .arg_f32(inv_sqrt_d)
+                .arg_u32(self.nkv)
+                .arg_u32(self.n_blocks)
+                .arg_u32(rows)
+                .launch(stream);
         }
         let mut launch = KernelLaunch::new(gpu, self.k_attn)
             .grid([rows, self.nkv, 1])

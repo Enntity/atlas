@@ -187,6 +187,7 @@ pub(crate) fn ensure_ready(
         tc_top32_m8: req("qwen4_lm_head_1bit_tc_top32_m8")?,
         tc_top32_m16: req("qwen4_lm_head_1bit_tc_top32_m16")?,
         tc_top32_m24: req("qwen4_lm_head_1bit_tc_top32_m24")?,
+        tc_top32_m32: req("qwen4_lm_head_1bit_tc_top32_m32")?,
         merge_top128: req("qwen4_lm_head_merge_top128_k")?,
         bf16_refine: req("qwen4_lm_head_bf16_refine_k")?,
         argmax_top128: req("qwen4_lm_head_argmax_top128_k")?,

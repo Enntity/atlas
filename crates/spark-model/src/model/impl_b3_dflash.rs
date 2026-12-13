@@ -57,14 +57,19 @@ impl TransformerModel {
         let h = self.config.hidden_size;
         let hc = self.config.hc_mult;
         let tmp = arena.norm_output();
-        let hc_rows = if rows <= 128 {
+        let hw_elem = if crate::layers::ops::qwen4exp_prefill_hc::bf16_hw_active() {
+            2
+        } else {
+            4
+        };
+        let hc_rows = if rows <= 128 && hw_elem == 4 {
             self.levers.qwen4exp_hc_rows()
         } else {
             0
         };
         let ran = next_layer.hc_attn_pre_readout(
             self.gpu.as_ref(),
-            arena.hc_streams().offset(row0 * hc * h * 4),
+            arena.hc_streams().offset(row0 * hc * h * hw_elem),
             tmp,
             arena.hc_post(),
             arena.hc_comb(),
@@ -171,19 +176,29 @@ impl TransformerModel {
                     stream,
                 );
             }
-            let elem_bytes = crate::layers::ops::hc_elem_bytes(&self.config.model_type);
-            if elem_bytes == 4
-                && let Some((block_out, _)) =
-                    crate::layers::ops::qwen4exp_prefill_seam::peek_pending()
+            let bf16_hw = crate::layers::ops::qwen4exp_prefill_hc::bf16_hw_active();
+            let elem_bytes = if bf16_hw {
+                2
+            } else {
+                crate::layers::ops::hc_elem_bytes(&self.config.model_type)
+            };
+            if let Some((block_out, _)) =
+                crate::layers::ops::qwen4exp_prefill_seam::peek_pending()
+                && (bf16_hw || elem_bytes == 4)
             {
+                let k_name = if bf16_hw {
+                    "hc_contract_strided_pending_bf16_hw"
+                } else {
+                    "hc_contract_strided_pending"
+                };
                 let pending_k = crate::layers::try_shipped_kernel(
                     self.gpu.as_ref(),
                     "hc_post_stage_inject",
-                    "hc_contract_strided_pending",
+                    k_name,
                 );
                 anyhow::ensure!(
                     pending_k.0 != 0,
-                    "DFlash mHC pending-post capture kernel unavailable"
+                    "DFlash mHC pending-post capture kernel {k_name} unavailable"
                 );
                 anyhow::ensure!(
                     dst_stride.is_multiple_of(2),
@@ -192,9 +207,30 @@ impl TransformerModel {
                 return spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), pending_k)
                     .grid([rows as u32, 1, 1])
                     .block([256, 1, 1])
-                    .arg_ptr(arena.hc_streams().offset(row0 * hc * h * 4))
+                    .arg_ptr(arena.hc_streams().offset(row0 * hc * h * elem_bytes))
                     .arg_ptr(block_out.offset(row0 * h * 2))
                     .arg_ptr(arena.hc_post().offset(row0 * hc * 4))
+                    .arg_ptr(dst)
+                    .arg_u32(h as u32)
+                    .arg_u32(hc as u32)
+                    .arg_u32((dst_stride / 2) as u32)
+                    .launch(stream);
+            }
+            if bf16_hw {
+                let k = crate::layers::try_shipped_kernel(
+                    self.gpu.as_ref(),
+                    "hc_post_stage_inject",
+                    "hc_contract_strided_bf16_hw",
+                );
+                anyhow::ensure!(k.0 != 0, "DFlash mHC BF16 highway capture kernel unavailable");
+                anyhow::ensure!(
+                    dst_stride.is_multiple_of(2),
+                    "DFlash capture stride must be BF16-aligned"
+                );
+                return spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), k)
+                    .grid([rows as u32, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(arena.hc_streams().offset(row0 * hc * h * 2))
                     .arg_ptr(dst)
                     .arg_u32(h as u32)
                     .arg_u32(hc as u32)

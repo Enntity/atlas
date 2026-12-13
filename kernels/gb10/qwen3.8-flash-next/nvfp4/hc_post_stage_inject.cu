@@ -1080,3 +1080,546 @@ extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_f32_h2
         }
     }
 }
+
+// ── BF16-highway kernels for H=2048, hc=4 (Qwen4-35B-A3B TP=1 prefill) ──
+
+extern "C" __global__ void hc_contract_strided_bf16_hw(
+    const __nv_bfloat16* __restrict__ streams,
+    __nv_bfloat16* __restrict__ out,
+    const unsigned int hidden_size,
+    const unsigned int hc_mult,
+    const unsigned int out_stride
+) {
+    const unsigned int t = blockIdx.x;
+    const __nv_bfloat16* row = streams + (size_t)t * hc_mult * hidden_size;
+    __nv_bfloat16* dst = out + (size_t)t * out_stride;
+    const float inv_hc = 1.0f / (float)hc_mult;
+    for (unsigned int d = threadIdx.x; d < hidden_size; d += blockDim.x) {
+        float sum = 0.0f;
+        const __nv_bfloat16* x = row + d;
+        for (unsigned int i = 0; i < hc_mult; ++i) {
+            sum += __bfloat162float(x[(size_t)i * hidden_size]);
+        }
+        dst[d] = __float2bfloat16(sum * inv_hc);
+    }
+}
+
+extern "C" __global__ void hc_contract_strided_pending_bf16_hw(
+    const __nv_bfloat16* __restrict__ streams,
+    const __nv_bfloat16* __restrict__ block_out,
+    const float* __restrict__ post,
+    __nv_bfloat16* __restrict__ out,
+    const unsigned int hidden_size,
+    const unsigned int hc_mult,
+    const unsigned int out_stride
+) {
+    const unsigned int t = blockIdx.x;
+    const __nv_bfloat16* row = streams + (size_t)t * hc_mult * hidden_size;
+    const __nv_bfloat16* blk = block_out + (size_t)t * hidden_size;
+    const float* p = post + (size_t)t * hc_mult;
+    __nv_bfloat16* dst = out + (size_t)t * out_stride;
+    const float inv_hc = 1.0f / (float)hc_mult;
+    for (unsigned int d = threadIdx.x; d < hidden_size; d += blockDim.x) {
+        const float b = __bfloat162float(blk[d]);
+        float sum = 0.0f;
+        const __nv_bfloat16* x = row + d;
+        for (unsigned int i = 0; i < hc_mult; ++i) {
+            sum += __bfloat162float(x[(size_t)i * hidden_size]) + p[i] * b;
+        }
+        dst[d] = __float2bfloat16(sum * inv_hc);
+    }
+}
+
+// Grid: (T, 1, 1), Block: (256, 1, 1) -> 8 BF16s (1 uint4) per thread per stream.
+extern "C" __global__ void __launch_bounds__(256, 4) hc_post_bf16_hw_h2048(
+    const __nv_bfloat16* __restrict__ block_out, // [T, 2048] BF16
+    const __nv_bfloat16* __restrict__ residual,  // [T, 4, 2048] BF16
+    const float* __restrict__ inj,               // [T, 4] FP32
+    __nv_bfloat16* __restrict__ out,             // [T, 4, 2048] BF16 (may alias residual)
+    const unsigned int hidden_size,
+    const unsigned int hc
+) {
+    if (hidden_size != 2048u || hc != 4u) return;
+    const unsigned int t = blockIdx.x;
+    const unsigned int d8 = threadIdx.x * 8u;
+    const float4 w4 = *reinterpret_cast<const float4*>(inj + (size_t)t * 4u);
+    const float wv[4] = {w4.x, w4.y, w4.z, w4.w};
+
+    const uint4 xbu = *reinterpret_cast<const uint4*>(block_out + (size_t)t * 2048u + d8);
+    const unsigned int xbw[4] = {xbu.x, xbu.y, xbu.z, xbu.w};
+    float2 xf[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        xf[p] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xbw[p]));
+    }
+    const __nv_bfloat16* rbase = residual + (size_t)t * 8192u + d8;
+    __nv_bfloat16* obase = out + (size_t)t * 8192u + d8;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        uint4 sv;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(sv.x), "=r"(sv.y), "=r"(sv.z), "=r"(sv.w)
+                     : "l"(rbase + (size_t)s * 2048u));
+        const unsigned int sw[4] = {sv.x, sv.y, sv.z, sv.w};
+        unsigned int ow[4];
+        const float ws = wv[s];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sw[p]));
+            const __nv_bfloat162 b = __floats2bfloat162_rn(f.x + xf[p].x * ws, f.y + xf[p].y * ws);
+            ow[p] = *reinterpret_cast<const unsigned int*>(&b);
+        }
+        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(obase + (size_t)s * 2048u), "r"(ow[0]), "r"(ow[1]), "r"(ow[2]), "r"(ow[3]));
+    }
+}
+
+// Grid: (T, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 4) hc_pre_stage_bf16_hw_h2048(
+    const __nv_bfloat16* __restrict__ streams,   // [T, 4, 2048] BF16
+    const float* __restrict__ hc_norm_w,         // [8192] FP32
+    __nv_bfloat16* __restrict__ normed_out,      // [T, 8192] BF16
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    if (hidden_size != 2048u || hc != 4u) return;
+    const unsigned int t = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5;
+    const unsigned int d8 = tid * 8u;
+
+    const __nv_bfloat16* x = streams + (size_t)t * 8192u;
+    __nv_bfloat16* out = normed_out + (size_t)t * 8192u;
+
+    __shared__ float smem_rms[4];
+    __shared__ float smem_red[4][8];
+
+    unsigned int sv_bf[4][4];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        uint4 sv;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(sv.x), "=r"(sv.y), "=r"(sv.z), "=r"(sv.w)
+                     : "l"(x + (size_t)s * 2048u + d8));
+        sv_bf[s][0] = sv.x; sv_bf[s][1] = sv.y; sv_bf[s][2] = sv.z; sv_bf[s][3] = sv.w;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv_bf[s][p]));
+            acc[s] += f.x * f.x + f.y * f.y;
+        }
+    }
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float a = acc[s];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+        if (lane == 0u) smem_red[s][warp] = a;
+    }
+    __syncthreads();
+    if (tid < 4u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (unsigned int w = 0u; w < 8u; ++w) tot += smem_red[tid][w];
+        smem_rms[tid] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const unsigned int i = (unsigned int)s * 2048u + d8;
+        const float rms = smem_rms[s];
+        const float4 nw0 = *reinterpret_cast<const float4*>(hc_norm_w + i);
+        const float4 nw1 = *reinterpret_cast<const float4*>(hc_norm_w + i + 4u);
+        const float nw[8] = {nw0.x, nw0.y, nw0.z, nw0.w, nw1.x, nw1.y, nw1.z, nw1.w};
+        unsigned int ow[4];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv_bf[s][p]));
+            const __nv_bfloat162 o = __floats2bfloat162_rn(
+                f.x * rms * (1.0f + nw[2 * p]), f.y * rms * (1.0f + nw[2 * p + 1]));
+            ow[p] = *reinterpret_cast<const unsigned int*>(&o);
+        }
+        *reinterpret_cast<uint4*>(out + i) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+    }
+}
+
+// Grid: (T, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16_hw_h2048(
+    const __nv_bfloat16* __restrict__ block_out, // [T, 2048] BF16
+    __nv_bfloat16* __restrict__ streams,         // [T, 4, 2048] BF16 (in-place)
+    const float* inj_in,                         // [T, 4] FP32 (may alias inj_out)
+    const float* __restrict__ hc_norm_w,         // [8192] FP32
+    const __nv_bfloat16* __restrict__ inject_w,  // [4, 8192] BF16 or NULL
+    __nv_bfloat16* __restrict__ normed_out,      // [T, 8192] BF16
+    float* inj_out,                              // [T, 4] FP32 (may alias inj_in)
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    if (hidden_size != 2048u || hc != 4u) return;
+    const unsigned int t = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5;
+    const unsigned int d8 = tid * 8u;
+    constexpr unsigned int H = 2048u;
+    constexpr unsigned int HC_DIM = 8192u;
+
+    const __nv_bfloat16* xb = block_out + (size_t)t * H;
+    __nv_bfloat16* x = streams + (size_t)t * HC_DIM;
+    __nv_bfloat16* out = normed_out + (size_t)t * HC_DIM;
+
+    __shared__ float smem_rms[4];
+    __shared__ float smem_red[4][8];
+
+    const float4 w4 = *reinterpret_cast<const float4*>(inj_in + (size_t)t * 4u);
+    const float wv[4] = {w4.x, w4.y, w4.z, w4.w};
+
+    const uint4 xbu = *reinterpret_cast<const uint4*>(xb + d8);
+    const unsigned int xbw[4] = {xbu.x, xbu.y, xbu.z, xbu.w};
+    float2 xf[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        xf[p] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xbw[p]));
+    }
+
+    unsigned int sv_bf[4][4];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        __nv_bfloat16* sp = x + (size_t)s * H + d8;
+        uint4 sv;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(sv.x), "=r"(sv.y), "=r"(sv.z), "=r"(sv.w)
+                     : "l"(sp));
+        const unsigned int sw[4] = {sv.x, sv.y, sv.z, sv.w};
+        const float ws = wv[s];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sw[p]));
+            const __nv_bfloat162 b = __floats2bfloat162_rn(f.x + xf[p].x * ws, f.y + xf[p].y * ws);
+            sv_bf[s][p] = *reinterpret_cast<const unsigned int*>(&b);
+            const float2 rb = __bfloat1622float2(b);
+            acc[s] += rb.x * rb.x + rb.y * rb.y;
+        }
+        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(sp), "r"(sv_bf[s][0]), "r"(sv_bf[s][1]), "r"(sv_bf[s][2]), "r"(sv_bf[s][3]));
+    }
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float a = acc[s];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+        if (lane == 0u) smem_red[s][warp] = a;
+    }
+    __syncthreads();
+    if (tid < 4u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (unsigned int w = 0u; w < 8u; ++w) tot += smem_red[tid][w];
+        smem_rms[tid] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+
+    float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const unsigned int i = (unsigned int)s * H + d8;
+        const float rms = smem_rms[s];
+        const float4 nw0 = *reinterpret_cast<const float4*>(hc_norm_w + i);
+        const float4 nw1 = *reinterpret_cast<const float4*>(hc_norm_w + i + 4u);
+        const float nw[8] = {nw0.x, nw0.y, nw0.z, nw0.w, nw1.x, nw1.y, nw1.z, nw1.w};
+        unsigned int ow[4];
+        float2 nf[4];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv_bf[s][p]));
+            const __nv_bfloat162 o = __floats2bfloat162_rn(
+                f.x * rms * (1.0f + nw[2 * p]), f.y * rms * (1.0f + nw[2 * p + 1]));
+            ow[p] = *reinterpret_cast<const unsigned int*>(&o);
+            nf[p] = __bfloat1622float2(o);
+        }
+        *reinterpret_cast<uint4*>(out + i) = make_uint4(ow[0], ow[1], ow[2], ow[3]);
+
+        if (inject_w != nullptr) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 iw = *reinterpret_cast<const uint4*>(inject_w + (size_t)j * HC_DIM + i);
+                const unsigned int iww[4] = {iw.x, iw.y, iw.z, iw.w};
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float2 iwf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&iww[p]));
+                    inj_acc[j] += nf[p].x * iwf.x + nf[p].y * iwf.y;
+                }
+            }
+        }
+    }
+
+    if (inject_w != nullptr) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float a = inj_acc[j];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+            if (lane == 0u) smem_red[j][warp] = a;
+        }
+        __syncthreads();
+        if (tid < 4u) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (unsigned int w = 0u; w < 8u; ++w) tot += smem_red[tid][w];
+            inj_out[(size_t)t * 4u + tid] = 2.0f * qhpi_sigmoid(tot * 0.25f);
+        }
+    }
+}
+
+// Grid: (T, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 4) hc_pre_stage_bf16_hw_h2048_mx(
+    const __nv_bfloat16* __restrict__ streams,   // [T, 4, 2048] BF16
+    const float* __restrict__ hc_norm_w,         // [8192] FP32
+    const __nv_bfloat16* __restrict__ inject_w,  // [4, 8192] BF16 or NULL
+    unsigned char* __restrict__ normed_q,        // [T, 8192] E4M3
+    unsigned char* __restrict__ normed_sf,       // tiled UE8M0 scales (inner_pad=256)
+    float* inj_out,                              // [T, 4] FP32
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    if (hidden_size != 2048u || hc != 4u) return;
+    const unsigned int t = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5;
+    const unsigned int d8 = tid * 8u;
+    const unsigned int blk_s = tid >> 2;
+    const bool write_sf = (tid & 3u) == 0u;
+    constexpr unsigned int H = 2048u;
+    constexpr unsigned int HC_DIM = 8192u;
+
+    const __nv_bfloat16* x = streams + (size_t)t * HC_DIM;
+    unsigned char* qout = normed_q + (size_t)t * HC_DIM;
+
+    __shared__ float smem_rms[4];
+    __shared__ float smem_red[4][8];
+
+    unsigned int sv_bf[4][4];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        uint4 sv;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(sv.x), "=r"(sv.y), "=r"(sv.z), "=r"(sv.w)
+                     : "l"(x + (size_t)s * H + d8));
+        sv_bf[s][0] = sv.x; sv_bf[s][1] = sv.y; sv_bf[s][2] = sv.z; sv_bf[s][3] = sv.w;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv_bf[s][p]));
+            acc[s] += f.x * f.x + f.y * f.y;
+        }
+    }
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float a = acc[s];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+        if (lane == 0u) smem_red[s][warp] = a;
+    }
+    __syncthreads();
+    if (tid < 4u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (unsigned int w = 0u; w < 8u; ++w) tot += smem_red[tid][w];
+        smem_rms[tid] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+
+    float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const unsigned int i = (unsigned int)s * H + d8;
+        const float rms = smem_rms[s];
+        const float4 nw0 = *reinterpret_cast<const float4*>(hc_norm_w + i);
+        const float4 nw1 = *reinterpret_cast<const float4*>(hc_norm_w + i + 4u);
+        const float nw[8] = {nw0.x, nw0.y, nw0.z, nw0.w, nw1.x, nw1.y, nw1.z, nw1.w};
+        float v[8];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv_bf[s][p]));
+            v[2 * p] = f.x * rms * (1.0f + nw[2 * p]);
+            v[2 * p + 1] = f.y * rms * (1.0f + nw[2 * p + 1]);
+        }
+        uint2 packed;
+        const unsigned char e8m0 = mx_quant8_quad(v, packed);
+        *reinterpret_cast<uint2*>(qout + i) = packed;
+        if (write_sf) {
+            normed_sf[mx_sf_offset(t, (unsigned int)s * 64u + blk_s, 256u)] = e8m0;
+        }
+        if (inject_w != nullptr) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 iw = *reinterpret_cast<const uint4*>(inject_w + (size_t)j * HC_DIM + i);
+                const unsigned int iww[4] = {iw.x, iw.y, iw.z, iw.w};
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float2 iwf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&iww[p]));
+                    inj_acc[j] += v[2 * p] * iwf.x + v[2 * p + 1] * iwf.y;
+                }
+            }
+        }
+    }
+    if (inject_w != nullptr) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float a = inj_acc[j];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+            if (lane == 0u) smem_red[j][warp] = a;
+        }
+        __syncthreads();
+        if (tid < 4u) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (unsigned int w = 0u; w < 8u; ++w) tot += smem_red[tid][w];
+            inj_out[(size_t)t * 4u + tid] = 2.0f * qhpi_sigmoid(tot * 0.25f);
+        }
+    }
+}
+
+// Grid: (T, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 4) hc_post_stage_inject_bf16_hw_h2048_mx(
+    const __nv_bfloat16* __restrict__ block_out, // [T, 2048] BF16
+    __nv_bfloat16* __restrict__ streams,         // [T, 4, 2048] BF16 (in-place)
+    const float* inj_in,                         // [T, 4] FP32 (may alias inj_out)
+    const float* __restrict__ hc_norm_w,         // [8192] FP32
+    const __nv_bfloat16* __restrict__ inject_w,  // [4, 8192] BF16 or NULL
+    unsigned char* __restrict__ normed_q,        // [T, 8192] E4M3
+    unsigned char* __restrict__ normed_sf,       // tiled UE8M0 scales (inner_pad=256)
+    float* inj_out,                              // [T, 4] FP32 (may alias inj_in)
+    const unsigned int hidden_size,
+    const unsigned int hc,
+    const float eps
+) {
+    if (hidden_size != 2048u || hc != 4u) return;
+    const unsigned int t = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5;
+    const unsigned int d8 = tid * 8u;
+    const unsigned int blk_s = tid >> 2;
+    const bool write_sf = (tid & 3u) == 0u;
+    constexpr unsigned int H = 2048u;
+    constexpr unsigned int HC_DIM = 8192u;
+
+    const __nv_bfloat16* xb = block_out + (size_t)t * H;
+    __nv_bfloat16* x = streams + (size_t)t * HC_DIM;
+    unsigned char* qout = normed_q + (size_t)t * HC_DIM;
+
+    __shared__ float smem_rms[4];
+    __shared__ float smem_red[4][8];
+
+    const float4 w4 = *reinterpret_cast<const float4*>(inj_in + (size_t)t * 4u);
+    const float wv[4] = {w4.x, w4.y, w4.z, w4.w};
+
+    const uint4 xbu = *reinterpret_cast<const uint4*>(xb + d8);
+    const unsigned int xbw[4] = {xbu.x, xbu.y, xbu.z, xbu.w};
+    float2 xf[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        xf[p] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xbw[p]));
+    }
+
+    unsigned int sv_bf[4][4];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        __nv_bfloat16* sp = x + (size_t)s * H + d8;
+        uint4 sv;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(sv.x), "=r"(sv.y), "=r"(sv.z), "=r"(sv.w)
+                     : "l"(sp));
+        const unsigned int sw[4] = {sv.x, sv.y, sv.z, sv.w};
+        const float ws = wv[s];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sw[p]));
+            const __nv_bfloat162 b = __floats2bfloat162_rn(f.x + xf[p].x * ws, f.y + xf[p].y * ws);
+            sv_bf[s][p] = *reinterpret_cast<const unsigned int*>(&b);
+            const float2 rb = __bfloat1622float2(b);
+            acc[s] += rb.x * rb.x + rb.y * rb.y;
+        }
+        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                     :: "l"(sp), "r"(sv_bf[s][0]), "r"(sv_bf[s][1]), "r"(sv_bf[s][2]), "r"(sv_bf[s][3]));
+    }
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float a = acc[s];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+        if (lane == 0u) smem_red[s][warp] = a;
+    }
+    __syncthreads();
+    if (tid < 4u) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (unsigned int w = 0u; w < 8u; ++w) tot += smem_red[tid][w];
+        smem_rms[tid] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+
+    float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const unsigned int i = (unsigned int)s * H + d8;
+        const float rms = smem_rms[s];
+        const float4 nw0 = *reinterpret_cast<const float4*>(hc_norm_w + i);
+        const float4 nw1 = *reinterpret_cast<const float4*>(hc_norm_w + i + 4u);
+        const float nw[8] = {nw0.x, nw0.y, nw0.z, nw0.w, nw1.x, nw1.y, nw1.z, nw1.w};
+        float v[8];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv_bf[s][p]));
+            v[2 * p] = f.x * rms * (1.0f + nw[2 * p]);
+            v[2 * p + 1] = f.y * rms * (1.0f + nw[2 * p + 1]);
+        }
+        uint2 packed;
+        const unsigned char e8m0 = mx_quant8_quad(v, packed);
+        *reinterpret_cast<uint2*>(qout + i) = packed;
+        if (write_sf) {
+            normed_sf[mx_sf_offset(t, (unsigned int)s * 64u + blk_s, 256u)] = e8m0;
+        }
+        if (inject_w != nullptr) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint4 iw = *reinterpret_cast<const uint4*>(inject_w + (size_t)j * HC_DIM + i);
+                const unsigned int iww[4] = {iw.x, iw.y, iw.z, iw.w};
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float2 iwf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&iww[p]));
+                    inj_acc[j] += v[2 * p] * iwf.x + v[2 * p + 1] * iwf.y;
+                }
+            }
+        }
+    }
+
+    if (inject_w != nullptr) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float a = inj_acc[j];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+            if (lane == 0u) smem_red[j][warp] = a;
+        }
+        __syncthreads();
+        if (tid < 4u) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (unsigned int w = 0u; w < 8u; ++w) tot += smem_red[tid][w];
+            inj_out[(size_t)t * 4u + tid] = 2.0f * qhpi_sigmoid(tot * 0.25f);
+        }
+    }
+}

@@ -222,19 +222,20 @@ pub(super) fn hc_slab_default(c: &HcPrefillCall, io: &HcSlabIo, stream: u64) -> 
 
 /// normed = rmsnorm(highway) * norm_w, BF16, over the slab's rows.
 pub(super) fn hc_stage(c: &HcPrefillCall, io: &HcSlabIo, stream: u64) -> Result<()> {
-    if qwen4exp_prefill_hc::bf16_hw_active() && c.hidden == 2560 && c.hc_mult == 4 {
-        let k_hw = crate::layers::try_shipped_kernel(
-            c.gpu,
-            "hc_post_stage_inject",
-            "hc_pre_stage_bf16_hw_h2560",
-        );
+    if qwen4exp_prefill_hc::bf16_hw_active() && (c.hidden == 2048 || c.hidden == 2560) && c.hc_mult == 4 {
+        let (k_name, block_threads) = if c.hidden == 2048 {
+            ("hc_pre_stage_bf16_hw_h2048", 256u32)
+        } else {
+            ("hc_pre_stage_bf16_hw_h2560", 320u32)
+        };
+        let k_hw = crate::layers::try_shipped_kernel(c.gpu, "hc_post_stage_inject", k_name);
         anyhow::ensure!(
             k_hw.0 != 0,
-            "ATLAS_QWEN4EXP_PREFILL_HC_BF16: hc_pre_stage_bf16_hw_h2560 missing"
+            "ATLAS_QWEN4EXP_PREFILL_HC_BF16: {k_name} missing"
         );
         return KernelLaunch::new(c.gpu, k_hw)
             .grid([io.ts, 1, 1])
-            .block([320, 1, 1])
+            .block([block_threads, 1, 1])
             .arg_ptr(io.streams)
             .arg_ptr(c.w.norm_w)
             .arg_ptr(c.normed)

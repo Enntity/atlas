@@ -312,8 +312,75 @@ impl TransformerModel {
                 .gpu
                 .ships_kernel("hc_post_stage_inject", "hc_contract_strided_pending");
         let mut bf16_hw_scope = None;
+        let tp1_bf16_exit = self.layers.len().saturating_sub(1);
+        let tp1_bf16_hw = qsp.is_none()
+            && sp.is_none()
+            && !use_decode_path
+            && first_layer == 0
+            && proc_count >= 1024
+            && h == 2048
+            && self.config.hc_mult == 4
+            && hc_elem == 4
+            && self.layers.len() >= 3
+            && !pausable
+            && !dump_hyper_rms
+            && !probe_hp
+            && passengers.is_none()
+            && crate::layers::ops::qwen4exp_prefill_hc::bf16_hw_requested()
+            && !crate::layers::ops::qwen4exp_rowinv::decode_active()
+            && proc_count * self.config.hc_mult * h * 2 <= ctx.buffers.sizes().expert_down_out
+            && !ctx.buffers.expert_down_out().is_null()
+            && self.gpu.ships_kernel("hc_post_stage_inject", "hc_f32_to_bf16")
+            && self.gpu.ships_kernel("hc_post_stage_inject", "hc_bf16_to_f32")
+            && self
+                .gpu
+                .ships_kernel("hc_post_stage_inject", "hc_post_stage_inject_bf16_hw_h2048")
+            && self
+                .gpu
+                .ships_kernel("hc_post_stage_inject", "hc_post_bf16_hw_h2048")
+            && self
+                .gpu
+                .ships_kernel("hc_post_stage_inject", "hc_pre_stage_bf16_hw_h2048");
         for (i, layer) in self.layers.iter().enumerate().skip(first_layer) {
             crate::det_trace::set_layer(i);
+            if tp1_bf16_hw && i == 1 {
+                let k_to_bf16 = crate::layers::try_shipped_kernel(
+                    self.gpu.as_ref(),
+                    "hc_post_stage_inject",
+                    "hc_f32_to_bf16",
+                );
+                let streams = ctx.buffers.hc_streams();
+                let stage = ctx.buffers.expert_down_out();
+                let bf16_bytes = proc_count * self.config.hc_mult * h * 2;
+                let n_vec4 = (proc_count * self.config.hc_mult * h / 4) as u32;
+                spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), k_to_bf16)
+                    .grid([n_vec4.div_ceil(256), 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(streams)
+                    .arg_ptr(stage)
+                    .arg_u32(n_vec4)
+                    .launch(stream)?;
+                self.gpu.copy_d2d_async(stage, streams, bf16_bytes, stream)?;
+                bf16_hw_scope = Some(crate::layers::ops::qwen4exp_prefill_hc::enter_bf16_hw());
+            } else if tp1_bf16_hw && i == tp1_bf16_exit && bf16_hw_scope.take().is_some() {
+                let k_to_f32 = crate::layers::try_shipped_kernel(
+                    self.gpu.as_ref(),
+                    "hc_post_stage_inject",
+                    "hc_bf16_to_f32",
+                );
+                let streams = ctx.buffers.hc_streams();
+                let stage = ctx.buffers.expert_down_out();
+                let bf16_bytes = proc_count * self.config.hc_mult * h * 2;
+                let n_vec4 = (proc_count * self.config.hc_mult * h / 4) as u32;
+                self.gpu.copy_d2d_async(streams, stage, bf16_bytes, stream)?;
+                spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), k_to_f32)
+                    .grid([n_vec4.div_ceil(256), 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(stage)
+                    .arg_ptr(streams)
+                    .arg_u32(n_vec4)
+                    .launch(stream)?;
+            }
             if let Some(p) = qsp.filter(|p| p.active && i == p.first_layer) {
                 let allow_bf16 = !pausable
                     && !p.check
@@ -328,6 +395,7 @@ impl TransformerModel {
             let dflash_needs_no_defer = self.config.dflash_capture_layers.contains(&i)
                 && (sp.is_some() || !pending_dflash_cap || self.qwen4_dflash_use_next_pre());
             let _no_defer = (qsp.is_some_and(|p| p.active && i + 1 == p.first_layer)
+                || (tp1_bf16_hw && (i == 0 || i + 1 == tp1_bf16_exit))
                 || dflash_needs_no_defer)
                 .then(crate::layers::ops::qwen4exp_prefill_seam::NoDefer::new);
             let det_out = sp.map_or((0, proc_count), |sp| (sp.row0, sp.rows));
