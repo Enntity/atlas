@@ -61,7 +61,7 @@ fn empty_suffix_is_zeros() {
     let a = RequestAccept::default();
     assert_eq!(
         a.done_suffix(),
-        "serial=0.00 mtp=0.00 p1=0.000 mean_na=0.000 tok_step=1.000 regime_reprobes=0 depth=k5 depth_switches=0 acc=-,-,-,-,-,-,- surv=0.00,0.00,0.00,0.00,0.00,0.00,0.00"
+        "serial=0.00 mtp=0.00 p1=0.000 mean_na=0.000 tok_step=1.000 regime_reprobes=0 depth=k5 depth_switches=0 acc=-,-,-,-,-,-,-,-,-,-,-,-,-,-,- surv=0.00,0.00,0.00,0.00,0.00,0.00,0.00"
     );
 }
 

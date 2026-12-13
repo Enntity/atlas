@@ -131,12 +131,12 @@ mod tests {
         }
         // Not exact: still served, with a warning.
         assert_eq!(lever_from(3, "qwen4_exp", false, false).unwrap(), Some(3));
-        assert!(lever_from(8, "qwen4_exp", true, true).is_err());
+        assert!(lever_from(DEEP_MAX_DEPTH + 1, "qwen4_exp", true, true).is_err());
     }
 
     #[test]
     fn deep_depth_needs_the_exact_lane() {
-        for d in 4..=7 {
+        for d in 4..=DEEP_MAX_DEPTH {
             assert_eq!(lever_from(d, "qwen4_exp", true, true).unwrap(), Some(d));
             assert!(lever_from(d, "qwen4_exp", true, false).is_err());
             assert!(lever_from(d, "qwen4_exp", false, true).is_err());

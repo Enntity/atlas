@@ -95,16 +95,16 @@ mod tests {
     }
 
     #[test]
-    fn the_exact_lane_verifies_up_to_eight_rows_a_sequence() {
-        assert!(mtp_verify_rows_ok(&[8, 5, 1], true));
-        assert!(mtp_verify_rows_ok(&[8; 16], true));
-        assert!(!mtp_verify_rows_ok(&[9, 2], true));
+    fn the_exact_lane_verifies_up_to_sixteen_rows_a_sequence() {
+        assert!(mtp_verify_rows_ok(&[16, 5, 1], true));
+        assert!(mtp_verify_rows_ok(&[16; 16], true));
+        assert!(!mtp_verify_rows_ok(&[17, 2], true));
         assert!(!mtp_verify_rows_ok(&[8, 2], false));
     }
 
     #[test]
     fn a_lone_sequence_batches_only_past_its_own_verify() {
-        for k in 5..=8 {
+        for k in 5..=EXACT_LANE_MAX_ROWS {
             assert!(mtp_verify_rows_ok(&[k], true), "k={k}");
             assert!(!mtp_verify_rows_ok(&[k], false), "k={k}");
         }
@@ -114,7 +114,7 @@ mod tests {
                 "k={k}: verify_b/c/c2 serve it"
             );
         }
-        assert!(!mtp_verify_rows_ok(&[9], true));
+        assert!(!mtp_verify_rows_ok(&[EXACT_LANE_MAX_ROWS + 1], true));
     }
 
     #[test]

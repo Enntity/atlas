@@ -114,9 +114,28 @@ fn kernel_params(src: &str, name: &str) -> Vec<String> {
             _ => {}
         }
     }
-    src[open + 1..close.expect("closing paren")]
+    let body = &src[open + 1..close.expect("closing paren")];
+    let mut stripped = String::with_capacity(body.len());
+    let mut skip_ifdef = false;
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with("#ifdef DF2_SEL_HOT_VOCAB") {
+            skip_ifdef = true;
+            continue;
+        }
+        if skip_ifdef {
+            if t.starts_with("#endif") {
+                skip_ifdef = false;
+            }
+            continue;
+        }
+        stripped.push_str(line);
+        stripped.push('\n');
+    }
+    stripped
         .split(',')
         .map(|param| param.trim().to_owned())
+        .filter(|param| !param.is_empty())
         .collect()
 }
 

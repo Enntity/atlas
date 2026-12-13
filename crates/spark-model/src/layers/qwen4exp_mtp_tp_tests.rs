@@ -157,7 +157,12 @@ fn a_plan_survives_its_word_and_a_stray_word_is_refused() {
     }
     assert!(Plan { n: 0, drafts: 3 }.word().is_err());
     assert!(Plan { n: 9, drafts: 3 }.word().is_err());
-    assert!(Plan { n: 8, drafts: 9 }.word().is_err());
+    assert!(Plan {
+        n: 8,
+        drafts: PROPOSE_BATCH_MAX_DRAFTS + 1
+    }
+    .word()
+    .is_err());
     // A GLM announce word (rows | ctx << 12), a token, a zero.
     for stray in [8, 8 | 3 << 12, 151_000, 0] {
         assert!(Plan::from_word(stray).is_err(), "{stray:#x}");

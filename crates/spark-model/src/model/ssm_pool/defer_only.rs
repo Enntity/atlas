@@ -157,9 +157,9 @@ mod tests {
         c.linear_num_key_heads = 8;
         c.linear_num_value_heads = 24;
         assert!(geometry_fits(&c));
-        assert!(qwen4exp_shape_fits(&c, 8));
-        assert!(!qwen4exp_shape_fits(&c, 9));
+        assert!(qwen4exp_shape_fits(&c, 16));
+        assert!(!qwen4exp_shape_fits(&c, 17));
         c.output_gate_type = "silu".to_string();
-        assert!(!qwen4exp_shape_fits(&c, 8));
+        assert!(!qwen4exp_shape_fits(&c, 16));
     }
 }

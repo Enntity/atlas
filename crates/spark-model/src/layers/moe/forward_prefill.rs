@@ -143,8 +143,7 @@ impl MoeLayer {
         // through persistent TC3 `forward_rows` instead of scanning all 256 local experts
         // in `moe_w4a4` (~6 ms vs ~58 ms across 48 layers at N=16).
         if !cfg!(atlas_hip)
-            && num_tokens >= 1
-            && num_tokens <= 64
+            && (1..=64).contains(&num_tokens)
             && !defer_shared_hc
             && self.lora.is_none()
             && crate::layers::glm_sp::current().is_none()

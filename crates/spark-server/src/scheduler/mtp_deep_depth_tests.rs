@@ -90,7 +90,7 @@ fn position_acceptance_divides_by_the_verifies_that_drafted_it() {
     p.record(3, 1);
     p.record(2, 2); // confidence stop: position 3 not drafted
     p.record(1, 0);
-    assert_eq!(p.suffix(), "0.75,0.67,0.50,-,-,-,-");
+    assert_eq!(p.suffix(), "0.75,0.67,0.50,-,-,-,-,-,-,-,-,-,-,-,-");
 }
 
 #[test]
