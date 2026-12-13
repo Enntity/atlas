@@ -95,7 +95,26 @@ impl Qwen3AttentionLayer {
                 .as_ref()
                 .context("MXFP8 attention weight without its kernels")
                 .and_then(|rt| {
-                    if (!exact || (qwen4exp_w8a8::wide_fast() && m > ops::MXFP8_PROJ_MAX_GEMV_ROWS))
+                    if !exact
+                        && let Some(qw) = rt.decode_nvfp4.as_ref().and_then(|pairs| {
+                            pairs
+                                .iter()
+                                .find(|(k, _)| *k == proj.w.data)
+                                .and_then(|(_, q)| q.as_ref())
+                        })
+                        && ops::qwen4exp_w4a4_dense::try_project(
+                            ctx.gpu,
+                            qw,
+                            input,
+                            out,
+                            m,
+                            proj.n,
+                            proj.k,
+                            stream,
+                        )?
+                    {
+                        Ok(())
+                    } else if (!exact || (qwen4exp_w8a8::wide_fast() && m > ops::MXFP8_PROJ_MAX_GEMV_ROWS))
                         && let Some(w) = &rt.w8a8
                         && w.project(ctx.gpu, ctx.buffers, proj, input, out, m, stream)?
                     {

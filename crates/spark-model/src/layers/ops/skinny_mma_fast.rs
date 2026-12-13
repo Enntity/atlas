@@ -134,7 +134,7 @@ pub(super) fn try_launch_direct(
     k: u32,
     stream: u64,
 ) -> Result<bool> {
-    if m == 0 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
+    if m == 0 || m > 16 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
         return Ok(false);
     }
     let Some(ks) = kernels(gpu) else {
@@ -145,21 +145,18 @@ pub(super) fn try_launch_direct(
         return Ok(false);
     }
     let ctas = div_ceil(n, CTA_OUTPUTS);
-    for first in (0..m).step_by(FAST_CHUNK_ROWS) {
-        let rows = (m - first).min(FAST_CHUNK_ROWS) as u32;
-        launch_parts(
-            gpu,
-            tier,
-            ctas,
-            input.offset(first * k as usize * 2),
-            rows,
-            k,
-            n,
-            (w, out.offset(first * n as usize * 2), n),
-            None,
-            stream,
-        )?;
-    }
+    launch_parts(
+        gpu,
+        tier,
+        ctas,
+        input,
+        m as u32,
+        k,
+        n,
+        (w, out, n),
+        None,
+        stream,
+    )?;
     Ok(true)
 }
 
@@ -176,7 +173,7 @@ pub(super) fn try_launch_dual_direct(
     k: u32,
     stream: u64,
 ) -> Result<bool> {
-    if m == 0 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
+    if m == 0 || m > 16 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
         return Ok(false);
     }
     let Some(ks) = kernels(gpu) else {
@@ -187,22 +184,18 @@ pub(super) fn try_launch_dual_direct(
         return Ok(false);
     }
     let ctas = div_ceil(n, CTA_OUTPUTS) * 2;
-    for first in (0..m).step_by(FAST_CHUNK_ROWS) {
-        let rows = (m - first).min(FAST_CHUNK_ROWS) as u32;
-        let off = first * n as usize * 2;
-        launch_parts(
-            gpu,
-            tier,
-            ctas,
-            input.offset(first * k as usize * 2),
-            rows,
-            k,
-            n,
-            (w0, out0.offset(off), n),
-            Some((w1, out1.offset(off), n)),
-            stream,
-        )?;
-    }
+    launch_parts(
+        gpu,
+        tier,
+        ctas,
+        input,
+        m as u32,
+        k,
+        n,
+        (w0, out0, n),
+        Some((w1, out1, n)),
+        stream,
+    )?;
     Ok(true)
 }
 

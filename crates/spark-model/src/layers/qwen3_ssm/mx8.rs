@@ -80,6 +80,21 @@ impl Qwen3SsmLayer {
         prefill: bool,
         stream: u64,
     ) -> Result<()> {
+        if prefill
+            && let Some(qw) = mx8.qkvz_nvfp4.as_ref()
+            && ops::qwen4exp_w4a4_dense::try_project(
+                ctx.gpu,
+                qw,
+                act,
+                dst,
+                m,
+                mx8.qkvz.n,
+                mx8.qkvz.k,
+                stream,
+            )?
+        {
+            return Ok(());
+        }
         if !prefill
             && let Some(qw) = mx8.qkvz_nvfp4.as_ref()
             && ops::skinny_mma::launch_w4a16_direct(
@@ -115,6 +130,21 @@ impl Qwen3SsmLayer {
         prefill: bool,
         stream: u64,
     ) -> Result<()> {
+        if prefill
+            && let Some(qw) = mx8.out_nvfp4.as_ref()
+            && ops::qwen4exp_w4a4_dense::try_project(
+                ctx.gpu,
+                qw,
+                act,
+                dst,
+                m,
+                mx8.out.n,
+                mx8.out.k,
+                stream,
+            )?
+        {
+            return Ok(());
+        }
         if !prefill
             && let Some(qw) = mx8.out_nvfp4.as_ref()
             && ops::skinny_mma::launch_w4a16_direct(

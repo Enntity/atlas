@@ -63,9 +63,10 @@ pub(super) struct UpTranspose<'a> {
     /// Columns of the checkpoint layout, `rank`.
     cols: u32,
     seen: HashSet<u64>,
-    /// Optional block-scaled FP8 quantizers (`ATLAS_QWEN4EXP_HC_FP8=1`).
+    /// Optional block-scaled FP8/FP4 quantizers (`ATLAS_QWEN4EXP_HC_FP8=1|4`).
     fp8_quant_down: KernelHandle,
     fp8_quant_up: KernelHandle,
+    fp4_mode: bool,
     hidden: u32,
     fp8_cache: HashMap<u64, (DevicePtr, DevicePtr)>,
     /// Optional MXFP8/FP8 prefill quantizers (`ATLAS_QWEN4EXP_PREFILL_HC_MX8=1`).
@@ -84,18 +85,31 @@ impl<'a> UpTranspose<'a> {
         let staging = gpu
             .alloc(rows as usize * cols as usize * 2)
             .context("qwen4_exp mHC: up_w transpose staging buffer")?;
-        let fp8_on = std::env::var("ATLAS_QWEN4EXP_HC_FP8").as_deref() == Ok("1");
+        let hc_mode = std::env::var("ATLAS_QWEN4EXP_HC_FP8").ok();
+        let fp4_mode = hc_mode.as_deref() == Some("4");
+        let fp8_on = hc_mode.as_deref() == Some("1") || fp4_mode;
         let (fp8_quant_down, fp8_quant_up) = if fp8_on && config.hc_mult == 4 {
-            let kd = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_quant_down_blk32_fp8");
-            let ku = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", "hc_quant_up_blk32x4_fp8");
+            let (kd_name, ku_name, label) = if fp4_mode {
+                (
+                    "hc_quant_down_blk16_fp4",
+                    "hc_quant_up_blk32x1_fp4",
+                    "block-16/32x1 NVFP4 E2M1 FP16-MMA down_w + up_w",
+                )
+            } else {
+                (
+                    "hc_quant_down_blk32_fp8",
+                    "hc_quant_up_blk32x4_fp8",
+                    "block-32/128 E4M3 FP16-MMA down_w + up_w",
+                )
+            };
+            let kd = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", kd_name);
+            let ku = crate::layers::try_kernel(gpu, "qwen4exp_hc_fp8_mma", ku_name);
             if kd.0 != 0 && ku.0 != 0 {
-                tracing::info!(
-                    "qwen4_exp mHC: ATLAS_QWEN4EXP_HC_FP8=1 active (block-32/128 E4M3 FP16-MMA down_w + up_w)"
-                );
+                tracing::info!("qwen4_exp mHC: ATLAS_QWEN4EXP_HC_FP8 active ({label})");
                 (kd, ku)
             } else {
                 tracing::warn!(
-                    "qwen4_exp mHC: ATLAS_QWEN4EXP_HC_FP8=1 requested but block-FP8 quantizer kernels absent"
+                    "qwen4_exp mHC: ATLAS_QWEN4EXP_HC_FP8 requested but quantizer kernels absent"
                 );
                 (KernelHandle(0), KernelHandle(0))
             }
@@ -137,6 +151,7 @@ impl<'a> UpTranspose<'a> {
             seen: HashSet::new(),
             fp8_quant_down,
             fp8_quant_up,
+            fp4_mode,
             hidden,
             fp8_cache: HashMap::new(),
             mx_quant_act,
@@ -154,14 +169,24 @@ impl<'a> UpTranspose<'a> {
         let n_rows = self.cols; // rank
         let n_cols = self.rows; // hc_mult * hidden
         let n_blks = n_cols / 32;
+        let dst_bytes = if self.fp4_mode {
+            n_rows as usize * (n_cols as usize / 2)
+        } else {
+            n_rows as usize * n_cols as usize
+        };
+        let scale_bytes = if self.fp4_mode {
+            n_rows as usize * (n_blks as usize * 2) * 2
+        } else {
+            n_rows as usize * n_blks as usize * 2
+        };
         let dst = self
             .gpu
-            .alloc(n_rows as usize * n_cols as usize)
-            .context("qwen4_exp mHC FP8 down weight alloc")?;
+            .alloc(dst_bytes)
+            .context("qwen4_exp mHC FP8/FP4 down weight alloc")?;
         let scale = self
             .gpu
-            .alloc(n_rows as usize * n_blks as usize * 2)
-            .context("qwen4_exp mHC FP8 down scale alloc")?;
+            .alloc(scale_bytes)
+            .context("qwen4_exp mHC FP8/FP4 down scale alloc")?;
         let stream = self.gpu.default_stream();
         KernelLaunch::new(self.gpu, self.fp8_quant_down)
             .grid([n_rows, n_blks, 1])
@@ -184,14 +209,24 @@ impl<'a> UpTranspose<'a> {
         let n_rows = self.cols; // rank
         let n_cols = self.rows; // 4 * hidden
         let h_blks = self.hidden / 32;
+        let dst_bytes = if self.fp4_mode {
+            n_rows as usize * (n_cols as usize / 2)
+        } else {
+            n_rows as usize * n_cols as usize
+        };
+        let scale_bytes = if self.fp4_mode {
+            h_blks as usize * 4 * n_rows as usize * 4
+        } else {
+            h_blks as usize * n_rows as usize * 4
+        };
         let dst = self
             .gpu
-            .alloc(n_rows as usize * n_cols as usize)
-            .context("qwen4_exp mHC FP8 up weight alloc")?;
+            .alloc(dst_bytes)
+            .context("qwen4_exp mHC FP8/FP4 up weight alloc")?;
         let scale = self
             .gpu
-            .alloc(h_blks as usize * n_rows as usize * 4)
-            .context("qwen4_exp mHC FP8 up scale alloc")?;
+            .alloc(scale_bytes)
+            .context("qwen4_exp mHC FP8/FP4 up scale alloc")?;
         let stream = self.gpu.default_stream();
         KernelLaunch::new(self.gpu, self.fp8_quant_up)
             .grid([n_rows, h_blks, 1])

@@ -97,7 +97,7 @@ fn depth_for(table: &[(usize, usize)], n: usize) -> usize {
         .iter()
         .find(|&&(upto, _)| n <= upto)
         .or(table.last())
-        .map_or(MAX_DRAFTS, |&(_, d)| d.min(MAX_DRAFTS))
+        .map_or(MAX_DRAFTS, |&(_, d)| d)
 }
 
 /// Whether `n` live sequences speculate at all: a depth of 0 in the table

@@ -51,6 +51,8 @@ mod mxfp8_w8a8;
 #[cfg(test)]
 #[path = "ops/mxfp8_w8a8_test_gpu.rs"]
 mod mxfp8_w8a8_test_gpu;
+#[path = "ops/qwen4exp_w4a4_dense.rs"]
+pub mod qwen4exp_w4a4_dense;
 #[path = "ops/qwen4exp_w8a8.rs"]
 pub mod qwen4exp_w8a8;
 #[path = "ops/rank_join.rs"]

@@ -538,6 +538,23 @@ impl MoeLayer {
                 && sizes.attn_output >= rows * mx.hidden * 2,
             "MXFP8 shared expert: {rows} prefill rows overrun its scratch"
         );
+        if let (Some((gate_q, up_q, _, _)), Some(down_q)) = (mx.gu_nvfp4, mx.down_nvfp4.as_ref())
+            && ops::qwen4exp_w4a4_dense::try_shared_mlp(
+                ctx.gpu,
+                &gate_q,
+                &up_q,
+                down_q,
+                input,
+                ctx.buffers.ssm_qkvz(),
+                down_out,
+                rows,
+                mx.hidden as u32,
+                mx.inter as u32,
+                stream,
+            )?
+        {
+            return Ok(());
+        }
         let mx_act = ops::qwen4exp_w8a8::activation(
             ctx.gpu,
             mx.k.quant,

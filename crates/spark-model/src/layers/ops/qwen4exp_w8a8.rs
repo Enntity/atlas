@@ -225,6 +225,9 @@ impl Producer {
     ) -> Result<Option<Self>> {
         PENDING.with(|p| p.set(None));
         PRODUCED.with(|p| p.set(false));
+        if super::qwen4exp_w4a4_dense::enabled() {
+            return Ok(None);
+        }
         ensure!(
             row0.checked_add(rows).is_some_and(|end| end <= total),
             "W8A8 producer: rows [{row0}, {row0} + {rows}) of a {total}-row pass"
