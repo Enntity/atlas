@@ -262,8 +262,7 @@ impl Mxfp8SharedExpert {
         let down_dec = if down_nvfp4.is_some() {
             None
         } else {
-            crate::weight_loader::qwen4_exp::mx8_common::tiled_decode_copy(gpu, &down)?
-                .map(|p| p.w)
+            crate::weight_loader::qwen4_exp::mx8_common::tiled_decode_copy(gpu, &down)?.map(|p| p.w)
         };
         Ok(Self {
             gate_up,
@@ -294,35 +293,41 @@ impl Mxfp8SharedExpert {
         let (h, i) = (self.hidden, self.inter);
         let mut gu_done = false;
         if let Some((gate_q, up_q, gu_buf, silu_k)) = self.gu_nvfp4 {
-            gu_done = true;
-            for first in (0..rows).step_by(SIDE_ROWS) {
-                let chunk = (rows - first).min(SIDE_ROWS);
-                let g_out = gu_buf;
-                let u_out = gu_buf.offset(chunk * i * 2);
-                if !ops::skinny_mma::launch_w4a16_dual_direct(
-                    gpu,
-                    &gate_q,
-                    &up_q,
-                    input.offset(first * h * 2),
-                    g_out,
-                    u_out,
-                    chunk,
-                    i as u32,
-                    h as u32,
-                    stream,
-                )? {
-                    gu_done = false;
-                    break;
+            if ops::skinny_mma::launch_w4a16_swiglu_direct(
+                gpu, &gate_q, &up_q, input, act, rows, i as u32, h as u32, stream,
+            )? {
+                gu_done = true;
+            } else {
+                gu_done = true;
+                for first in (0..rows).step_by(SIDE_ROWS) {
+                    let chunk = (rows - first).min(SIDE_ROWS);
+                    let g_out = gu_buf;
+                    let u_out = gu_buf.offset(chunk * i * 2);
+                    if !ops::skinny_mma::launch_w4a16_dual_direct(
+                        gpu,
+                        &gate_q,
+                        &up_q,
+                        input.offset(first * h * 2),
+                        g_out,
+                        u_out,
+                        chunk,
+                        i as u32,
+                        h as u32,
+                        stream,
+                    )? {
+                        gu_done = false;
+                        break;
+                    }
+                    ops::moe_silu_mul(
+                        gpu,
+                        silu_k,
+                        g_out,
+                        u_out,
+                        act.offset(first * i * 2),
+                        (chunk * i) as u32,
+                        stream,
+                    )?;
                 }
-                ops::moe_silu_mul(
-                    gpu,
-                    silu_k,
-                    g_out,
-                    u_out,
-                    act.offset(first * i * 2),
-                    (chunk * i) as u32,
-                    stream,
-                )?;
             }
         }
         if !gu_done {

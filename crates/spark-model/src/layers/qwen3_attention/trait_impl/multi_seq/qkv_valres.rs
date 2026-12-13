@@ -159,22 +159,33 @@ impl Qwen3AttentionLayer {
         let kv_bytes = kv_dim as usize * bf16;
         let k_dst = qkv_buf.offset(q_proj_bytes);
         let v_dst = k_dst.offset(kv_bytes);
-        self.wide_rows.try_bf16_m32(
+        if !self.wide_rows.try_bf16_m32_dual(
             fwd.gpu,
             normed,
             &self.attn.k_proj,
-            k_dst,
-            (n as u32, kv_dim, h as u32, ldc),
-            stream,
-        )?;
-        self.wide_rows.try_bf16_m32(
-            fwd.gpu,
-            normed,
             &self.attn.v_proj,
+            k_dst,
             v_dst,
             (n as u32, kv_dim, h as u32, ldc),
             stream,
-        )?;
+        )? {
+            self.wide_rows.try_bf16_m32(
+                fwd.gpu,
+                normed,
+                &self.attn.k_proj,
+                k_dst,
+                (n as u32, kv_dim, h as u32, ldc),
+                stream,
+            )?;
+            self.wide_rows.try_bf16_m32(
+                fwd.gpu,
+                normed,
+                &self.attn.v_proj,
+                v_dst,
+                (n as u32, kv_dim, h as u32, ldc),
+                stream,
+            )?;
+        }
         Ok(true)
     }
 }

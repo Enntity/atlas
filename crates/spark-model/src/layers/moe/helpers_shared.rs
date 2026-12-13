@@ -214,29 +214,42 @@ impl MoeLayer {
             }
         };
 
-        project(
-            input,
-            &shared.gate_proj,
-            gate_out,
-            shared_intermediate,
-            hidden_size,
-        )?;
-        project(
-            input,
-            &shared.up_proj,
-            up_out,
-            shared_intermediate,
-            hidden_size,
-        )?;
-        ops::silu_mul(
-            ctx.gpu,
-            self.moe_act_mul,
-            gate_out,
-            up_out,
-            gate_out,
-            num_tokens * shared_intermediate,
-            stream,
-        )?;
+        if !(exact
+            && !self.gelu_activation
+            && self.wide_rows.try_bf16_m32_swiglu(
+                ctx.gpu,
+                input,
+                &shared.gate_proj,
+                &shared.up_proj,
+                gate_out,
+                (num_tokens, shared_intermediate, hidden_size),
+                stream,
+            )?)
+        {
+            project(
+                input,
+                &shared.gate_proj,
+                gate_out,
+                shared_intermediate,
+                hidden_size,
+            )?;
+            project(
+                input,
+                &shared.up_proj,
+                up_out,
+                shared_intermediate,
+                hidden_size,
+            )?;
+            ops::silu_mul(
+                ctx.gpu,
+                self.moe_act_mul,
+                gate_out,
+                up_out,
+                gate_out,
+                num_tokens * shared_intermediate,
+                stream,
+            )?;
+        }
         project(
             gate_out,
             &shared.down_proj,

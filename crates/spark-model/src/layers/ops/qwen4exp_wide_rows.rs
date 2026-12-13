@@ -84,6 +84,10 @@ pub struct Qwen4ExpWideRows {
     bf16_m32: KernelHandle,
     /// `bf16_gemv_m32_bn8`: narrow-N (N <= 512) exact BN=8 twin for full SM fill.
     bf16_m32_bn8: KernelHandle,
+    /// `bf16_gemv_m32_dual_bn8`: dual narrow-N (K + V) in one launch.
+    bf16_m32_dual_bn8: KernelHandle,
+    /// `bf16_gemv_m32_swiglu_bn8`: fused gate + up + SiLU*mul in one launch.
+    bf16_m32_swiglu_bn8: KernelHandle,
     /// `fp8_gemv_m32`: row-invariant MMA FP8 GEMV up to 32 rows (`K % 512 == 0`)
     /// for `--lm-head-dtype fp8` on non-HIP `qwen4_exp`.
     fp8_m32: KernelHandle,
@@ -113,6 +117,8 @@ impl Qwen4ExpWideRows {
         bf16_tile: KernelHandle(0),
         bf16_m32: KernelHandle(0),
         bf16_m32_bn8: KernelHandle(0),
+        bf16_m32_dual_bn8: KernelHandle(0),
+        bf16_m32_swiglu_bn8: KernelHandle(0),
         fp8_m32: KernelHandle(0),
         qg: [KernelHandle(0); 2],
         w4a16_16: KernelHandle(0),
@@ -138,6 +144,16 @@ impl Qwen4ExpWideRows {
         } else {
             KernelHandle(0)
         };
+        let bf16_m32_dual_bn8 = if bf16_m32.0 != 0 {
+            try_kernel(gpu, "bf16_gemv_m32", "bf16_gemv_m32_dual_bn8")
+        } else {
+            KernelHandle(0)
+        };
+        let bf16_m32_swiglu_bn8 = if bf16_m32.0 != 0 {
+            try_kernel(gpu, "bf16_gemv_m32", "bf16_gemv_m32_swiglu_bn8")
+        } else {
+            KernelHandle(0)
+        };
         let fp8_m32 = if bf16_m32_requested() {
             try_kernel(gpu, "fp8_gemv_m32", "fp8_gemv_m32")
         } else {
@@ -148,6 +164,8 @@ impl Qwen4ExpWideRows {
             return Self {
                 bf16_m32,
                 bf16_m32_bn8,
+                bf16_m32_dual_bn8,
+                bf16_m32_swiglu_bn8,
                 fp8_m32,
                 ..Self::OFF
             };
@@ -165,6 +183,8 @@ impl Qwen4ExpWideRows {
             },
             bf16_m32,
             bf16_m32_bn8,
+            bf16_m32_dual_bn8,
+            bf16_m32_swiglu_bn8,
             fp8_m32,
             qg: if super::skinny_mma::active().is_some() {
                 [KernelHandle(0); 2]
@@ -240,6 +260,85 @@ impl Qwen4ExpWideRows {
                 out_stride,
                 qg_hd,
                 bn,
+                stream,
+            )?;
+            first += rows;
+        }
+        Ok(true)
+    }
+
+    /// Dual narrow-N BF16 projections (`k_proj` + `v_proj`) in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_bf16_m32_dual(
+        &self,
+        gpu: &dyn GpuBackend,
+        input: DevicePtr,
+        w0: &DenseWeight,
+        w1: &DenseWeight,
+        c0: DevicePtr,
+        c1: DevicePtr,
+        (m, n, k, out_stride): (u32, u32, u32, u32),
+        stream: u64,
+    ) -> Result<bool> {
+        if self.bf16_m32_dual_bn8.0 == 0
+            || m == 0
+            || n > 512
+            || !k.is_multiple_of(512)
+            || out_stride < n
+        {
+            return Ok(false);
+        }
+        let mut first = 0u32;
+        while first < m {
+            let rows = (m - first).min(super::BF16_GEMV_MAX_M);
+            let a = input.offset(first as usize * k as usize * 2);
+            let off = first as usize * out_stride as usize * 2;
+            super::bf16_gemv_m32_dual_bn8(
+                gpu,
+                self.bf16_m32_dual_bn8,
+                a,
+                w0.weight,
+                w1.weight,
+                c0.offset(off),
+                c1.offset(off),
+                [rows, n, k],
+                out_stride,
+                stream,
+            )?;
+            first += rows;
+        }
+        Ok(true)
+    }
+
+    /// Fused BF16 gate + up + SiLU*mul (`shared_expert`) in one launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_bf16_m32_swiglu(
+        &self,
+        gpu: &dyn GpuBackend,
+        input: DevicePtr,
+        w_gate: &DenseWeight,
+        w_up: &DenseWeight,
+        out: DevicePtr,
+        (m, n, k): (u32, u32, u32),
+        stream: u64,
+    ) -> Result<bool> {
+        if self.bf16_m32_swiglu_bn8.0 == 0 || m == 0 || n > 1024 || !k.is_multiple_of(512) {
+            return Ok(false);
+        }
+        let mut first = 0u32;
+        while first < m {
+            let rows = (m - first).min(super::BF16_GEMV_MAX_M);
+            let a = input.offset(first as usize * k as usize * 2);
+            let c = out.offset(first as usize * n as usize * 2);
+            super::bf16_gemv_m32_swiglu_bn8(
+                gpu,
+                self.bf16_m32_swiglu_bn8,
+                a,
+                w_gate.weight,
+                w_up.weight,
+                c,
+                [rows, n, k],
+                n,
                 stream,
             )?;
             first += rows;

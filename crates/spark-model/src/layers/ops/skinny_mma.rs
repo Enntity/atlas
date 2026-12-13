@@ -322,6 +322,10 @@ pub fn launch_qg(
 mod w8a16;
 pub use w8a16::launch_w8a16;
 
+#[path = "skinny_mma_fast.rs"]
+mod fast;
+pub use fast::launch_w4a16_swiglu_direct;
+
 /// `ATLAS_NO_SKINNY_WIDE` (presence, diagnostic): calls past 16 rows run
 /// 16-row launches instead of the wide kernels (the same bytes). Read once.
 pub fn wide_requested() -> bool {
@@ -467,6 +471,9 @@ pub fn launch_w4a16_direct(
     k: u32,
     stream: u64,
 ) -> Result<bool> {
+    if fast::try_launch_direct(gpu, w, input, out, m, n, k, stream)? {
+        return Ok(true);
+    }
     if m == 0 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
         return Ok(false);
     }
@@ -503,6 +510,9 @@ pub fn launch_w4a16_dual_direct(
     k: u32,
     stream: u64,
 ) -> Result<bool> {
+    if fast::try_launch_dual_direct(gpu, w0, w1, input, out0, out1, m, n, k, stream)? {
+        return Ok(true);
+    }
     if m == 0 || !k.is_multiple_of(k_chunk(Family::W4a16)) {
         return Ok(false);
     }

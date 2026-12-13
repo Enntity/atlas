@@ -55,7 +55,8 @@ __device__ __forceinline__ void b16g_cp16(void* dst, const void* src) {
 template <int MF, int BN = B16G_BN, int KK = B16G_KK, int STAGES = B16G_STAGES>
 __device__ __forceinline__ void bf16_gemv_m32_impl(
     const __nv_bfloat16* __restrict__ A, const __nv_bfloat16* __restrict__ W,
-    __nv_bfloat16* __restrict__ C, int M, int N, int K, int ldc, int qg_hd) {
+    __nv_bfloat16* __restrict__ C, int M, int N, int K, int ldc, int qg_hd,
+    unsigned bx) {
     constexpr int NF = BN / 8;
     constexpr int KS = 4 * 16 * KK;
     constexpr int PITCH = KS * 2 + 16;
@@ -64,7 +65,7 @@ __device__ __forceinline__ void bf16_gemv_m32_impl(
     const unsigned t = threadIdx.x;
     const unsigned warp = t / 32, lane = t % 32;
     const unsigned gid = lane >> 2, tid = lane & 3u;
-    const unsigned n0 = blockIdx.x * BN;
+    const unsigned n0 = bx * BN;
     const unsigned Mm1 = (unsigned)(M - 1), Nm1 = (unsigned)(N - 1);
     const unsigned stages = (unsigned)K / KS;
     const uint8_t* Wb = reinterpret_cast<const uint8_t*>(W);
@@ -192,9 +193,9 @@ extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32(
     atlas_pdl_enter_touch({W, B16G_STAGES * B16G_KS * 2u, (unsigned long long)K * 2u}, {W, 0u, 0ull},
                           min((unsigned)N, B16G_TOUCH_CTAS * B16G_BN), blockIdx.x, B16G_TOUCH_CTAS);
     if (M <= 16) {
-        bf16_gemv_m32_impl<1>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd);
+        bf16_gemv_m32_impl<1>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
     } else {
-        bf16_gemv_m32_impl<2>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd);
+        bf16_gemv_m32_impl<2>(A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
     }
 }
 
@@ -207,9 +208,191 @@ extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32_bn8(
                           min((unsigned)N, B16G_TOUCH_CTAS * 8u), blockIdx.x, B16G_TOUCH_CTAS);
     if (M <= 16) {
         bf16_gemv_m32_impl<1, 8, B16G_KK, B16G_STAGES>(
-            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd);
+            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
     } else {
         bf16_gemv_m32_impl<2, 8, B16G_KK, B16G_STAGES>(
-            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd);
+            A, reinterpret_cast<const __nv_bfloat16*>(W), C, M, N, K, ldc, qg_hd, blockIdx.x);
+    }
+}
+
+// Dual narrow-N (e.g. K + V projections) in a single launch: grid = (2 * ceil(N/8), 1, 1).
+// Bit-identical to two bf16_gemv_m32_bn8 launches with better SM wave fill on 48 SMs.
+extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32_dual_bn8(
+    const __nv_bfloat16* __restrict__ A,
+    const unsigned char* __restrict__ W0,
+    const unsigned char* __restrict__ W1,
+    __nv_bfloat16* __restrict__ C0,
+    __nv_bfloat16* __restrict__ C1,
+    int M, int N, int K, int ldc) {
+    atlas_pdl_enter();
+    const unsigned n_ctas = ((unsigned)N + 7u) >> 3;
+    const bool second = blockIdx.x >= n_ctas;
+    const unsigned bx = second ? (blockIdx.x - n_ctas) : blockIdx.x;
+    const __nv_bfloat16* W = reinterpret_cast<const __nv_bfloat16*>(second ? W1 : W0);
+    __nv_bfloat16* C = second ? C1 : C0;
+    if (M <= 16) {
+        bf16_gemv_m32_impl<1, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx);
+    } else {
+        bf16_gemv_m32_impl<2, 8, B16G_KK, B16G_STAGES>(A, W, C, M, N, K, ldc, 0, bx);
+    }
+}
+
+// Fused shared-expert gate + up + SiLU*mul for M <= 32, BN = 8:
+// reads A once for both projections and computes exact BF16-rounded
+// silu(bf16(gate)) * bf16(up) in epilogue (bit-identical to two bf16_gemv_m32_bn8
+// calls followed by moe_silu_mul). Grid: (ceil(N/8), 1, 1), Block: 128.
+template <int MF>
+__device__ __forceinline__ void bf16_gemv_m32_swiglu_impl(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ Wg,
+    const __nv_bfloat16* __restrict__ Wu,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K, int ldc) {
+    constexpr int BN = 8;
+    constexpr int KK = B16G_KK;
+    constexpr int STAGES = 3;
+    constexpr int KS = 4 * 16 * KK;
+    constexpr int PITCH = KS * 2 + 16;
+    __shared__ __align__(16) uint8_t sWg[STAGES][BN][PITCH];
+    __shared__ __align__(16) uint8_t sWu[STAGES][BN][PITCH];
+
+    const unsigned t = threadIdx.x;
+    const unsigned warp = t / 32, lane = t % 32;
+    const unsigned gid = lane >> 2, tid = lane & 3u;
+    const unsigned n0 = blockIdx.x * BN;
+    const unsigned Mm1 = (unsigned)(M - 1), Nm1 = (unsigned)(N - 1);
+    const unsigned stages = (unsigned)K / KS;
+    const uint8_t* Wgb = reinterpret_cast<const uint8_t*>(Wg);
+    const uint8_t* Wub = reinterpret_cast<const uint8_t*>(Wu);
+    const size_t row_bytes = (size_t)K * 2;
+
+    auto load = [&](unsigned buf, unsigned st) {
+        const size_t kb = (size_t)st * KS * 2;
+        constexpr unsigned CPR = KS * 2 / 16;
+#pragma unroll
+        for (unsigned c = t; c < BN * CPR; c += 128u) {
+            const unsigned r = c / CPR, off = (c % CPR) << 4;
+            const size_t roff = (size_t)min(n0 + r, Nm1) * row_bytes + kb + off;
+            b16g_cp16(&sWg[buf][r][off], Wgb + roff);
+            b16g_cp16(&sWu[buf][r][off], Wub + roff);
+        }
+    };
+
+    const uint32_t* a_lo[MF];
+    const uint32_t* a_hi[MF];
+#pragma unroll
+    for (int mf = 0; mf < MF; mf++) {
+        a_lo[mf] = reinterpret_cast<const uint32_t*>(A + (size_t)min(mf * 16u + gid, Mm1) * K);
+        a_hi[mf] = reinterpret_cast<const uint32_t*>(A + (size_t)min(mf * 16u + gid + 8u, Mm1) * K);
+    }
+
+    float acc_g[MF][4];
+    float acc_u[MF][4];
+#pragma unroll
+    for (int mf = 0; mf < MF; mf++) {
+        acc_g[mf][0] = acc_g[mf][1] = acc_g[mf][2] = acc_g[mf][3] = 0.0f;
+        acc_u[mf][0] = acc_u[mf][1] = acc_u[mf][2] = acc_u[mf][3] = 0.0f;
+    }
+
+#pragma unroll
+    for (unsigned s = 0; s < (unsigned)(STAGES - 1); s++) {
+        if (s < stages) load(s, s);
+        asm volatile("cp.async.commit_group;");
+    }
+    for (unsigned st = 0; st < stages; st++) {
+        asm volatile("cp.async.wait_group %0;" : : "n"(STAGES - 2));
+        __syncthreads();
+        const unsigned buf = st % STAGES;
+#pragma unroll
+        for (int kk = 0; kk < KK; kk++) {
+            const unsigned kl = (warp * KK + kk) * 16u;
+            const unsigned kg = st * KS + kl;
+            uint32_t a[MF][4];
+#pragma unroll
+            for (int mf = 0; mf < MF; mf++) {
+                a[mf][0] = __ldg(a_lo[mf] + (kg + 2u * tid) / 2u);
+                a[mf][1] = __ldg(a_hi[mf] + (kg + 2u * tid) / 2u);
+                a[mf][2] = __ldg(a_lo[mf] + (kg + 8u + 2u * tid) / 2u);
+                a[mf][3] = __ldg(a_hi[mf] + (kg + 8u + 2u * tid) / 2u);
+            }
+            const uint8_t* rg = &sWg[buf][gid][0];
+            const uint32_t bg0 = *reinterpret_cast<const uint32_t*>(rg + (kl + 2u * tid) * 2u);
+            const uint32_t bg1 = *reinterpret_cast<const uint32_t*>(rg + (kl + 8u + 2u * tid) * 2u);
+            const uint8_t* ru = &sWu[buf][gid][0];
+            const uint32_t bu0 = *reinterpret_cast<const uint32_t*>(ru + (kl + 2u * tid) * 2u);
+            const uint32_t bu1 = *reinterpret_cast<const uint32_t*>(ru + (kl + 8u + 2u * tid) * 2u);
+#pragma unroll
+            for (int mf = 0; mf < MF; mf++) {
+                b16g_mma(acc_g[mf], a[mf][0], a[mf][1], a[mf][2], a[mf][3], bg0, bg1);
+                b16g_mma(acc_u[mf], a[mf][0], a[mf][1], a[mf][2], a[mf][3], bu0, bu1);
+            }
+        }
+        const unsigned nx = st + STAGES - 1;
+        if (nx < stages) load(nx % STAGES, nx);
+        asm volatile("cp.async.commit_group;");
+    }
+    asm volatile("cp.async.wait_group 0;");
+    __syncthreads();
+
+    constexpr int PER_LANE = MF * 4;
+    static_assert(4 * PER_LANE * 32 * sizeof(float) <= sizeof(sWg), "swiglu reduction scratch");
+    float (*red)[PER_LANE][32] = reinterpret_cast<float (*)[PER_LANE][32]>(&sWg[0][0][0]);
+    auto put = [&](unsigned slot) {
+#pragma unroll
+        for (int mf = 0; mf < MF; mf++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                red[slot][mf * 4 + j][lane] = acc_g[mf][j];
+                red[slot + 2u][mf * 4 + j][lane] = acc_u[mf][j];
+            }
+    };
+    auto add = [&](unsigned slot) {
+#pragma unroll
+        for (int mf = 0; mf < MF; mf++)
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                acc_g[mf][j] += red[slot][mf * 4 + j][lane];
+                acc_u[mf][j] += red[slot + 2u][mf * 4 + j][lane];
+            }
+    };
+    if (warp >= 2) put(warp - 2);
+    __syncthreads();
+    if (warp < 2) add(warp);
+    __syncthreads();
+    if (warp == 1) put(0);
+    __syncthreads();
+    if (warp != 0) return;
+    add(0);
+
+#pragma unroll
+    for (int mf = 0; mf < MF; mf++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const unsigned m = mf * 16u + gid + ((j & 2) ? 8u : 0u);
+            const unsigned n = n0 + tid * 2u + (j & 1);
+            if (m < (unsigned)M && n < (unsigned)N) {
+                const float g = __bfloat162float(__float2bfloat16(acc_g[mf][j]));
+                const float u = __bfloat162float(__float2bfloat16(acc_u[mf][j]));
+                const float sig = 1.0f / (1.0f + __expf(-g));
+                C[(size_t)m * ldc + n] = __float2bfloat16(g * sig * u);
+            }
+        }
+}
+
+extern "C" __global__ void __launch_bounds__(128) bf16_gemv_m32_swiglu_bn8(
+    const __nv_bfloat16* __restrict__ A,
+    const unsigned char* __restrict__ Wg,
+    const unsigned char* __restrict__ Wu,
+    __nv_bfloat16* __restrict__ C,
+    int M, int N, int K, int ldc) {
+    atlas_pdl_enter();
+    if (M <= 16) {
+        bf16_gemv_m32_swiglu_impl<1>(
+            A, reinterpret_cast<const __nv_bfloat16*>(Wg),
+            reinterpret_cast<const __nv_bfloat16*>(Wu), C, M, N, K, ldc);
+    } else {
+        bf16_gemv_m32_swiglu_impl<2>(
+            A, reinterpret_cast<const __nv_bfloat16*>(Wg),
+            reinterpret_cast<const __nv_bfloat16*>(Wu), C, M, N, K, ldc);
     }
 }

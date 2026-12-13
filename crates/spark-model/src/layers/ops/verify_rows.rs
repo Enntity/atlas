@@ -29,7 +29,18 @@ pub fn bf16_gemv_m32(
     qg_head_dim: u32,
     stream: u64,
 ) -> Result<()> {
-    bf16_gemv_m32_bn(gpu, kernel, act, weight, out, [m, n, k], ldc, qg_head_dim, 16, stream)
+    bf16_gemv_m32_bn(
+        gpu,
+        kernel,
+        act,
+        weight,
+        out,
+        [m, n, k],
+        ldc,
+        qg_head_dim,
+        16,
+        stream,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -64,6 +75,68 @@ pub fn bf16_gemv_m32_bn(
         .arg_u32(k)
         .arg_u32(ldc)
         .arg_u32(qg_head_dim)
+        .launch(stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemv_m32_dual_bn8(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    act: DevicePtr,
+    w0: DevicePtr,
+    w1: DevicePtr,
+    c0: DevicePtr,
+    c1: DevicePtr,
+    [m, n, k]: [u32; 3],
+    ldc: u32,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        (1..=BF16_GEMV_MAX_M).contains(&m) && k.is_multiple_of(512) && ldc >= n,
+        "bf16_gemv_m32_dual_bn8: m={m} n={n} k={k} ldc={ldc} unsupported"
+    );
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil(n, 8) * 2, 1, 1])
+        .block([128, 1, 1])
+        .arg_ptr(act)
+        .arg_ptr(w0)
+        .arg_ptr(w1)
+        .arg_ptr(c0)
+        .arg_ptr(c1)
+        .arg_u32(m)
+        .arg_u32(n)
+        .arg_u32(k)
+        .arg_u32(ldc)
+        .launch(stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemv_m32_swiglu_bn8(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    act: DevicePtr,
+    w_gate: DevicePtr,
+    w_up: DevicePtr,
+    out: DevicePtr,
+    [m, n, k]: [u32; 3],
+    ldc: u32,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        (1..=BF16_GEMV_MAX_M).contains(&m) && k.is_multiple_of(512) && ldc >= n,
+        "bf16_gemv_m32_swiglu_bn8: m={m} n={n} k={k} ldc={ldc} unsupported"
+    );
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil(n, 8), 1, 1])
+        .block([128, 1, 1])
+        .arg_ptr(act)
+        .arg_ptr(w_gate)
+        .arg_ptr(w_up)
+        .arg_ptr(out)
+        .arg_u32(m)
+        .arg_u32(n)
+        .arg_u32(k)
+        .arg_u32(ldc)
         .launch(stream)
 }
 

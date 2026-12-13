@@ -449,9 +449,10 @@ impl TransformerLayer for Qwen3AttentionLayer {
         let Some(ref hc) = self.hc else {
             return Ok(false);
         };
-        if hc.attn.lowrank.is_none() {
+        let Some(ref w) = hc.attn.lowrank else {
             return Ok(false);
-        }
+        };
+        crate::layers::ops::hc_pre_cache::clear();
         crate::layers::ops::hc_pre_site_rows(
             gpu,
             self.hc_pre_k,
@@ -468,6 +469,16 @@ impl TransformerLayer for Qwen3AttentionLayer {
             hc_rows,
             stream,
         )?;
+        crate::layers::ops::hc_pre_cache::record(
+            streams,
+            w.norm_w,
+            y_out,
+            post_out,
+            num_rows,
+            hidden_size,
+            hc_rows,
+            stream,
+        );
         Ok(true)
     }
 

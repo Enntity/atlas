@@ -1119,8 +1119,14 @@ __device__ __forceinline__ void hc_up_mix_body(
     unsigned char* __restrict__ y_sf,          // MX: tiled UE8M0 scales
     const unsigned int sf_inner_pad            // MX: round_up(H / 32, 4)
 ) {
-    __shared__ __align__(16) __nv_bfloat16 smem_A[HUM_STAGES][HUM_BM][HUM_STRIDE];
-    __shared__ __align__(16) __nv_bfloat16 smem_B[HUM_STAGES][HUM_BN][HUM_STRIDE];
+    __shared__ __align__(16) union {
+        struct {
+            __nv_bfloat16 A[HUM_STAGES][HUM_BM][HUM_STRIDE];
+            __nv_bfloat16 B[HUM_STAGES][HUM_BN][HUM_STRIDE];
+        } ab;
+        __nv_bfloat16 n[HUM_BM][HUM_HC][HUM_BD];
+    } sm;
+    static_assert(sizeof(sm.n) <= sizeof(sm.ab), "normed staging must fit in smem_A + smem_B");
 
     const unsigned int H = hidden_size;
     const unsigned int hc_dim = HUM_HC * H;
@@ -1135,24 +1141,6 @@ __device__ __forceinline__ void hc_up_mix_body(
     #pragma unroll
     for (int i = 0; i < HUM_NT; ++i) { acc[i][0] = 0.0f; acc[i][1] = 0.0f; acc[i][2] = 0.0f; acc[i][3] = 0.0f; }
 
-    // The epilogue's `normed` words, issued now (`ld.global.nc` in asm
-    // volatile, so the compiler cannot sink them to their use).
-    unsigned int nwr[2][HUM_BD / 8][HUM_HC];
-    #pragma unroll
-    for (unsigned int half = 0; half < 2; ++half) {
-        const unsigned int row = m0 + warp * 16 + g + half * 8;
-        const __nv_bfloat16* nrow = normed + (size_t)(row < T ? row : 0) * hc_dim;
-        #pragma unroll
-        for (unsigned int q = 0; q < HUM_BD / 8; ++q) {
-            #pragma unroll
-            for (unsigned int s = 0; s < HUM_HC; ++s) {
-                asm volatile("ld.global.nc.u32 %0, [%1];"
-                             : "=r"(nwr[half][q][s])
-                             : "l"(nrow + s * H + d0 + q * 8 + t4 * 2));
-            }
-        }
-    }
-
     const unsigned int n_steps = rank / HUM_BK;
     auto prefetch = [&](unsigned int step, unsigned int stage) {
         const unsigned int k0 = step * HUM_BK;
@@ -1161,7 +1149,7 @@ __device__ __forceinline__ void hc_up_mix_body(
         for (unsigned int c = threadIdx.x; c < HUM_BM * HUM_BK / 8; c += 256) {
             const unsigned int row = c / (HUM_BK / 8);
             const unsigned int col = (c % (HUM_BK / 8)) * 8;
-            __nv_bfloat16* dst = &smem_A[stage][row][col];
+            __nv_bfloat16* dst = &sm.ab.A[stage][row][col];
             if (m0 + row < T) {
                 hum_cp16(dst, low + (size_t)(m0 + row) * rank + k0 + col);
             } else {
@@ -1175,7 +1163,7 @@ __device__ __forceinline__ void hc_up_mix_body(
             const unsigned int kc = (c % (HUM_BK / 8)) * 8;
             const unsigned int s = nrow / HUM_BD;
             const unsigned int dn = nrow % HUM_BD;
-            hum_cp16(&smem_B[stage][nrow][kc], up_wt + (size_t)(s * H + d0 + dn) * rank + k0 + kc);
+            hum_cp16(&sm.ab.B[stage][nrow][kc], up_wt + (size_t)(s * H + d0 + dn) * rank + k0 + kc);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -1195,8 +1183,8 @@ __device__ __forceinline__ void hc_up_mix_body(
             asm volatile("cp.async.wait_group 0;\n" ::);
         }
         __syncthreads();
-        const unsigned short* sA = reinterpret_cast<const unsigned short*>(&smem_A[cur][0][0]);
-        const unsigned short* sB = reinterpret_cast<const unsigned short*>(&smem_B[cur][0][0]);
+        const unsigned short* sA = reinterpret_cast<const unsigned short*>(&sm.ab.A[cur][0][0]);
+        const unsigned short* sB = reinterpret_cast<const unsigned short*>(&sm.ab.B[cur][0][0]);
         #pragma unroll
         for (unsigned int ks = 0; ks < HUM_BK / 16; ++ks) {
             const unsigned int kk = ks * 16 + t4 * 2;
@@ -1221,10 +1209,26 @@ __device__ __forceinline__ void hc_up_mix_body(
         __syncthreads();
     }
 
+    // Coalesced 16-byte cp.async.ca load of `normed` [BM, 4, BD] BF16 into now-free smem.
+    constexpr unsigned int N_CHUNKS_PER_S = HUM_BD / 8;
+    constexpr unsigned int N_CHUNKS_PER_ROW = HUM_HC * N_CHUNKS_PER_S;
+    #pragma unroll
+    for (unsigned int c = threadIdx.x; c < HUM_BM * N_CHUNKS_PER_ROW; c += 256) {
+        const unsigned int lr = c / N_CHUNKS_PER_ROW;
+        const unsigned int rem = c % N_CHUNKS_PER_ROW;
+        const unsigned int s = rem / N_CHUNKS_PER_S;
+        const unsigned int col = (rem % N_CHUNKS_PER_S) * 8;
+        const unsigned int row = (m0 + lr < T) ? (m0 + lr) : 0u;
+        hum_cp16(&sm.n[lr][s][col], normed + (size_t)row * hc_dim + (size_t)s * H + d0 + col);
+    }
+    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::);
+    __syncthreads();
+
     // ── epilogue: y = mean_s sigmoid(bf16(up)) * normed, s = 0..3 in order ──
     #pragma unroll
     for (unsigned int half = 0; half < 2; ++half) {
-        const unsigned int row = m0 + warp * 16 + g + half * 8;
+        const unsigned int lr = warp * 16 + g + half * 8;
+        const unsigned int row = m0 + lr;
         // MX: rows past T still run (on row 0's `normed`, zero `low`) so the
         // whole warp reaches the quad shuffles; only their stores are skipped.
         if (!MX && row >= T) continue;
@@ -1238,7 +1242,7 @@ __device__ __forceinline__ void hc_up_mix_body(
                 const unsigned int nt = s * (HUM_BD / 8) + q;
                 const float u0 = __bfloat162float(__float2bfloat16(acc[nt][half * 2 + 0]));
                 const float u1 = __bfloat162float(__float2bfloat16(acc[nt][half * 2 + 1]));
-                const unsigned int nw = nwr[half][q][s];
+                const unsigned int nw = *reinterpret_cast<const unsigned int*>(&sm.n[lr][s][q * 8 + t4 * 2]);
                 mixed0 += qhc_sigmoid(u0) * (float)__ushort_as_bfloat16((unsigned short)(nw & 0xFFFFu));
                 mixed1 += qhc_sigmoid(u1) * (float)__ushort_as_bfloat16((unsigned short)(nw >> 16));
             }

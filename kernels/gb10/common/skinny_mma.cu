@@ -712,3 +712,239 @@ extern "C" __global__ void __launch_bounds__(SK_WARPS * 32, 1) skinny_w8a16_w8(S
 extern "C" __global__ void __launch_bounds__(SK_WARPS * 32, 1) skinny_w8a16_w16(SK_W8_PARAMS) {
     sk_w8a16_wide<16>(A, M, K, c_stride, B0, BS0, C0, N0, B1, BS1, C1, N1);
 }
+
+// ── Fast NVFP4 direct decode/verify kernels ─────────────────────────────────
+// Higher occupancy (4 warps for K >= 1024, 1 warp for K <= 512), streaming
+// on-the-fly activation loads (drops register pressure from ~140 to ~72 regs),
+// direct tensor-core FP32 accumulation (still 100% row-invariant), and a fused
+// SwiGLU variant that computes 8 gate rows (top MMA half) and 8 matching up
+// rows (bottom MMA half) in the same m16n8k16 instruction, applying SiLU(g)*u
+// directly in registers with zero scratch buffer and zero extra kernel launch.
+
+struct SkW4 {
+    uint4 w0[2], w1[2];
+    unsigned s0, s1;
+};
+
+__device__ __forceinline__ void sk_load_w4(SkW4& t, const SkTile& w, unsigned ch, unsigned c) {
+    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+    const unsigned kb = ch * 256u + 64u * c;
+    const unsigned off = kb >> 1;
+    t.w0[0] = t.w0[1] = t.w1[0] = t.w1[1] = z;
+    t.s0 = t.s1 = 0u;
+    if (w.v0) {
+        t.w0[0] = sk_ldw(w.w0p + off);
+        t.w0[1] = sk_ldw(w.w0p + off + 16u);
+        t.s0 = sk_ldw32(w.s0p + (kb >> 4));
+    }
+    if (w.v1) {
+        t.w1[0] = sk_ldw(w.w1p + off);
+        t.w1[1] = sk_ldw(w.w1p + off + 16u);
+        t.s1 = sk_ldw32(w.s1p + (kb >> 4));
+    }
+}
+
+template <int NT, unsigned NW, bool SWIGLU>
+__device__ __forceinline__ void sk_run_fast(const __nv_bfloat16* __restrict__ A, unsigned M, unsigned K,
+                                            unsigned c_stride, const SkPart& p0, const SkPart& p1) {
+    __shared__ float s_red[NW > 1 ? NW : 1][NT <= 2 ? 4 * NT : 8][32];
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned g = lane >> 2, c = lane & 3u;
+    const unsigned chunks = K >> 8;
+    unsigned part = 0u, r0 = 0u;
+    SkTile w;
+    if constexpr (SWIGLU) {
+        r0 = blockIdx.x * 8u + g;
+        w.v0 = w.v1 = (r0 < p0.N);
+        const unsigned long long row_bytes = K >> 1;
+        const unsigned long long s_bytes = K >> 4;
+        w.w0p = p0.W + (unsigned long long)(w.v0 ? r0 : 0u) * row_bytes;
+        w.w1p = p1.W + (unsigned long long)(w.v1 ? r0 : 0u) * row_bytes;
+        w.s0p = p0.S + (unsigned long long)(w.v0 ? r0 : 0u) * s_bytes;
+        w.s1p = p1.S + (unsigned long long)(w.v1 ? r0 : 0u) * s_bytes;
+        w.bsp = nullptr;
+    } else {
+        w = sk_tile_at<false>(p0, p1, (p0.N + SK_ROWS - 1u) / SK_ROWS, K, blockIdx.x, g, part, r0);
+    }
+    float acc[NT][4];
+#pragma unroll
+    for (int tt = 0; tt < NT; tt++) acc[tt][0] = acc[tt][1] = acc[tt][2] = acc[tt][3] = 0.0f;
+    SkW4 cur, nxt;
+    if (warp < chunks) sk_load_w4(cur, w, warp, c);
+    for (unsigned ch = warp; ch < chunks; ch += NW) {
+        if (ch + NW < chunks) sk_load_w4(nxt, w, ch + NW, c);
+        unsigned sc0[4], sc1[4];
+        bm_scales(cur.s0, sc0);
+        bm_scales(cur.s1, sc1);
+        const unsigned w0[8] = {cur.w0[0].x, cur.w0[0].y, cur.w0[0].z, cur.w0[0].w,
+                                cur.w0[1].x, cur.w0[1].y, cur.w0[1].z, cur.w0[1].w};
+        const unsigned w1[8] = {cur.w1[0].x, cur.w1[0].y, cur.w1[0].z, cur.w1[0].w,
+                                cur.w1[1].x, cur.w1[1].y, cur.w1[1].z, cur.w1[1].w};
+        const unsigned kb = ch * 256u + 64u * c;
+        if constexpr (NT <= 2) {
+            const __nv_bfloat16* a_ptr[NT];
+            bool a_ok[NT];
+#pragma unroll
+            for (int tt = 0; tt < NT; tt++) {
+                const unsigned row = 8u * tt + g;
+                a_ok[tt] = row < M;
+                a_ptr[tt] = A + (unsigned long long)(a_ok[tt] ? row : 0u) * K + kb;
+            }
+            uint4 x_cur[NT];
+#pragma unroll
+            for (int tt = 0; tt < NT; tt++) x_cur[tt] = a_ok[tt] ? sk_lda(a_ptr[tt]) : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int q = 0; q < 8; q++) {
+                uint4 x_nxt[NT];
+                if (q + 1 < 8) {
+#pragma unroll
+                    for (int tt = 0; tt < NT; tt++)
+                        x_nxt[tt] = a_ok[tt] ? sk_lda(a_ptr[tt] + 8 * (q + 1)) : make_uint4(0u, 0u, 0u, 0u);
+                }
+                const unsigned s0[4] = {sc0[q >> 1], sc0[q >> 1], sc0[q >> 1], sc0[q >> 1]};
+                const unsigned s1[4] = {sc1[q >> 1], sc1[q >> 1], sc1[q >> 1], sc1[q >> 1]};
+                unsigned d0[4], d1[4];
+                bm_dequant4(w0[q], s0, d0);
+                bm_dequant4(w1[q], s1, d1);
+#pragma unroll
+                for (int tt = 0; tt < NT; tt++) {
+                    bm_mma(acc[tt], d0[0], d1[0], d0[1], d1[1], x_cur[tt].x, x_cur[tt].y);
+                    bm_mma(acc[tt], d0[2], d1[2], d0[3], d1[3], x_cur[tt].z, x_cur[tt].w);
+                }
+                if (q + 1 < 8) {
+#pragma unroll
+                    for (int tt = 0; tt < NT; tt++) x_cur[tt] = x_nxt[tt];
+                }
+            }
+        } else {
+#pragma unroll
+            for (int q = 0; q < 8; q++) {
+                const unsigned s0[4] = {sc0[q >> 1], sc0[q >> 1], sc0[q >> 1], sc0[q >> 1]};
+                const unsigned s1[4] = {sc1[q >> 1], sc1[q >> 1], sc1[q >> 1], sc1[q >> 1]};
+                unsigned d0[4], d1[4];
+                bm_dequant4(w0[q], s0, d0);
+                bm_dequant4(w1[q], s1, d1);
+#pragma unroll
+                for (int tt = 0; tt < NT; tt++) {
+                    if (8u * tt >= M) break;
+                    const unsigned row = 8u * tt + g;
+                    const uint4 xq = (row < M) ? sk_lda(A + (unsigned long long)row * K + kb + 8 * q)
+                                               : make_uint4(0u, 0u, 0u, 0u);
+                    bm_mma(acc[tt], d0[0], d1[0], d0[1], d1[1], xq.x, xq.y);
+                    bm_mma(acc[tt], d0[2], d1[2], d0[3], d1[3], xq.z, xq.w);
+                }
+            }
+        }
+        cur = nxt;
+    }
+
+    constexpr int STEP = (NT <= 2) ? NT : 2;
+    const SkPart& p = (!SWIGLU && part) ? p1 : p0;
+#pragma unroll
+    for (int tp = 0; tp < NT; tp += STEP) {
+        if (8u * tp >= M) break;
+        if constexpr (NW > 1) {
+#pragma unroll
+            for (int tt = 0; tt < STEP; tt++)
+#pragma unroll
+                for (int i = 0; i < 4; i++) s_red[warp][4 * tt + i][lane] = acc[tp + tt][i];
+            __syncthreads();
+        }
+        if (warp == 0u) {
+            if constexpr (SWIGLU) {
+#pragma unroll
+                for (int tt = 0; tt < STEP; tt++)
+#pragma unroll
+                    for (int k2 = 0; k2 < 2; k2++) {
+                        float vg = 0.0f, vu = 0.0f;
+                        if constexpr (NW == 1) {
+                            vg = acc[tp + tt][k2];
+                            vu = acc[tp + tt][2 + k2];
+                        } else {
+#pragma unroll
+                            for (unsigned ww = 0; ww < NW; ww++) {
+                                vg = __fadd_rn(vg, s_red[ww][4 * tt + k2][lane]);
+                                vu = __fadd_rn(vu, s_red[ww][4 * tt + 2 + k2][lane]);
+                            }
+                        }
+                        const unsigned m = 8u * (tp + tt) + 2u * c + k2;
+                        if (r0 < p0.N && m < M) {
+                            const float g_val = __fmul_rn(vg, p0.fscale);
+                            const float u_val = __fmul_rn(vu, p1.fscale);
+                            const float silu = g_val / (1.0f + expf(-g_val));
+                            p0.C[(unsigned long long)m * c_stride + r0] = __float2bfloat16_rn(silu * u_val);
+                        }
+                    }
+            } else {
+#pragma unroll
+                for (int tt = 0; tt < STEP; tt++)
+#pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        const unsigned n = i < 2 ? r0 : r0 + 8u;
+                        const unsigned m = 8u * (tp + tt) + 2u * c + (i & 1u);
+                        float v = 0.0f;
+                        if constexpr (NW == 1) {
+                            v = acc[tp + tt][i];
+                        } else {
+#pragma unroll
+                            for (unsigned ww = 0; ww < NW; ww++) v = __fadd_rn(v, s_red[ww][4 * tt + i][lane]);
+                        }
+                        if (n < p.N && m < M)
+                            p.C[(unsigned long long)m * c_stride + p.col(n)] =
+                                __float2bfloat16_rn(__fmul_rn(v, p.fscale));
+                    }
+            }
+        }
+        if constexpr (NW > 1 && NT > 2) __syncthreads();
+    }
+}
+
+template <int NT, unsigned NW, bool SWIGLU>
+__device__ __forceinline__ void sk_w4a16_fast_entry(SK_W4_PARAMS) {
+    atlas_pdl_enter();
+    const SkPart p0{P0, S0, nullptr, __fmul_rn(s0, 256.0f), C0, N0, SkCol{0u, 0u}};
+    const SkPart p1{P1, S1, nullptr, __fmul_rn(s1, 256.0f), C1, N1, SkCol{0u, 0u}};
+    sk_run_fast<NT, NW, SWIGLU>(A, M, K, c_stride, p0, p1);
+}
+
+// 4-warp fast kernels for K >= 1024 (128 threads, >=4 CTAs/SM -> 16-24 warps/SM)
+extern "C" __global__ void __launch_bounds__(128, 4) skinny_w4a16_fast_t1(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<1, 4, false>(SK_W4_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) skinny_w4a16_fast_t2(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<2, 4, false>(SK_W4_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(128, 2) skinny_w4a16_fast_w4(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<4, 4, false>(SK_W4_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(128, 2) skinny_w4a16_fast_w8(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<8, 4, false>(SK_W4_ARGS);
+}
+
+// 1-warp fast kernels for small K (K = 256, 512, 768): zero idle warps, zero SMEM/sync
+extern "C" __global__ void __launch_bounds__(32, 8) skinny_w4a16_fast_k1_t1(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<1, 1, false>(SK_W4_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(32, 8) skinny_w4a16_fast_k1_t2(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<2, 1, false>(SK_W4_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(32, 4) skinny_w4a16_fast_k1_w4(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<4, 1, false>(SK_W4_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(32, 4) skinny_w4a16_fast_k1_w8(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<8, 1, false>(SK_W4_ARGS);
+}
+
+// Fused SwiGLU kernels (C0 = SiLU(A @ P0^T) * (A @ P1^T), grid = ceil(N0 / 8))
+extern "C" __global__ void __launch_bounds__(128, 4) skinny_w4a16_swiglu_fast_t1(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<1, 4, true>(SK_W4_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) skinny_w4a16_swiglu_fast_t2(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<2, 4, true>(SK_W4_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(128, 2) skinny_w4a16_swiglu_fast_w4(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<4, 4, true>(SK_W4_ARGS);
+}
+extern "C" __global__ void __launch_bounds__(128, 2) skinny_w4a16_swiglu_fast_w8(SK_W4_PARAMS) {
+    sk_w4a16_fast_entry<8, 4, true>(SK_W4_ARGS);
+}

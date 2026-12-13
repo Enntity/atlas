@@ -117,6 +117,9 @@ impl TransformerModel {
             hc_rows,
             stream,
         )?;
+        if row0 != 0 || hw_elem != 4 {
+            crate::layers::ops::hc_pre_cache::clear();
+        }
         Ok(ran.then_some(tmp))
     }
 
@@ -219,8 +222,7 @@ impl TransformerModel {
             } else {
                 crate::layers::ops::hc_elem_bytes(&self.config.model_type)
             };
-            if let Some((block_out, _)) =
-                crate::layers::ops::qwen4exp_prefill_seam::peek_pending()
+            if let Some((block_out, _)) = crate::layers::ops::qwen4exp_prefill_seam::peek_pending()
                 && (bf16_hw || elem_bytes == 4)
             {
                 let k_name = if bf16_hw {
@@ -259,7 +261,10 @@ impl TransformerModel {
                     "hc_post_stage_inject",
                     "hc_contract_strided_bf16_hw",
                 );
-                anyhow::ensure!(k.0 != 0, "DFlash mHC BF16 highway capture kernel unavailable");
+                anyhow::ensure!(
+                    k.0 != 0,
+                    "DFlash mHC BF16 highway capture kernel unavailable"
+                );
                 anyhow::ensure!(
                     dst_stride.is_multiple_of(2),
                     "DFlash capture stride must be BF16-aligned"

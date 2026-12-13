@@ -51,13 +51,21 @@ struct Tc3Fp8Smem {
     unsigned item[2];
 };
 
+__device__ __forceinline__ uint4 tc3_fp8_ld_ca(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.ca.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
 __device__ __forceinline__ void tc3_fp8_load(
     Tc3Fp8Frag& f, float* sm_sc, const unsigned char* b, const float* s, unsigned t, unsigned lane
 ) {
 #pragma unroll
     for (unsigned sb = 0; sb < FP8_TC3_SB; sb++) {
-        f.w0[sb] = __ldcs(reinterpret_cast<const uint4*>(b + 128u * sb + 16u * t));
-        f.w1[sb] = __ldcs(reinterpret_cast<const uint4*>(b + 128u * sb + 64u + 16u * t));
+        f.w0[sb] = tc3_fp8_ld_ca(b + 128u * sb + 16u * t);
+        f.w1[sb] = tc3_fp8_ld_ca(b + 128u * sb + 64u + 16u * t);
     }
     if (lane < FP8_TC3_SB) {
         sm_sc[lane] = __ldg(s + lane);
@@ -74,8 +82,8 @@ __device__ __forceinline__ void tc3_fp8_half_mma(
     unsigned kh
 ) {
     const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-    const uint4 a0_lo = r0 ? *reinterpret_cast<const uint4*>(A0 + kh) : z;
-    const uint4 a1_lo = r1 ? *reinterpret_cast<const uint4*>(A1 + kh) : z;
+    const uint4 a0_lo = r0 ? __ldg(reinterpret_cast<const uint4*>(A0 + kh)) : z;
+    const uint4 a1_lo = r1 ? __ldg(reinterpret_cast<const uint4*>(A1 + kh)) : z;
     tc_mma(
         sb_acc,
         a0_lo.x,
@@ -94,8 +102,8 @@ __device__ __forceinline__ void tc3_fp8_half_mma(
         fp8_tc3_widen(static_cast<unsigned short>(w.y & 0xFFFFu)),
         fp8_tc3_widen(static_cast<unsigned short>(w.y >> 16))
     );
-    const uint4 a0_hi = r0 ? *reinterpret_cast<const uint4*>(A0 + kh + 8u) : z;
-    const uint4 a1_hi = r1 ? *reinterpret_cast<const uint4*>(A1 + kh + 8u) : z;
+    const uint4 a0_hi = r0 ? __ldg(reinterpret_cast<const uint4*>(A0 + kh + 8u)) : z;
+    const uint4 a1_hi = r1 ? __ldg(reinterpret_cast<const uint4*>(A1 + kh + 8u)) : z;
     tc_mma(
         sb_acc,
         a0_hi.x,

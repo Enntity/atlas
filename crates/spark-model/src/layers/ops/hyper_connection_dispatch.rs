@@ -91,38 +91,56 @@ pub fn hc_pre_site(
     stream: u64,
 ) -> Result<()> {
     match &site.lowrank {
-        Some(w) => lowrank::hc_pre_lowrank(
-            gpu,
-            kernel,
-            streams,
-            w,
-            y_out,
-            post_out,
-            scratch,
-            num_tokens,
-            hidden_size,
-            hc.hc_mult as u32,
-            norm_eps,
-            stream,
-        ),
-        None => sinkhorn::hc_pre(
-            gpu,
-            kernel,
-            streams,
-            site.hc_fn,
-            site.hc_scale,
-            site.hc_base,
-            y_out,
-            post_out,
-            comb_out,
-            num_tokens,
-            hidden_size,
-            hc.hc_mult as u32,
-            hc.sinkhorn_iters as u32,
-            norm_eps,
-            hc.hc_eps,
-            stream,
-        ),
+        Some(w) => {
+            if super::hc_pre_cache::take_if_match(
+                gpu,
+                streams,
+                w.norm_w,
+                y_out,
+                post_out,
+                num_tokens,
+                hidden_size,
+                None,
+                stream,
+            )? {
+                return Ok(());
+            }
+            lowrank::hc_pre_lowrank(
+                gpu,
+                kernel,
+                streams,
+                w,
+                y_out,
+                post_out,
+                scratch,
+                num_tokens,
+                hidden_size,
+                hc.hc_mult as u32,
+                norm_eps,
+                stream,
+            )
+        }
+        None => {
+            super::hc_pre_cache::clear();
+            sinkhorn::hc_pre(
+                gpu,
+                kernel,
+                streams,
+                site.hc_fn,
+                site.hc_scale,
+                site.hc_base,
+                y_out,
+                post_out,
+                comb_out,
+                num_tokens,
+                hidden_size,
+                hc.hc_mult as u32,
+                hc.sinkhorn_iters as u32,
+                norm_eps,
+                hc.hc_eps,
+                stream,
+            )
+        }
     }
 }
 
@@ -157,6 +175,21 @@ pub fn hc_pre_site_rows(
     max_rows: u32,
     stream: u64,
 ) -> Result<()> {
+    if let Some(w) = &site.lowrank
+        && super::hc_pre_cache::take_if_match(
+            gpu,
+            streams,
+            w.norm_w,
+            y_out,
+            post_out,
+            num_tokens,
+            hidden_size,
+            Some(max_rows),
+            stream,
+        )?
+    {
+        return Ok(());
+    }
     if num_tokens > HC_V_ROWS_MAX
         && num_tokens <= 64
         && let Some(w) = &site.lowrank
@@ -266,6 +299,7 @@ pub fn hc_post_site(
     hidden_size: u32,
     stream: u64,
 ) -> Result<()> {
+    super::hc_pre_cache::clear();
     match HcVariant::of(hc) {
         // `post` IS the injection vector here; `comb` is not read.
         HcVariant::LowRank => lowrank::hc_post_lowrank(
@@ -321,6 +355,7 @@ pub fn hc_post_pre_site(
     norm_eps: f32,
     stream: u64,
 ) -> Result<()> {
+    super::hc_pre_cache::clear();
     if let Some(w) = &site.lowrank
         && HcVariant::of(hc) == HcVariant::LowRank
         && num_tokens <= HC_V_ROWS_MAX
@@ -397,6 +432,7 @@ pub fn hc_head_site_rows(
     max_rows: u32,
     stream: u64,
 ) -> Result<()> {
+    super::hc_pre_cache::clear();
     if num_tokens > HC_V_ROWS_MAX
         && num_tokens <= 64
         && let Some(w) = &head.lowrank
@@ -464,6 +500,7 @@ pub fn hc_head_site(
     norm_eps: f32,
     stream: u64,
 ) -> Result<()> {
+    super::hc_pre_cache::clear();
     match &head.lowrank {
         Some(w) => lowrank::hc_head_lowrank(
             gpu,

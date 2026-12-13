@@ -145,6 +145,8 @@ mod glm_sparse_canonical;
 mod glm_sparse_native;
 #[path = "ops/glm_sparse_prefill_tc.rs"]
 mod glm_sparse_prefill_tc;
+#[path = "ops/hc_pre_cache.rs"]
+pub mod hc_pre_cache;
 #[cfg(atlas_hip)]
 #[path = "ops/hip_fp8_blas.rs"]
 mod hip_fp8_blas;
@@ -325,11 +327,11 @@ mod ssm_gdn_batched;
 mod ssm_gdn_defer_tests;
 #[path = "ops/ssm_gdn_snap.rs"]
 mod ssm_gdn_snap;
-#[path = "ops/ssm_h_bf16.rs"]
-mod ssm_h_bf16;
 #[cfg(all(test, feature = "cuda"))]
 #[path = "ops/ssm_gdn_wyn_table_tests.rs"]
 mod ssm_gdn_wyn_table_tests;
+#[path = "ops/ssm_h_bf16.rs"]
+mod ssm_h_bf16;
 #[path = "ops/ssm_mamba.rs"]
 mod ssm_mamba;
 #[path = "ops/ssm_mamba_snap.rs"]
