@@ -295,4 +295,13 @@ mod tests {
         assert_eq!(c.head_dim, 128);
         assert_eq!(c.vocab_size, 202048);
     }
+
+    #[test]
+    fn serde_defaults_keep_other_models_unchanged() {
+        let c: ModelConfig = serde_json::from_value(json!({"hidden_size": 1})).unwrap();
+        assert_eq!(c.output_multiplier, 1.0);
+        assert_eq!(c.qk_scale_factor, 1.0);
+        assert!(!c.final_norm_vanilla);
+        assert_eq!(c.post_norm_eps, 0.0);
+    }
 }
