@@ -135,7 +135,7 @@ impl Engine<'_> {
         spark_runtime::cublaslt::prewarm(gpu.default_stream());
         let [codes, scales, cert_q, cert_scale, cert_err] =
             head::init_sidecars(gpu, w.at("output.weight"), screen, draft, cert_mode)?;
-        let k_snap = if draft { gpu.alloc(6 * REC)? } else { P::NULL };
+        let k_snap = if draft { gpu.alloc(8 * REC)? } else { P::NULL };
         Ok(Engine {
             gpu,
             w,

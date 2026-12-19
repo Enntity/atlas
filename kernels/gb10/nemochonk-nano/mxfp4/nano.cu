@@ -208,7 +208,7 @@ extern "C" __global__ void nano_conv_lanes_k(
                +float(z)*float(w[4*i+2])+float(a)*float(w[4*i+3]);
         xl[row*dim+i]=B(s*sig(s));
         u=v; v=z; z=a;
-        B *dst=k_snap+size_t(l*3+row)*(NANO_REC/2);
+        B *dst=k_snap+size_t(l*4+row)*(NANO_REC/2);
         dst[i]=u; dst[i+dim]=v; dst[i+dim*2]=z;
     }
 }
@@ -325,7 +325,7 @@ extern "C" __global__ void nano_gdp_lanes_k(
             float d=(float(v[r*64+c])-sum32(dot)*inv)*sig(float(beta[r]))*inv;
             for(int i=0;i<4;i++) a[i]=fmaf(d,key[i],a[i]);
         }
-        float *dst=k_snap+size_t(l*3+row)*(NANO_REC/4)+col;
+        float *dst=k_snap+size_t(l*4+row)*(NANO_REC/4)+col;
         for(int i=0;i<4;i++) dst[32*i]=a[i];
         float dot=0,n=0;
         for(int i=0;i<4;i++) {

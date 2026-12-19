@@ -35,7 +35,8 @@ pub(super) fn quantize_nv4_mse(
     k: usize,
 ) -> Result<()> {
     let old = w.at(&key);
-    let (packed, sf) = (gpu.alloc(n * k / 2)?, gpu.alloc(n * k / 16)?);
+    let inner = k / 16;
+    let (packed, sf) = (gpu.alloc(n * k / 2)?, gpu.alloc(2 * n * inner)?);
     KernelLaunch::new(gpu, gpu.kernel("nano_w4", "nano_quant_nvfp4_mse")?)
         .grid([n as u32, 1, 1])
         .block([256, 1, 1])
@@ -46,6 +47,15 @@ pub(super) fn quantize_nv4_mse(
         .arg_u32(n as u32)
         .arg_u32(k as u32)
         .launch(gpu.default_stream())?;
+    launch(
+        gpu,
+        "mxfp8_act_quant",
+        "mxfp8_lt_scale_tile",
+        [(n * inner).div_ceil(256) as u32, 1, 1],
+        256,
+        &[sf, sf.offset(n * inner)],
+        &[n as u32, inner as u32, inner as u32, inner as u32],
+    )?;
     gpu.synchronize(gpu.default_stream())?;
     w.nv4.insert(key.clone(), sf);
     w.ptrs.insert(key, packed);

@@ -363,3 +363,59 @@ fn device_moe_nt1() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires idle SM121"]
+fn device_window_select_exact() -> Result<()> {
+    let g = backend()?;
+    for (n, all_ties) in [
+        (2049u32, false),
+        (16385, false),
+        (65536, false),
+        (4096, true),
+    ] {
+        let mut host = vec![0.0f32; n as usize];
+        for (i, v) in host.iter_mut().enumerate() {
+            *v = if all_ties {
+                if i == 77 { 0.0 } else { 1.0 }
+            } else {
+                // Mix distinct scores + deliberate exact ties + zeros + negatives.
+                let bucket = ((i * 2654435761usize) >> 18) & 16383;
+                if i % 11 == 0 {
+                    0.0
+                } else {
+                    (bucket as f32) * 0.001 - 2.0
+                }
+            };
+        }
+        let mut order: Vec<usize> = (0..n as usize).collect();
+        order.sort_by(|&a, &b| host[b].total_cmp(&host[a]).then_with(|| a.cmp(&b)));
+        let mut expect: Vec<u32> = order[..2048].iter().map(|&i| i as u32).collect();
+        expect.sort_unstable();
+        let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let scores = put(&g, &bytes)?;
+        let pos = put(&g, &(n - 1).to_le_bytes())?;
+        let ids = g.alloc(2048 * 4)?;
+        g.memset(ids, 0xff, 2048 * 4)?;
+        launch(
+            &g,
+            "nano",
+            "nano_window_select",
+            [1, 1, 1],
+            1024,
+            &[scores, ids, pos],
+            &[n, 0],
+        )?;
+        let mut raw = vec![0u8; 2048 * 4];
+        g.copy_d2h(ids, &mut raw)?;
+        let got: Vec<u32> = raw
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            got, expect,
+            "nano_window_select mismatch for n={n} ties={all_ties}"
+        );
+    }
+    Ok(())
+}
