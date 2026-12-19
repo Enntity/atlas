@@ -18,13 +18,13 @@ const COMMON: &[Lever] = &[
     ("ATLAS_GLM_CMD_RDMA", "1"),
     ("ATLAS_PLE_FAULT_POOL", "1"),
     ("ATLAS_EP_PROTOCOL", "v2"),
-    ("ATLAS_MARCONI_EXACT", "1"),
-    ("ATLAS_EXACT_DIRECT", "1"),
+    ("ATLAS_MARCONI_PREFILL_ONLY", "1"),
+    ("ATLAS_PREFIX_SUBBLOCK", "0"),
     ("ATLAS_GLM_PC_EVICT", "1"),
     ("ATLAS_GLM_PC_BRANCH", "1"),
     ("ATLAS_GLM_PC_BRANCH_MIN", "512"),
     ("ATLAS_MAX_BODY_BYTES", "268435456"),
-    ("ATLAS_DECODE_SHARE_MAX_CHUNK", "6144"),
+    ("ATLAS_DECODE_SHARE_MAX_CHUNK", "10240"),
     ("ATLAS_DECODE_TIME_SHARE", "0.05"),
     ("ATLAS_PREFILL_BURST", "1"),
     ("ATLAS_PREFILL_CODISPATCH", "1"),
@@ -48,13 +48,7 @@ const SPECULATIVE: &[Lever] = &[
 
 fn ladder_for(num_drafts: usize) -> String {
     let d = num_drafts.max(1);
-    format!(
-        "1:{d},2:{},4:{},8:{},16:{}",
-        d.min(5),
-        d.min(5),
-        d.min(5),
-        d.min(2)
-    )
+    format!("1:{d},2:{d},4:{},8:{},16:{}", d.min(6), d.min(5), d.min(2))
 }
 
 fn is_dsv41(args: &ServeArgs) -> bool {
@@ -219,12 +213,14 @@ mod tests {
         let vars = build_vars(true, 7, false);
         let map: HashMap<_, _> = vars.into_iter().collect();
         assert_eq!(map["ATLAS_DFLASH_TREE"], "16");
-        assert_eq!(map["ATLAS_MTP_K_LADDER"], "1:7,2:5,4:5,8:5,16:2");
+        assert_eq!(map["ATLAS_MTP_K_LADDER"], "1:7,2:7,4:6,8:5,16:2");
         assert_eq!(map["ATLAS_MTP_DCUT_RATIO"], "0.75");
-        assert_eq!(map["ATLAS_DECODE_SHARE_MAX_CHUNK"], "6144");
+        assert_eq!(map["ATLAS_DECODE_SHARE_MAX_CHUNK"], "10240");
         assert_eq!(map["ATLAS_DECODE_TIME_SHARE"], "0.05");
         assert_eq!(map["ATLAS_PREFILL_CODISPATCH"], "1");
         assert_eq!(map["ATLAS_PREFILL_QUEUE_FIRST_CHUNK"], "1");
+        assert_eq!(map["ATLAS_MARCONI_PREFILL_ONLY"], "1");
+        assert_eq!(map["ATLAS_PREFIX_SUBBLOCK"], "0");
         assert_eq!(map["ATLAS_GLM_PC_EVICT"], "1");
         assert_eq!(map["ATLAS_GLM_PC_BRANCH"], "1");
         assert_eq!(map["ATLAS_GLM_PC_BRANCH_MIN"], "512");
@@ -246,7 +242,7 @@ mod tests {
         assert_eq!(map["ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS"], "256");
         assert_eq!(map["ATLAS_DFLASH_TREE_COST"], "24.0,4.2,3.6,6.0");
         assert_eq!(map["ATLAS_DSV41_GATE_MS"], "24.0,4.2");
-        assert!(!map.contains_key("ATLAS_MARCONI_PREFILL_ONLY"));
+        assert_eq!(map["ATLAS_MARCONI_PREFILL_ONLY"], "1");
         assert_eq!(map["ATLAS_OOM_WATCHDOG_MB"], "1024");
         assert_eq!(map["NCCL_MAX_NCHANNELS"], "1");
         assert_eq!(map["NCCL_BUFFSIZE"], "524288");
