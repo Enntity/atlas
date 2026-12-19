@@ -255,6 +255,16 @@ impl Block {
             false
         };
         let mut attn_pre_quantized = false;
+        // Pre-reserve `handoff.table` across all `r_total` rows so earlier
+        // sequences' `Chosen::Table` pointers cannot dangle if a later sequence grows it.
+        if self.ratio > 0 && (r_total > 1 || self.gemm.is_some()) {
+            self.shared.handoff.lock().expect("handoff").table(
+                gpu,
+                r_total,
+                s.index_topk,
+                stream,
+            )?;
+        }
         if use_multi_attn {
             let max_keys = (0..n)
                 .map(|i| {
@@ -420,22 +430,11 @@ impl Block {
                 stream,
             )?;
         } else {
+            // Pass 1: run all compress + indexer selections before any sequence
+            // writes `sc.attended`, because `sc.scores_f32` aliases `sc.attended`.
+            let mut per_seq: Vec<(DevicePtr, Chosen)> = Vec::with_capacity(n);
             for i in 0..n {
                 let (k_rows, row0, pos) = (ks[i], off[i], start_positions[i]);
-                let window = if k_rows == 1 {
-                    states[i].kept = None;
-                    states[i].window
-                } else {
-                    gpu.copy_d2d_async(
-                        sc.key.offset(row0 * HEAD_DIM * 2),
-                        sc.chunk_keys.offset(WINDOW * HEAD_DIM * 2),
-                        k_rows * HEAD_DIM * 2,
-                        stream,
-                    )?;
-                    self.unroll_window(gpu, states[i], pos, k_rows, stream)?;
-                    states[i].kept = (k_rows <= KEPT_ROWS).then_some((pos, k_rows));
-                    sc.chunk_keys
-                };
                 let mut compressed = states[i].window;
                 let mut chosen = match k_rows {
                     1 => Chosen::Host(Vec::new()),
@@ -467,6 +466,25 @@ impl Block {
                         stream,
                     )?;
                 }
+                per_seq.push((compressed, chosen));
+            }
+            // Pass 2: unroll windows, build `sc.idx`, and write `sc.attended`.
+            for (i, (compressed, chosen)) in per_seq.into_iter().enumerate() {
+                let (k_rows, row0, pos) = (ks[i], off[i], start_positions[i]);
+                let window = if k_rows == 1 {
+                    states[i].kept = None;
+                    states[i].window
+                } else {
+                    gpu.copy_d2d_async(
+                        sc.key.offset(row0 * HEAD_DIM * 2),
+                        sc.chunk_keys.offset(WINDOW * HEAD_DIM * 2),
+                        k_rows * HEAD_DIM * 2,
+                        stream,
+                    )?;
+                    self.unroll_window(gpu, states[i], pos, k_rows, stream)?;
+                    states[i].kept = (k_rows <= KEPT_ROWS).then_some((pos, k_rows));
+                    sc.chunk_keys
+                };
                 let keys = match chosen {
                     Chosen::Host(positions_c)
                         if positions_c

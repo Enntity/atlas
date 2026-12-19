@@ -95,8 +95,8 @@ fn apply(
 const THREE_RANK: &[Lever] = &[
     ("ATLAS_DSV41_ROWS", "32768"),
     ("ATLAS_DSV41_ENGRAM_CACHE_ROWS", "262144"),
-    ("ATLAS_DSV41_GRAPH_MAX_GRAPHS", "512"),
-    ("ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS", "1024"),
+    ("ATLAS_DSV41_GRAPH_MAX_GRAPHS", "128"),
+    ("ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS", "256"),
     ("ATLAS_OOM_WATCHDOG_MB", "1024"),
     ("NCCL_MAX_NCHANNELS", "1"),
     ("NCCL_MIN_NCHANNELS", "1"),
@@ -238,8 +238,8 @@ mod tests {
         assert!(!map.contains_key("ATLAS_RDMA_TOPOLOGY"));
         assert_eq!(map["ATLAS_DSV41_ROWS"], "32768");
         assert_eq!(map["ATLAS_DSV41_ENGRAM_CACHE_ROWS"], "262144");
-        assert_eq!(map["ATLAS_DSV41_GRAPH_MAX_GRAPHS"], "512");
-        assert_eq!(map["ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS"], "1024");
+        assert_eq!(map["ATLAS_DSV41_GRAPH_MAX_GRAPHS"], "128");
+        assert_eq!(map["ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS"], "256");
         assert_eq!(map["ATLAS_DFLASH_TREE_COST"], "24.0,4.2,3.6,6.0");
         assert_eq!(map["ATLAS_DSV41_GATE_MS"], "24.0,4.2");
         assert!(!map.contains_key("ATLAS_MARCONI_PREFILL_ONLY"));

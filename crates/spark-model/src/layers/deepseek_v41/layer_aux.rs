@@ -258,4 +258,14 @@ mod tests {
         assert_eq!(kv_total, 890);
         assert_eq!(kv_total + engram_total, 898);
     }
+
+    #[test]
+    fn empty_padding_state_holds_no_gpu_memory_and_frees_cleanly() {
+        let gpu = spark_runtime::gpu::mock::MockGpuBackend::new();
+        let mut st = SeqState::empty();
+        assert!(st.window.is_null());
+        assert!(st.kept_window.is_null());
+        assert!(st.compressed.is_none());
+        st.free(&gpu).unwrap();
+    }
 }

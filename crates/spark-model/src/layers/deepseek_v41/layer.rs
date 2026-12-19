@@ -328,6 +328,10 @@ impl TransformerLayer for Layer {
         Ok(Box::new(state))
     }
 
+    fn padding_state(&self, _gpu: &dyn GpuBackend) -> Result<Box<dyn LayerState>> {
+        Ok(Box::new(SeqState::empty()))
+    }
+
     fn free_state(&self, gpu: &dyn GpuBackend, state: &mut dyn LayerState) -> Result<()> {
         self.recycle_or_free_state(gpu, state)
     }

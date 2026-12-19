@@ -147,6 +147,16 @@ impl Block {
         // `active` sequences' attention in ONE launch of `dsv41_attn_batch_multi_tc`
         // instead of `active * 3` serial launches!
         let use_multi_attn = self.tensor_cores && (4..=128).contains(&active);
+        // Pre-reserve `handoff.table` across all `active` rows so earlier
+        // sequences' `Chosen::Table` pointers cannot dangle if a later row grows it.
+        if self.ratio > 0 && self.gemm.is_some() {
+            self.shared.handoff.lock().expect("handoff").table(
+                gpu,
+                active,
+                s.index_topk,
+                stream,
+            )?;
+        }
         if use_multi_attn {
             let max_keys = (0..active)
                 .map(|i| {
@@ -286,6 +296,9 @@ impl Block {
                 })?;
             }
         } else {
+            // Pass 1: run all compress + indexer selections before any sequence
+            // writes `sc.attended`, because `sc.scores_f32` aliases `sc.attended`.
+            let mut per_seq: Vec<(DevicePtr, Chosen)> = Vec::with_capacity(active);
             for i in 0..active {
                 let pos = positions[i];
                 let mut compressed = states[i].window;
@@ -298,6 +311,11 @@ impl Block {
                         gpu, i, i, 1, use_l1, false, states[i], pos, comm, None, stream,
                     )?;
                 }
+                per_seq.push((compressed, chosen));
+            }
+            // Pass 2: build `sc.idx` and write each sequence's slice of `sc.attended`.
+            for (i, (compressed, chosen)) in per_seq.into_iter().enumerate() {
+                let pos = positions[i];
                 let keys = match chosen {
                     Chosen::Host(positions_c)
                         if positions_c.iter().enumerate().all(|(k, &p)| p == k as i32) =>

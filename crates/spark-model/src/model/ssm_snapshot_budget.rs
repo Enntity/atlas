@@ -44,15 +44,16 @@ use super::types::TransformerModel;
 /// Default aux depth a slot is budgeted for (tokens).
 pub const DEFAULT_AUX_TOKENS: usize = 32 * 1024;
 
-/// Default host aux budget (bytes) for models with large per-token aux blobs
-/// (`per_token >= 2048`, e.g. DeepSeek-V4.1 at 3,208 B/tok where a full 1M
-/// checkpoint is ~3.21 GiB). Holds a full 1M frontier + concurrent subagent
-/// checkpoints without thrashing, while staying bounded on 128 GB GB10.
+/// Default host aux budget (bytes) for aux-only Marconi pools
+/// (`num_ssm_layers == 0`, e.g. DeepSeek-V4.1 at 898 B/tok) or models with
+/// large per-token aux blobs (`per_token >= 2048`). Holds a full 1M frontier
+/// + concurrent subagent checkpoints without thrashing, while staying bounded
+/// on 128 GB GB10.
 pub const DEFAULT_LARGE_AUX_BUDGET_BYTES: usize = 4096 << 20;
 
 /// Tighter default host aux budget for 3-Spark deployments where unified RAM
-/// headroom after 1/3-sharded weights is tighter (~1.5 GiB holds ~420K warm
-/// Marconi tokens; overridable via `ATLAS_QWEN4EXP_SNAPSHOT_AUX_MB`).
+/// headroom after 1/3-sharded weights is tighter (1.5 GiB holds ~1.79M warm
+/// FP4/MXFP4 Marconi tokens; overridable via `ATLAS_QWEN4EXP_SNAPSHOT_AUX_MB`).
 pub const DEFAULT_LARGE_AUX_BUDGET_BYTES_WORLD3: usize = 1536 << 20;
 
 /// The aux budget in force (bytes; 0 = unbounded, base).
@@ -113,10 +114,16 @@ pub(crate) fn install_for_world(
         slots,
         per_token,
     );
-    // Models with large per-token aux blobs (e.g. DeepSeek-V4.1 compressed KV
-    // at ~3,208 B/tok) can otherwise accumulate unbounded host Marconi snapshots
-    // on unified-memory GB10; cap at 4 GiB by default (1.5 GiB on 3-Spark).
-    let budget = if explicit_budget == 0 && slots > 0 && per_token >= 2048 {
+    // Models with aux-only Marconi pools (e.g. DeepSeek-V4.1 compressed KV at
+    // 898 B/tok with `num_ssm_layers == 0`) or large per-token aux blobs
+    // (`per_token >= 2048`) can otherwise accumulate unbounded host Marconi
+    // snapshots on unified-memory GB10; cap at 4 GiB by default (1.5 GiB on
+    // 3-Spark). SSM+QSA pools (`num_ssm_layers > 0`, `per_token == 768`) stay
+    // unchanged unless the slots/aux switches are set.
+    let budget = if explicit_budget == 0
+        && slots > 0
+        && (per_token >= 2048 || (pool.num_ssm_layers == 0 && per_token > 0))
+    {
         if ep_world_size == 3 {
             DEFAULT_LARGE_AUX_BUDGET_BYTES_WORLD3
         } else {
@@ -245,5 +252,18 @@ mod tests {
         let gpu = spark_runtime::gpu::mock::MockGpuBackend::new();
         let pool = SsmSnapshotPool::new(16, 0, 0, 0, 0, 0, 0, true, &gpu).unwrap();
         assert_eq!(install(&pool, 3_208), DEFAULT_LARGE_AUX_BUDGET_BYTES);
+        // Native FP4/MXFP4 DeepSeek-V4.1 aux (898 B/tok, num_ssm_layers == 0)
+        // must remain bounded on both TP=4 and TP=3.
+        assert_eq!(
+            install_for_world(&pool, 898, 4),
+            DEFAULT_LARGE_AUX_BUDGET_BYTES
+        );
+        assert_eq!(
+            install_for_world(&pool, 898, 3),
+            DEFAULT_LARGE_AUX_BUDGET_BYTES_WORLD3
+        );
+        // SSM+QSA pools (num_ssm_layers > 0, 768 B/tok) remain unbounded by default.
+        let ssm_pool = SsmSnapshotPool::new(16, 1, 64, 64, 0, 0, 0, true, &gpu).unwrap();
+        assert_eq!(install_for_world(&ssm_pool, 768, 2), 0);
     }
 }

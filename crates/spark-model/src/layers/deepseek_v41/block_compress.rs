@@ -251,7 +251,15 @@ impl Block {
         };
         let (s, sc) = (&self.shared.shape, &self.shared.scratch);
         let kv_bytes = r_total * HEAD_DIM * 4;
-        if 2 * kv_bytes > sc.rows * s.hidden * 2 {
+        let held_heads = self
+            .shared
+            .held
+            .held_heads_range(s.heads, s.o_groups)
+            .len();
+        let q_live_end = sc.q.0 + (r_total * held_heads * HEAD_DIM * 2) as u64;
+        if 2 * kv_bytes > sc.rows * s.hidden * 2
+            || (sc.shared_out.0 >= sc.q.0 && sc.shared_out.0 < q_live_end)
+        {
             return Ok(None);
         }
         let kv_buf = sc.shared_out;
