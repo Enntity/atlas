@@ -595,7 +595,7 @@ pub struct ModelConfig {
     pub final_logit_softcapping: f32,
     /// Multiplier applied to logits before the final softcap. Muse Glimmer
     /// uses this to keep the pre-softcap logits in a useful range.
-    #[serde(skip)]
+    #[serde(default = "default_one_f32")]
     pub output_multiplier: f32,
     /// Whether the final norm weight is HF-vanilla (`x * w`) instead of the
     /// offset-from-1 convention (`x * (1 + w)`). Per-layer norms may use the
@@ -603,7 +603,7 @@ pub struct ModelConfig {
     #[serde(skip)]
     pub final_norm_vanilla: bool,
     /// Q scaling applied after weightless Q/K RMSNorm (Muse Glimmer).
-    #[serde(skip)]
+    #[serde(default = "default_one_f32")]
     pub qk_scale_factor: f32,
     /// Epsilon for post-attention/post-FFN norms when different from
     /// `rms_norm_eps`. Zero means use `rms_norm_eps`.
