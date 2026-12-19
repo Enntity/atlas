@@ -75,6 +75,7 @@ default_kv_dtype = "bf16"
 default_reasoning_effort = "xhigh"
 thinking_default = true
 thinking_in_tools = true
+max_thinking_budget = 0
 use_sampling_presets_for_core = true
 use_sampling_preset_penalties_for_core = true
 disable_cwd_hint_injection = true
