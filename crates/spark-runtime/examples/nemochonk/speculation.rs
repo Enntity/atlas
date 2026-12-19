@@ -120,6 +120,36 @@ impl Session<'_> {
             lanes::emit(0, &ids);
         }
         let ttft = start.elapsed().as_secs_f64();
+        if r.screen && !self.engine.count_routes {
+            g.copy_d2d_async(self.engine.slot(2), self.engine.slot(25), 6144, stream)?;
+            let mut lane = lanes::Lane {
+                req: r,
+                ids,
+                ttft,
+                end: ttft,
+                drafted: 0,
+                accepted: 0,
+                parity: 0,
+                mtp_k: 2,
+                streak: 0,
+            };
+            while lane.active() {
+                let mut rows = [(0, 0, start, &mut lane)];
+                self.verify_rows(&mut rows)?;
+            }
+            g.synchronize(stream)?;
+            let elapsed = start.elapsed().as_secs_f64();
+            return Ok(json!({
+                "ids": lane.ids,
+                "prompt": n,
+                "cached": 0,
+                "ttft_s": ttft,
+                "elapsed_s": elapsed,
+                "drafted": lane.drafted,
+                "accepted": lane.accepted,
+                "decode_tps": (lane.ids.len() - 1) as f64 / (elapsed - ttft).max(1e-9),
+            }));
+        }
         pos += 1;
         let (mut proposed, mut accepted) = (0, 0);
         let mut shared = 0usize;

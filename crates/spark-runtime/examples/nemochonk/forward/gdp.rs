@@ -77,6 +77,24 @@ impl Engine<'_> {
                     n as usize * 6,
                     self.gpu.default_stream(),
                 )?;
+            } else if self.parallel != 0 && self.mtp_step > 2 {
+                let off = (hist.0 - state.0) as usize;
+                self.op(
+                    "nano_conv_lanes_k",
+                    n / 256,
+                    self.parallel,
+                    1,
+                    256,
+                    &[
+                        t(i),
+                        w(&format!("{c}_conv1d.weight")),
+                        hist,
+                        saved.offset(off),
+                        self.k_snap.offset(idx * (STATE + CONV) + off),
+                        self.pos(),
+                    ],
+                    &[n],
+                )?;
             } else if self.parallel != 0 {
                 self.op(
                     "nano_conv_lanes",
@@ -124,7 +142,7 @@ impl Engine<'_> {
                 self.proj(&key, t(2), t(i), m, n, 3072)?;
             }
         }
-        if self.seg_count > 0 || (self.wide(m) && !self.w.nv4.is_empty()) {
+        if self.seg_count > 0 || (self.wide(m) && self.accelerated) {
             let q = t(13);
             let k = q.offset(m as usize * 3072 * 2);
             let v = k.offset(m as usize * 9216 * 2);
@@ -191,6 +209,29 @@ impl Engine<'_> {
                 256,
                 &[t(5), t(6), v, data, state, t(11)],
                 &[m],
+            )?;
+        } else if self.parallel != 0 && self.mtp_step > 2 {
+            self.op(
+                "nano_gdp_lanes_k",
+                24,
+                8,
+                self.parallel,
+                256,
+                &[
+                    t(5),
+                    t(6),
+                    t(7),
+                    t(8),
+                    t(9),
+                    w("decay.A_log"),
+                    w("decay.dt_bias"),
+                    state,
+                    t(11),
+                    saved,
+                    self.k_snap.offset(idx * (STATE + CONV)),
+                    self.pos(),
+                ],
+                &[],
             )?;
         } else if self.parallel != 0 {
             self.op(

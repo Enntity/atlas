@@ -64,12 +64,13 @@ impl Scheduler {
                 });
             }
         }
+        let default_quantum = if e.w.nv4.is_empty() { 6144 } else { 8192 };
         let quantum = std::env::var("NANO_PREFILL_QUANTUM")
             .ok()
             .map(|v| v.parse::<usize>())
             .transpose()?
-            .unwrap_or(2048)
-            .clamp(128, e.width);
+            .unwrap_or(default_quantum)
+            .clamp(128.min(e.width), e.width);
         Ok(Self {
             slots,
             queue: VecDeque::new(),
@@ -189,6 +190,8 @@ impl Scheduler {
                     drafted: 0,
                     accepted: 0,
                     parity: 0,
+                    mtp_k: 2,
+                    streak: 0,
                 },
                 cached: pos,
                 pos,
@@ -266,31 +269,18 @@ impl Scheduler {
                 break;
             }
             let cap = left.min(s.engine.width);
+            // Shortest-remaining-prefill-first packing: short prompts coalesce into one batch,
+            // while staggered long prompts finish one-by-one so each starts streaming ASAP.
+            active.sort_by_key(|&(i, p, t, _)| (t - p, i));
             let mut take = vec![0usize; active.len()];
             let mut rem = cap;
-            while rem > 0 {
-                let need: usize = active
-                    .iter()
-                    .enumerate()
-                    .filter(|(k, (_, p, t, _))| take[*k] < t - p)
-                    .count();
-                if need == 0 {
+            for (k, &(_, p, t, _)) in active.iter().enumerate() {
+                if rem == 0 {
                     break;
                 }
-                let share = (rem / need).max(1);
-                let mut moved = 0;
-                for (k, &(_, p, t, _)) in active.iter().enumerate() {
-                    if rem == 0 {
-                        break;
-                    }
-                    let add = (t - p - take[k]).min(share).min(rem);
-                    take[k] += add;
-                    rem -= add;
-                    moved += add;
-                }
-                if moved == 0 {
-                    break;
-                }
+                let add = (t - p).min(rem);
+                take[k] = add;
+                rem -= add;
             }
             let total_m: usize = take.iter().sum();
             let mut toks = Vec::with_capacity(total_m);
@@ -433,8 +423,13 @@ impl Scheduler {
             .any(|w| !w.lane.ids.is_empty());
         let budget = if active { self.quantum } else { s.engine.width };
         self.prefill_packed(s, budget)?;
+        let prefill_pending = self
+            .slots
+            .iter()
+            .filter_map(|v| v.job.as_ref())
+            .any(|w| w.lane.ids.is_empty());
         let mut done = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..if prefill_pending { 1 } else { 4 } {
             let mut rows = Vec::new();
             for (i, slot) in self.slots.iter_mut().enumerate() {
                 if let Some(w) = &mut slot.job

@@ -33,27 +33,46 @@ extern "C" __global__ void nano_embed(const B *table,const int *ids,B *res) {
     }
 }
 // Fused stream combination + RMS. Optional second reader sees pre-mixer residuals.
+// Vectorized 4x BF16 (uint2) loads/stores matching nano_transition reduction order.
 extern "C" __global__ void nano_read(const B *res,const B *read,const B *w,B *out,
                                     const B *r2,const B *w2,B *o2) {
     int t=blockIdx.x;
     if(blockIdx.y) { read=r2; w=w2; out=o2; }
     float f[3],x[12],s=0;
     for(int j=0;j<3;j++) f[j]=float(B(sig(float(read[j]))));
+    const uint2 *rv0=reinterpret_cast<const uint2*>(res+(3*t+0)*D);
+    const uint2 *rv1=reinterpret_cast<const uint2*>(res+(3*t+1)*D);
+    const uint2 *rv2=reinterpret_cast<const uint2*>(res+(3*t+2)*D);
     #pragma unroll
-    for(int z=0;z<12;z++) {
-        int i=threadIdx.x+256*z;
-        float a=0;
-        for(int j=0;j<3;j++) a=fmaf(f[j],float(res[(3*t+j)*D+i]),a);
-        x[z]=a; s+=a*a;
+    for(int z=0;z<3;z++) {
+        int vi=threadIdx.x+256*z;
+        uint2 p0=rv0[vi], p1=rv1[vi], p2=rv2[vi];
+        const B *pb0=reinterpret_cast<const B*>(&p0);
+        const B *pb1=reinterpret_cast<const B*>(&p1);
+        const B *pb2=reinterpret_cast<const B*>(&p2);
+        #pragma unroll
+        for(int k=0;k<4;k++) {
+            float a=fmaf(f[2],float(pb2[k]),fmaf(f[1],float(pb1[k]),f[0]*float(pb0[k])));
+            x[4*z+k]=a; s+=a*a;
+        }
     }
     float inv=rsqrtf(sum256(s)/D+1.e-5f);
-    for(int z=0;z<12;z++){
-        int i=threadIdx.x+256*z;
-        out[t*D+i]=B(x[z]*inv*float(w[i]));
+    const uint2 *wv=reinterpret_cast<const uint2*>(w);
+    uint2 *ov=reinterpret_cast<uint2*>(out+t*D);
+    #pragma unroll
+    for(int z=0;z<3;z++){
+        int vi=threadIdx.x+256*z;
+        uint2 ww=wv[vi], oo;
+        const B *wb=reinterpret_cast<const B*>(&ww);
+        B *ob=reinterpret_cast<B*>(&oo);
+        #pragma unroll
+        for(int k=0;k<4;k++) ob[k]=B(x[4*z+k]*inv*float(wb[k]));
+        ov[vi]=oo;
     }
 }
 // Finish the previous sublayer and feed the next one from registers.
 // Round the residual once before both consumers, exactly as write + read.
+// Vectorized 4x BF16 (uint2) loads/stores keep 100% coalesced 256-byte warp transactions.
 extern "C" __global__ void nano_transition(B *res,const B *a,const B *b,
     const B *write,const B *retain,const B *read,const B *w,B *out,
     const B *r2,const B *w2,B *o2) {
@@ -65,27 +84,58 @@ extern "C" __global__ void nano_transition(B *res,const B *a,const B *b,
         f[j]=float(B(sig(float(read[j]))));
         h[j]=r2?float(B(sig(float(r2[j])))):0;
     }
+    const uint2 *av=reinterpret_cast<const uint2*>(a+t*D);
+    const uint2 *bv=b?reinterpret_cast<const uint2*>(b+t*D):nullptr;
+    uint2 *rv0=reinterpret_cast<uint2*>(res+(3*t+0)*D);
+    uint2 *rv1=reinterpret_cast<uint2*>(res+(3*t+1)*D);
+    uint2 *rv2=reinterpret_cast<uint2*>(res+(3*t+2)*D);
     #pragma unroll
-    for(int z=0;z<12;z++) {
-        int i=threadIdx.x+256*z;
-        float v=float(a[t*D+i])+(b?float(b[t*D+i]):0.f);
-        float l=0,m=0;
+    for(int z=0;z<3;z++) {
+        int vi=threadIdx.x+256*z;
+        uint2 va=av[vi];
+        uint2 vb=bv?bv[vi]:make_uint2(0u,0u);
+        uint2 p0=rv0[vi], p1=rv1[vi], p2=rv2[vi];
+        const B *ab=reinterpret_cast<const B*>(&va);
+        const B *bb=reinterpret_cast<const B*>(&vb);
+        B *pb0=reinterpret_cast<B*>(&p0);
+        B *pb1=reinterpret_cast<B*>(&p1);
+        B *pb2=reinterpret_cast<B*>(&p2);
         #pragma unroll
-        for(int j=0;j<3;j++) {
-            B *p=res+(3*t+j)*D+i;
-            B value=B(fmaf(wr[j],v,keep[j]*float(*p)));
-            *p=value;
-            l=fmaf(f[j],float(value),l);
-            m=fmaf(h[j],float(value),m);
+        for(int k=0;k<4;k++) {
+            float v=float(ab[k])+(bv?float(bb[k]):0.f);
+            B v0=B(fmaf(wr[0],v,keep[0]*float(pb0[k])));
+            B v1=B(fmaf(wr[1],v,keep[1]*float(pb1[k])));
+            B v2=B(fmaf(wr[2],v,keep[2]*float(pb2[k])));
+            pb0[k]=v0; pb1[k]=v1; pb2[k]=v2;
+            float l=fmaf(f[2],float(v2),fmaf(f[1],float(v1),f[0]*float(v0)));
+            float m=fmaf(h[2],float(v2),fmaf(h[1],float(v1),h[0]*float(v0)));
+            x[4*z+k]=l; s+=l*l; y[4*z+k]=m; d+=m*m;
         }
-        x[z]=l; s+=l*l; y[z]=m; d+=m*m;
+        rv0[vi]=p0; rv1[vi]=p1; rv2[vi]=p2;
     }
     float inv=rsqrtf(sum256(s)/D+1.e-5f);
     float inv2=r2?rsqrtf(sum256(d)/D+1.e-5f):0.f;
-    for(int z=0;z<12;z++){
-        int i=threadIdx.x+256*z;
-        out[t*D+i]=B(x[z]*inv*float(w[i]));
-        if(r2) o2[t*D+i]=B(y[z]*inv2*float(w2[i]));
+    const uint2 *wv=reinterpret_cast<const uint2*>(w);
+    const uint2 *w2v=r2?reinterpret_cast<const uint2*>(w2):nullptr;
+    uint2 *ov=reinterpret_cast<uint2*>(out+t*D);
+    uint2 *o2v=r2?reinterpret_cast<uint2*>(o2+t*D):nullptr;
+    #pragma unroll
+    for(int z=0;z<3;z++) {
+        int vi=threadIdx.x+256*z;
+        uint2 ww=wv[vi], oo;
+        const B *wb=reinterpret_cast<const B*>(&ww);
+        B *ob=reinterpret_cast<B*>(&oo);
+        #pragma unroll
+        for(int k=0;k<4;k++) ob[k]=B(x[4*z+k]*inv*float(wb[k]));
+        ov[vi]=oo;
+        if(r2) {
+            uint2 ww2=w2v[vi], oo2;
+            const B *wb2=reinterpret_cast<const B*>(&ww2);
+            B *ob2=reinterpret_cast<B*>(&oo2);
+            #pragma unroll
+            for(int k=0;k<4;k++) ob2[k]=B(y[4*z+k]*inv2*float(wb2[k]));
+            o2v[vi]=oo2;
+        }
     }
 }
 extern "C" __global__ void nano_write(B *res,const B *a,const B *b,const B *write,const B *retain) {
@@ -141,6 +191,26 @@ extern "C" __global__ void nano_conv_lanes(B *x,const B *w,B *hist,B *saved,cons
             +float(z)*float(w[4*i+2])+float(a1)*float(w[4*i+3]);
     xl[dim+i]=B(s1*sig(s1));
     alt[i]=v; alt[i+dim]=z; alt[i+dim*2]=a1;
+}
+// Multi-depth MTP (step = K+1 in {3, 4}): write post-row conv history to k_snap[l*4 + row]
+// without modifying src so nano_lanes_commit_snap can commit exact accepted prefix a in 0..K.
+extern "C" __global__ void nano_conv_lanes_k(
+    B *x, const B *w, const B *hist, const B *saved, B *k_snap, const int *p, int dim
+) {
+    int step=-p[0], l=blockIdx.y, slot=p[2+l*4], parity=p[5+l*4];
+    const B *src=(parity?saved:hist)+size_t(slot)*(NANO_REC/2);
+    int i=blockIdx.x*256+threadIdx.x;
+    B u=src[i], v=src[i+dim], z=src[i+dim*2];
+    B *xl=x+l*step*dim;
+    for(int row=0;row<step;row++) {
+        B a=xl[row*dim+i];
+        float s=float(u)*float(w[4*i])+float(v)*float(w[4*i+1])
+               +float(z)*float(w[4*i+2])+float(a)*float(w[4*i+3]);
+        xl[row*dim+i]=B(s*sig(s));
+        u=v; v=z; z=a;
+        B *dst=k_snap+size_t(l*3+row)*(NANO_REC/2);
+        dst[i]=u; dst[i+dim]=v; dst[i+dim*2]=z;
+    }
 }
 // SparkLing-style register-resident state. One warp owns a [128] column,
 // one state read/write for all three updates and the whole prompt tile.
@@ -216,6 +286,46 @@ extern "C" __global__ void nano_gdp_lanes(const B *q,const B *k,const B *v,const
             for(int i=0;i<4;i++) a[i]=fmaf(d,key[i],a[i]);
         }
         float *dst=(row==0?src:alt)+col;
+        for(int i=0;i<4;i++) dst[32*i]=a[i];
+        float dot=0,n=0;
+        for(int i=0;i<4;i++) {
+            float x=float(q[head*128+32*i+lane]); dot+=a[i]*x; n+=x*x;
+        }
+        float z=sum32(dot)*rsqrtf((sum32(n)+1.e-6f)*128.f);
+        if(!lane) y[head*64+c]=z;
+    }
+}
+// Multi-depth MTP (step = K+1 in {3, 4}): write post-row GDP state to k_snap[l*4 + row].
+extern "C" __global__ void nano_gdp_lanes_k(
+    const B *q, const B *k, const B *v, const B *beta, const B *decay,
+    const B *alog, const B *bias, const float *state, float *y,
+    const float *saved, float *k_snap, const int *p
+) {
+    int step=-p[0], l=blockIdx.z, slot=p[2+l*4], parity=p[5+l*4];
+    int t=l*step;
+    const float *src=(parity?saved:state)+size_t(slot)*(NANO_REC/4);
+    int h=blockIdx.x, lane=threadIdx.x%32, c=blockIdx.y*8+threadIdx.x/32;
+    size_t col=size_t(h*64+c)*128+lane;
+    float a[4];
+    for(int i=0;i<4;i++) a[i]=src[col+32*i];
+    q+=t*3072; k+=t*9216; v+=t*4608; beta+=t*72; decay+=t*24; y+=t*1536;
+    for(int row=0;row<step;row++) {
+        int head=row*H+h;
+        float dt=float(decay[head])+float(bias[h]);
+        float g=expf(-expf(float(alog[h]))*(fmaxf(dt,0.f)+log1pf(expf(-fabsf(dt)))));
+        for(int i=0;i<4;i++) a[i]*=g;
+        #pragma unroll
+        for(int j=0;j<3;j++) {
+            int r=head*3+j;
+            float key[4],n=0,dot=0;
+            for(int i=0;i<4;i++) {
+                key[i]=float(k[r*128+32*i+lane]); n+=key[i]*key[i]; dot+=a[i]*key[i];
+            }
+            float inv=rsqrtf(sum32(n)+1.e-6f);
+            float d=(float(v[r*64+c])-sum32(dot)*inv)*sig(float(beta[r]))*inv;
+            for(int i=0;i<4;i++) a[i]=fmaf(d,key[i],a[i]);
+        }
+        float *dst=k_snap+size_t(l*3+row)*(NANO_REC/4)+col;
         for(int i=0;i<4;i++) dst[32*i]=a[i];
         float dot=0,n=0;
         for(int i=0;i<4;i++) {
@@ -424,10 +534,11 @@ extern "C" __global__ void nano_best_batch(const float *logits,const float *scre
     const float *row_screen=screen?screen+(size_t)row*2048:nullptr;
     const unsigned *row_cnt=counts+(size_t)row*2;
     const unsigned *row_cand=candidates+(size_t)row*2048;
-    int a=row_screen?min(512u,row_cnt[0]):0, n=row_screen?a+min(1536u,row_cnt[1]):262144;
+    const bool use_scr=row_screen!=nullptr && row_cnt[1]!=0xFFFFFFFFu;
+    int a=use_scr?min(512u,row_cnt[0]):0, n=use_scr?a+min(1536u,row_cnt[1]):262144;
     for(int i=t;i<n;i+=1024){
-        int j=row_screen?row_cand[i<a?i:512+i-a]:i;
-        float z=row_screen?row_screen[i]:row_logits[j];
+        int j=use_scr?row_cand[i<a?i:512+i-a]:i;
+        float z=use_scr?row_screen[i]:row_logits[j];
         if(z>v||(z==v&&j<id)){id=j;v=z;}
     }
     for(int pass=0;pass<2;pass++) {
@@ -491,6 +602,7 @@ __device__ __forceinline__ void vocab_dot(const B *x,const B *w,float *out,
     bool valid=true;
     int stride=262144;
     if constexpr(Screen) {
+        if (counts[2*row+1] == 0xFFFFFFFFu) return;
         unsigned a=min(counts[2*row],512u), b=min(counts[2*row+1],1536u);
         valid=i<a+b;
         token=valid?ids[row*2048+(i<a?i:512+i-a)]:0;

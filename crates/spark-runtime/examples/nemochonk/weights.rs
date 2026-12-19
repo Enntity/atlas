@@ -329,9 +329,7 @@ impl Weights {
         );
         let mut weights = l.weights;
         if options.nv4 {
-            // Hybrid Spark mode: sensitive layers + MTP draft keep official MXFP8; 32 GDP layers use MSE-NVFP4.
-            let nv4_shared = std::env::var("NANO_NV4_SHARED").as_deref() == Ok("1");
-            let nv4_mtp = std::env::var("NANO_NV4_MTP").as_deref() == Ok("1");
+            // Hybrid Spark mode: 32 GDP layers use MSE-NVFP4; sensitive layers and draft-only MTP use official MXFP8.
             let mut mx_shapes = Vec::new();
             for (base, blocks_cnt) in scales {
                 let key = format!("{base}.weight");
@@ -339,15 +337,8 @@ impl Weights {
                     .ptrs
                     .remove(&format!("{base}.qscale_weight"))
                     .unwrap();
-                if (nv4_mtp && key.starts_with("mtp_"))
-                    || (nv4_shared && key.contains(".shared_experts."))
-                {
-                    let (n, k) = weights.shapes[&key];
-                    quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
-                } else {
-                    let count = pack_mx(gpu, &mut weights, key.clone(), s, blocks_cnt)?;
-                    mx_shapes.push((key, count));
-                }
+                let count = pack_mx(gpu, &mut weights, key.clone(), s, blocks_cnt)?;
+                mx_shapes.push((key, count));
                 gpu.free(s)?;
             }
             for b in blocks {
@@ -369,12 +360,8 @@ impl Weights {
             if draft {
                 for (name, n, k) in ROUTED_PROJ {
                     let key = format!("mtp_layers.0.{name}.weight");
-                    if nv4_mtp {
-                        quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
-                    } else {
-                        quantize_mxfp8(gpu, &mut weights, key.clone(), n, k)?;
-                        mx_shapes.push((key, n * k));
-                    }
+                    quantize_mxfp8(gpu, &mut weights, key.clone(), n, k)?;
+                    mx_shapes.push((key, n * k));
                 }
             }
             finalize_mx(gpu, &mut weights, &mx_shapes, true, true, false)?;
@@ -387,11 +374,21 @@ impl Weights {
                 .ptrs
                 .remove(&format!("{base}.qscale_weight"))
                 .unwrap();
-            if fast {
+            if fast || (draft && key.starts_with("mtp_")) {
                 let count = pack_mx(gpu, &mut weights, key.clone(), s, blocks_cnt)?;
                 shapes.push((key, count));
             }
             gpu.free(s)?;
+        }
+        if !fast && draft {
+            for (name, n, k) in ROUTED_PROJ {
+                let key = format!("mtp_layers.0.{name}.weight");
+                quantize_mxfp8(gpu, &mut weights, key.clone(), n, k)?;
+                shapes.push((key, n * k));
+            }
+            weights.tiled = true;
+            finalize_mx(gpu, &mut weights, &shapes, true, true, false)?;
+            return Ok(weights);
         }
         if turbo {
             for b in blocks.iter().filter(|b| !b.sparse) {

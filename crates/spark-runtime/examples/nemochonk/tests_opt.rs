@@ -2,6 +2,8 @@
 //! Device checks for W4A8 experts, persistent MoE TC, and row-invariant router TC.
 use super::tests::{bf, put};
 use super::*;
+#[path = "tests_cert_mtp.rs"]
+mod cert_mtp;
 
 #[test]
 #[ignore = "requires idle SM121"]
