@@ -161,6 +161,7 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
             )?;
             layer.set_o_dense_bf16(o);
             layer.set_post_sublayer_norms(post_attn_norm, post_ffn_norm);
+            layer.set_post_norm_eps(config.post_norm_eps as f32);
             layer.set_attn_scale_override(config.qk_scale_factor / (hd as f32).sqrt());
             if config.sliding_attention_layers.contains(&i) {
                 layer.set_sliding_window(Some(config.sliding_window));

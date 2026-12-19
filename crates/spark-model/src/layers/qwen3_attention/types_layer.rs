@@ -69,6 +69,10 @@ pub struct Qwen3AttentionLayer {
     pub(crate) post_attn_out_norm: Option<DenseWeight>,
     /// Post-FFN output norm (Gemma-4).
     pub(crate) post_ffn_out_norm: Option<DenseWeight>,
+    /// Epsilon for post-attention/post-FFN norms when the checkpoint uses a
+    /// different epsilon from the pre-norm RMSNorm (Muse Glimmer: 1e-8 vs
+    /// 1e-5). `None` keeps the shared `rms_norm_eps`.
+    pub(crate) post_norm_eps: Option<f32>,
     /// Per-layer scalar (Gemma-4): hidden_states *= layer_scalar at end of forward.
     pub(crate) layer_scalar: Option<f32>,
     /// Secondary FFN (Gemma-4 26B MoE): runs in parallel with primary FFN (dense).
