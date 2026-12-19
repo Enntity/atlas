@@ -37,6 +37,46 @@ impl Engine<'_> {
         )
     }
 
+    fn pack4(&self, x: P, out: P, sc: P, m: u32, k: u32) -> Result<()> {
+        let groups = m * k / 16;
+        KernelLaunch::new(
+            self.gpu,
+            self.gpu.kernel("nano_w4", "moe_w4a4_quant_input")?,
+        )
+        .grid([groups.div_ceil(256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(x)
+        .arg_ptr(out)
+        .arg_ptr(sc)
+        .arg_f32(8.)
+        .arg_u32(groups)
+        .launch(self.gpu.default_stream())?;
+        if out.0 == self.slot(14).0 {
+            let inner = k / 16;
+            launch(
+                self.gpu,
+                "mxfp8_act_quant",
+                "mxfp8_lt_scale_tile",
+                [(m.next_multiple_of(128) * inner).div_ceil(256), 1, 1],
+                256,
+                &[sc, self.slot(16)],
+                &[m, inner, inner, inner],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn nv_w4a4_gemm(&self, w: P, sf: P, y: P, [m, n, k]: [u32; 3]) -> Result<()> {
+        spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned(
+            [self.slot(14).0, self.slot(16).0],
+            [w.0, sf.offset(n as usize * k as usize / 16).0],
+            y.0,
+            [m, n, k],
+            W_SCALE / 8.,
+            self.gpu.default_stream(),
+        )
+    }
+
     pub(super) fn expert_w4a8(&self, f: &str, m: u32) -> Result<()> {
         let t = |i| self.slot(i);
         let w = |k: &str| self.w.at(&format!("{f}.{k}"));
@@ -99,6 +139,10 @@ impl Engine<'_> {
         [m, n, k]: [u32; 3],
     ) -> Result<()> {
         if self.wide(m) {
+            if self.w.w4a4_gdp {
+                self.pack4(x, self.slot(14), self.slot(15), m, k)?;
+                return self.nv_w4a4_gemm(w, scale, y, [m, n, k]);
+            }
             self.quantize_input(x, m, k)?;
             let wt = self.nv_to_mxfp8(w, scale, n, k)?;
             return self.mx_product(wt, y, [m, n, k]);
@@ -131,6 +175,27 @@ impl Engine<'_> {
     pub(super) fn nv_qkv(&self, keys: &[String; 3], m: u32, ns: [u32; 3]) -> Result<()> {
         profile::mark("nvfp4_qkv")?;
         if self.wide(m) {
+            if self.w.w4a4_gdp {
+                self.pack4(self.slot(2), self.slot(14), self.slot(15), m, 3072)?;
+                for (j, key) in keys.iter().enumerate() {
+                    self.nv_w4a4_gemm(
+                        self.w.at(key),
+                        self.w.nv4[key],
+                        self.slot(5 + j),
+                        [m, ns[j], 3072],
+                    )?;
+                }
+                if ns[0] == 3072 {
+                    let gate = keys[0].replace(".wq.weight", ".wo_gate.weight");
+                    self.nv_w4a4_gemm(
+                        self.w.at(&gate),
+                        self.w.nv4[&gate],
+                        self.slot(10),
+                        [m, 1536, 3072],
+                    )?;
+                }
+                return Ok(());
+            }
             self.quantize_input(self.slot(2), m, 3072)?;
             for (j, key) in keys.iter().enumerate() {
                 let wt = self.nv_to_mxfp8(self.w.at(key), self.w.nv4[key], ns[j], 3072)?;

@@ -82,7 +82,7 @@ extern "C" __global__ void nano_lanes_save_hidden(const B *x, B *prev, const int
     int l = blockIdx.x, slot = p[2 + 4 * l], t = threadIdx.x;
     for (int j = t; j < D; j += 256) prev[slot * D + j] = x[l * D + j];
 }
-// Multi-depth MTP (K in 2..=5 for n=1, K=2 for n=2): save draft d[step_idx], advance draft position.
+// Multi-depth MTP (K in 2..=7 for n=1, K in 2..=3 for n=2): save draft d[step_idx], advance draft position.
 extern "C" __global__ void nano_lanes_draft_next(int *ids, int *p, int lanes, int step_idx) {
     int l = threadIdx.x;
     int tok = l < lanes ? ids[l] : 0;
@@ -98,7 +98,7 @@ extern "C" __global__ void nano_lanes_draft_next(int *ids, int *p, int lanes, in
 extern "C" __global__ void nano_lanes_pack_k(int *ids, int *p, int lanes, int K) {
     int l = threadIdx.x;
     int d_last = l < lanes ? ids[l] : 0;
-    int d[5] = {0, 0, 0, 0, 0};
+    int d[7] = {0, 0, 0, 0, 0, 0, 0};
     int t0 = 0;
     if (l < lanes) {
         ids[NANO_DRAFT_OFF + 8 * l + (K - 1)] = d_last;
@@ -118,10 +118,10 @@ extern "C" __global__ void nano_lanes_pack_k(int *ids, int *p, int lanes, int K)
     }
 }
 // Compare K+1 target tokens against K drafts, compute longest accepted prefix a in 0..K,
-// publish [a, y0..y5, d0..d4] at NANO_OUT_OFF + 16*l, and pack y0..y_{K-1} for prime(n*K).
+// publish [a, y0..y7, d0..d6] at NANO_OUT_OFF + 16*l, and pack y0..y_{K-1} for prime(n*K).
 extern "C" __global__ void nano_lanes_pick_k(int *ids, int *p, int lanes, int K) {
     int l = threadIdx.x;
-    int y[6] = {0, 0, 0, 0, 0, 0}, d[5] = {0, 0, 0, 0, 0};
+    int y[8] = {0, 0, 0, 0, 0, 0, 0, 0}, d[7] = {0, 0, 0, 0, 0, 0, 0};
     int s = K + 1;
     if (l < lanes) {
         for (int j = 0; j < s; ++j) y[j] = ids[l * s + j];
@@ -134,8 +134,8 @@ extern "C" __global__ void nano_lanes_pick_k(int *ids, int *p, int lanes, int K)
         while (a < K && y[a] == d[a]) ++a;
         int *out = ids + NANO_OUT_OFF + 16 * l;
         out[0] = a;
-        for (int j = 0; j < 6; ++j) out[1 + j] = y[j];
-        for (int j = 0; j < 5; ++j) out[7 + j] = d[j];
+        for (int j = 0; j < 8; ++j) out[1 + j] = y[j];
+        for (int j = 0; j < 7; ++j) out[9 + j] = d[j];
         for (int j = 0; j < K; ++j) {
             ids[l * K + j] = unsigned(y[j]) < 262144u ? y[j] : 0;
         }
@@ -155,8 +155,8 @@ extern "C" __global__ void nano_lanes_hidden_k(
         }
     }
 }
-// Copy winning recurrent+conv snapshot k_snap[l*3 + a] -> active state bank for lane l.
-// Works for both (n=1, K<=5 -> slots 0..5) and (n=2, K=2 -> slots 0..2, 3..5).
+// Copy winning recurrent+conv snapshot k_snap[l*4 + a] -> active state bank for lane l.
+// Works for both (n=1, K<=7 -> slots 0..7) and (n=2, K<=3 -> slots 0..3, 4..7).
 // Grid: (256, lanes, 1), Block: (256, 1, 1). NANO_REC is a multiple of 16 bytes.
 extern "C" __global__ void nano_lanes_commit_snap(
     unsigned char *recurrent, unsigned char *saved, const unsigned char *k_snap,
@@ -165,7 +165,7 @@ extern "C" __global__ void nano_lanes_commit_snap(
     int l = blockIdx.y, slot = p[2 + 4 * l], parity = p[5 + 4 * l];
     int a = ids[NANO_OUT_OFF + 16 * l];
     uint4 *dst = reinterpret_cast<uint4 *>((parity ? saved : recurrent) + size_t(slot) * NANO_REC);
-    const uint4 *src = reinterpret_cast<const uint4 *>(k_snap + size_t(l * 3 + a) * NANO_REC);
+    const uint4 *src = reinterpret_cast<const uint4 *>(k_snap + size_t(l * 4 + a) * NANO_REC);
     constexpr size_t VECS = size_t(NANO_REC) / 16u;
     size_t idx = (size_t)blockIdx.x * 256u + threadIdx.x;
     size_t stride = (size_t)gridDim.x * 256u;

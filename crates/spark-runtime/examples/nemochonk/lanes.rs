@@ -200,12 +200,12 @@ impl Session<'_> {
         let g = self.engine.gpu;
         let stream = g.default_stream();
         let step = match mode {
-            3..=6 => u32::from(mode),
+            3..=8 => u32::from(mode),
             1 => 2,
             _ => 1,
         };
         let run_step = |e: &Engine<'_>| match mode {
-            3..=6 => e.verify_lanes_k(indexed, u32::from(mode - 1)),
+            3..=8 => e.verify_lanes_k(indexed, u32::from(mode - 1)),
             1 => e.verify_lanes(indexed),
             2 => e.verify_lanes_direct(indexed, true),
             _ => e.verify_lanes_direct(indexed, false),
@@ -318,7 +318,16 @@ impl Session<'_> {
                 let read = |i: usize| u32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap());
                 let accepted = read(0) as usize;
                 ensure!(accepted <= target_k, "invalid MTP-K accept count");
-                let y = [read(1), read(2), read(3), read(4), read(5), read(6)];
+                let y = [
+                    read(1),
+                    read(2),
+                    read(3),
+                    read(4),
+                    read(5),
+                    read(6),
+                    read(7),
+                    read(8),
+                ];
                 for &tok in &y[..=target_k] {
                     ensure!(tok < VOCAB, "invalid batch logits");
                 }

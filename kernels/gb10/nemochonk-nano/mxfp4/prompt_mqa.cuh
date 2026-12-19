@@ -40,9 +40,135 @@ extern "C" __global__ void nano_index_tile(const B *q,const B *g,const B *cache,
         if(i<rows && visible>2048 && k<visible) scores[i*cap+k]=totals[j][z];
     }
 }
+// Exact 2-pass coalesced top-2048 selector (bit-identical to qsa_radix_select).
+// Pass 1 builds a 12-bit MSD histogram (4096 bins) with coalesced reads; Pass 2 collects
+// strictly-greater indices plus the boundary bucket in SMEM, resolves ties via SMEM bitonic
+// sort, and emits ascending sorted indices. Falls back to qsa_radix_select if boundary > 2048.
+static __device__ __forceinline__ void nano_fast_topk2048(
+    const float* __restrict__ scores, int* __restrict__ sel, int n
+) {
+    __shared__ union {
+        unsigned int hist[4096];
+        struct {
+            unsigned int k[2048];
+            int b[2048];
+        } tie;
+    } sm;
+    __shared__ int s_sel[2048];
+    __shared__ int s_b0, s_need0, s_hist_b0, s_out, s_tie;
+
+    const int tid = threadIdx.x; // blockDim.x == 1024
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) sm.hist[tid + i * 1024] = 0u;
+    __syncthreads();
+
+    // Pass 1: 12-bit MSD histogram over coalesced global reads (alignment-safe for any cap).
+    for (int i = tid; i < n; i += 1024) {
+        atomicAdd(&sm.hist[qsa_rank_key_u32(scores[i]) >> 20], 1u);
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        int chunk_sum = 0;
+        const int hi = 4095 - tid * 128;
+        #pragma unroll 4
+        for (int i = 0; i < 128; ++i) chunk_sum += (int)sm.hist[hi - i];
+        int excl = chunk_sum;
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, excl, d);
+            if (tid >= d) excl += v;
+        }
+        const int before = excl - chunk_sum;
+        if (before < 2048 && excl >= 2048) {
+            int rem = 2048 - before;
+            for (int i = 0; i < 128; ++i) {
+                const int bin = hi - i;
+                const int c = (int)sm.hist[bin];
+                if (c >= rem) {
+                    s_b0 = bin;
+                    s_need0 = rem;
+                    s_hist_b0 = c;
+                    break;
+                }
+                rem -= c;
+            }
+        }
+    }
+    if (tid == 0) { s_out = 0; s_tie = 0; }
+    __syncthreads();
+
+    if (s_hist_b0 > 2048) {
+        qsa_radix_select(scores, sel, n, 2048, 1, n, n);
+        return;
+    }
+
+    const unsigned int b0 = (unsigned int)s_b0;
+    const int need0 = s_need0;
+
+    // Pass 2: single coalesced gather of strictly-greater + boundary bucket into SMEM.
+    for (int i = tid; i < n; i += 1024) {
+        const unsigned int k = qsa_rank_key_u32(scores[i]);
+        const unsigned int bin = k >> 20;
+        if (bin > b0) {
+            s_sel[atomicAdd(&s_out, 1)] = i;
+        } else if (bin == b0) {
+            const int slot = atomicAdd(&s_tie, 1);
+            sm.tie.k[slot] = k;
+            sm.tie.b[slot] = i;
+        }
+    }
+    __syncthreads();
+
+    // Pad unused boundary slots with sentinel (k=0, b=INT_MAX) and bitonic-sort (k DESC, b ASC).
+    const int ntie = s_tie;
+    if (tid >= ntie) { sm.tie.k[tid] = 0u; sm.tie.b[tid] = 0x7fffffff; }
+    if (tid + 1024 >= ntie) { sm.tie.k[tid + 1024] = 0u; sm.tie.b[tid + 1024] = 0x7fffffff; }
+
+    for (int size = 2; size <= 2048; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            __syncthreads();
+            const int p = 2 * tid - (tid & (stride - 1));
+            const int q = p ^ stride;
+            const bool asc = ((p & size) == 0);
+            const unsigned int kp = sm.tie.k[p], kq = sm.tie.k[q];
+            const int bp = sm.tie.b[p], bq = sm.tie.b[q];
+            const bool p_after_q = (kp != kq) ? (kp < kq) : (bp > bq);
+            const bool swap = asc ? p_after_q : !p_after_q;
+            if (swap) {
+                sm.tie.k[p] = kq; sm.tie.b[p] = bq;
+                sm.tie.k[q] = kp; sm.tie.b[q] = bp;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int base_out = s_out;
+    if (tid < need0) s_sel[base_out + tid] = sm.tie.b[tid];
+    if (tid + 1024 < need0) s_sel[base_out + tid + 1024] = sm.tie.b[tid + 1024];
+
+    // Sort all 2048 selected indices ascending (bit-identical to qsa_radix_select).
+    for (int size = 2; size <= 2048; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            __syncthreads();
+            const int p = 2 * tid - (tid & (stride - 1));
+            const int q = p ^ stride;
+            const bool asc = ((p & size) == 0);
+            const int vp = s_sel[p], vq = s_sel[q];
+            if (asc ? (vp > vq) : (vp < vq)) {
+                s_sel[p] = vq;
+                s_sel[q] = vp;
+            }
+        }
+    }
+    __syncthreads();
+    sel[tid] = s_sel[tid];
+    sel[tid + 1024] = s_sel[tid + 1024];
+}
+
 extern "C" __global__ void nano_window_select(const float *scores,int *ids,const int *pos,int cap,int start){
     int i=blockIdx.x,t=i+start,n=pos[0]+t+1;
-    if(n>2048) qsa_radix_select(scores+(size_t)i*cap,ids+(size_t)t*2048,n,2048,1,n,n);
+    if(n>2048) nano_fast_topk2048(scores+(size_t)i*cap,ids+(size_t)t*2048,n);
 }
 // 64x64 SMEM-staged sparse indexer (16x less cache bandwidth + causal upper-triangle skip).
 // Grid: (ceil(end/64), ceil(rows/64), 1), Block: (256, 1, 1). Static SMEM = 34,816 B (2 blocks/SM).
