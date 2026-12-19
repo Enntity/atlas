@@ -381,16 +381,16 @@ impl TransformerModel {
             && self.ssm_snapshots.is_enabled()
             && self.prefix_cache.is_active()
         {
-            let bs = kv_cache.block_size();
-            let tail_tok = (total.saturating_sub(1) / bs) * bs;
-            let is_prompt_tail =
-                end_token == tail_tok || (tail_tok >= bs && end_token == tail_tok - bs);
-            let is_branch = self.prefill_grid() == 0 && seq.pc_branch_at == Some(end_token);
-            if is_last_chunk || is_prompt_tail || is_branch {
-                0
-            } else {
-                total - end_token
-            }
+            let tail_cut = (self.tail_split_snapshots()
+                && total >= self.config.tail_split_min_tokens()
+                && !pc_policy::tail_split_disabled())
+            .then(|| pc_policy::tail_cut(total, bs));
+            let branch_at = (self.prefill_grid() == 0)
+                .then_some(seq.pc_branch_at)
+                .flatten();
+            crate::layers::deepseek_v41::tail::checkpoint_after(
+                end_token, total, bs, tail_cut, branch_at,
+            )
         } else {
             total - end_token
         };
