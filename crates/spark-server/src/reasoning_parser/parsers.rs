@@ -44,6 +44,57 @@ pub(super) fn build(fmt: ReasoningFormat) -> Box<dyn ReasoningParser> {
             prompt_opens_think: true,
             end_closes_only_reasoning: false,
         }),
+        ReasoningFormat::Muse => Box::new(MuseReasoningParser),
+    }
+}
+
+// ── Muse Glimmer recipient-addressed output ───────────────────────────────
+
+/// Muse Glimmer emits recipient-addressed blocks:
+///
+/// `<|start|>assistant to=self<|message|>reasoning<|eom|>`
+/// `<|start|>assistant to=user<|message|>answer<|eot|>`
+///
+/// The server's normal decode strips the special tokens, leaving
+/// `assistant to=self…assistant to=user…`; this parser accepts both forms.
+pub(super) struct MuseReasoningParser;
+
+impl ReasoningParser for MuseReasoningParser {
+    fn name(&self) -> &str {
+        "muse"
+    }
+    fn start_tag(&self) -> &str {
+        "<|start|>assistant to=self<|message|>"
+    }
+    fn end_tag(&self) -> &str {
+        "<|eom|>"
+    }
+    fn extract_thinking(&self, text: &str, enable_thinking: bool) -> (Option<String>, String) {
+        let (reasoning, content) = if let Some(pos) = text.find(self.start_tag()) {
+            let rest = &text[pos + self.start_tag().len()..];
+            let (reasoning, after) = rest.split_once(self.end_tag()).unwrap_or((rest, ""));
+            let content = after
+                .find("assistant to=user")
+                .map(|p| &after[p + "assistant to=user".len()..])
+                .unwrap_or("")
+                .trim_start_matches("<|message|>")
+                .trim_end_matches("<|eot|>")
+                .trim();
+            (reasoning.trim(), content)
+        } else if let Some(pos) = text.find("assistant to=self") {
+            let rest = &text[pos + "assistant to=self".len()..];
+            let (reasoning, content) = rest.split_once("assistant to=user").unwrap_or((rest, ""));
+            (reasoning.trim(), content.trim())
+        } else if let Some(pos) = text.find("assistant to=user") {
+            ("", text[pos + "assistant to=user".len()..].trim())
+        } else {
+            ("", text.trim())
+        };
+        if enable_thinking && !reasoning.is_empty() {
+            (Some(reasoning.to_string()), content.to_string())
+        } else {
+            (None, content.to_string())
+        }
     }
 }
 
