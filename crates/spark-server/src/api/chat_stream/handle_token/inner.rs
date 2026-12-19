@@ -415,6 +415,27 @@ pub(crate) fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: 
         }
     }
 
+    // Muse Glimmer's post-thinking content begins with the recipient label
+    // `assistant to=user`. Buffer it until the marker is complete, then emit
+    // only the answer text. Other models never enter this branch.
+    if state.thinking_done
+        && !state.muse_prefix_done
+        && ctx
+            .state
+            .reasoning_parser
+            .as_deref()
+            .is_some_and(|p| p.name() == "muse")
+    {
+        state.muse_prefix.push_str(&delta);
+        if let Some(pos) = state.muse_prefix.find("assistant to=user") {
+            let rest = &state.muse_prefix[pos + "assistant to=user".len()..];
+            delta = rest.trim_start_matches("<|message|>").to_string();
+            state.muse_prefix_done = true;
+        } else {
+            delta.clear();
+        }
+    }
+
     // Bare role-literal leak (Qwen3.5/3.6) — companion to the
     // scheduler-side <|im_start|> hard-stop. Suppressed mid tool-call
     // body: there a standalone `tool` token is the leading BPE fragment
