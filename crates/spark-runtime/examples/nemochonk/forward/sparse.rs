@@ -89,7 +89,7 @@ impl Engine<'_> {
                 )?;
             }
         }
-        if !self.w.nv4.is_empty() && (self.wide(m) || self.seg_count > 0) {
+        if self.accelerated && (self.wide(m) || self.seg_count > 0) {
             self.op(
                 "nano_online_mqa",
                 1,

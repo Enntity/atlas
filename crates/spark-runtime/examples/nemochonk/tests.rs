@@ -452,8 +452,8 @@ fn device_draft_handoff() -> Result<()> {
 #[test]
 fn scratch_bounds() {
     for width in [8usize, 127, 128, 129, 8192, 16384, MAX_PROMPT_TILE] {
-        for nv4 in [false, true] {
-            let (s, total) = forward::layout(width, nv4);
+        for (nv4, cert) in [(false, false), (false, true), (true, false)] {
+            let (s, total) = forward::layout(width, nv4, cert);
             let bytes = |i: usize| s[i + 1] - s[i];
             assert!(
                 bytes(0) >= (MAX_PROMPT_TILE + MAX_PROMPT_TILE.div_ceil(forward::MQA_WINDOW)) * 4
@@ -462,6 +462,9 @@ fn scratch_bounds() {
             assert!(bytes(13) >= width * 16896 * 2);
             assert!(bytes(9) >= 8 * 40960 * 2);
             assert!(bytes(9) >= width * 40960 * if nv4 { 9 } else { 32 } / 16);
+            if cert {
+                assert!(bytes(13) >= 64 * VOCAB as usize * 4);
+            }
             if nv4 {
                 assert!(bytes(13) >= 8 * VOCAB as usize * 4);
                 assert!(bytes(13) >= width.min(32) * 16 * 16 * 258 * 4);

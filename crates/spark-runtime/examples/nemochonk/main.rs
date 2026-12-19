@@ -233,8 +233,9 @@ impl Session<'_> {
         let g = self.engine.gpu;
         validate(&r.ids, r.max_tokens, self.engine.cap as usize)?;
         ensure!(
-            r.eos <= VOCAB && (!r.screen || !self.engine.codes.is_null()),
-            "bad EOS or unavailable Q2 mode"
+            r.eos <= VOCAB
+                && (!r.screen || !self.engine.codes.is_null() || !self.engine.cert_q.is_null()),
+            "bad EOS or unavailable head screen mode"
         );
         if let Some([t, p]) = r.sample {
             ensure!(
@@ -361,6 +362,7 @@ fn backend() -> Result<AtlasCudaBackend> {
         "nano_w4",
         "quantize_nvfp4",
         "lm_head_q2_exact",
+        "lm_head_cert_int8",
         "vision_encoder",
         "rms_norm_vanilla",
     ];
@@ -387,7 +389,7 @@ fn main() -> Result<()> {
     let profile = args.get(4).map_or("full", String::as_str);
     let (screen, draft) = match profile {
         "full" => (false, false),
-        "screen" if fast => (true, false),
+        "screen" => (true, false),
         "draft" => (true, true),
         _ => bail!("invalid head profile"),
     };
@@ -406,11 +408,11 @@ fn main() -> Result<()> {
         .unwrap_or_else(|_| "1".into())
         .parse::<usize>()?;
     ensure!(
-        lanes == 1 || ((2..=32).contains(&lanes) && opts.nv4 && draft && cap >= 8),
-        "parallel decode needs flash, draft and 2..32 lanes"
+        lanes == 1 || ((2..=32).contains(&lanes) && draft && cap >= 8),
+        "parallel decode needs draft and 2..32 lanes"
     );
     let overhead = if opts.width > 8 {
-        (8usize << 30) + forward::layout(opts.width, opts.nv4).1 + (128 << 20)
+        (8usize << 30) + forward::layout(opts.width, opts.nv4, screen && !opts.nv4).1 + (128 << 20)
     } else {
         0
     };
@@ -454,33 +456,30 @@ fn main() -> Result<()> {
         pool.resize(&gpu, 0, 8)?;
     }
     // Resolve kernel handles and lazy module loads before capture.
-    gpu.memset(session.engine.recurrent, 0, REC)?;
-    gpu.memset(session.engine.base, 0, 32)?;
-    gpu.memset(session.engine.pos(), 0, 4)?;
+    let zero_warmup = |e: &Engine<'_>| -> Result<()> {
+        gpu.memset(e.recurrent, 0, REC)?;
+        gpu.memset(e.base, 0, 32)?;
+        gpu.memset(e.pos(), 0, 4)
+    };
+    zero_warmup(&session.engine)?;
     session.execute(1, Some(false), cap > 2048)?;
     if screen {
         session.engine.head(0, true)?;
     }
     // Keep the batched warmup independent of the token produced by the head.
-    gpu.memset(session.engine.base, 0, 32)?;
-    gpu.memset(session.engine.pos(), 0, 4)?;
-    gpu.memset(session.engine.recurrent, 0, REC)?;
+    zero_warmup(&session.engine)?;
     session.execute(8.min(cap), None, cap > 2048)?;
     gpu.synchronize(gpu.default_stream())?;
     driver.prepare(&mut session)?;
     if let Some(pool) = &mut session.engine.pool {
         pool.resize(&gpu, 0, 0)?;
-        let requested = std::env::var("NANO_KV_POOL")?.parse::<usize>()?;
+        let req = std::env::var("NANO_KV_POOL")?.parse::<usize>()?;
         let safe = gpu.free_memory()?.saturating_sub(5 << 30) / 11520;
-        let budget = if requested == 0 {
-            safe
-        } else {
-            requested.min(safe)
-        };
+        let budget = if req == 0 { safe } else { req.min(safe) };
         pool.limit = pool.limit.min(budget / 16384 * 16384);
         ensure!(
             pool.limit >= pages::rounded(cap as usize),
-            "KV pool too small for one full context"
+            "KV pool too small"
         );
         // Prime the allocator for short chats on WSL. These pages are idle
         // victims, never reserved against a later long-context admission.

@@ -18,6 +18,7 @@ pub const STATE: usize = 24 * 64 * 128 * 4;
 pub const CONV: usize = 16896 * 3 * 2;
 pub const REC: usize = (STATE + CONV) * 32;
 const Q2: &str = "lm_head_q2_exact";
+const CERT: &str = "lm_head_cert_int8";
 const SLOT: usize = 8 * 40960 * 2;
 pub struct Engine<'a> {
     pub gpu: &'a dyn GpuBackend,
@@ -29,16 +30,22 @@ pub struct Engine<'a> {
     pub capacity: usize,
     pub banks: usize,
     pub parallel: u32,
+    pub mtp_step: u32,
+    pub accelerated: bool,
     pub count_routes: bool,
     pub visible: u32,
     pub pool: Option<pages::Pool>,
     pub kv: P,
     pub recurrent: P,
     pub saved: P,
+    pub k_snap: P,
     pub cap: u32,
     pub scores: P,
     pub codes: P,
     pub scales: P,
+    pub cert_q: P,
+    pub cert_scale: P,
+    pub cert_err: P,
     pub nv_scratch: P,
     pub segs_dev: P,
     pub sample_params: P,
@@ -48,12 +55,12 @@ pub struct Engine<'a> {
 }
 impl Engine<'_> {
     pub(super) fn wide(&self, m: u32) -> bool {
-        m > 8 && (self.w.nv4.is_empty() || m > 64)
+        self.parallel == 0 && m > 8 && (!self.accelerated || m > 64)
     }
     pub(super) fn tile(&self, left: usize) -> usize {
-        if !self.w.nv4.is_empty() && self.width >= 64 && (65..128).contains(&left) {
+        if self.accelerated && self.width >= 64 && (65..128).contains(&left) {
             left
-        } else if !self.w.nv4.is_empty() && self.width >= 32 && (32..=64).contains(&left) {
+        } else if self.accelerated && self.width >= 32 && (32..=64).contains(&left) {
             32
         } else {
             prompt::tile(left, self.width)
@@ -93,11 +100,14 @@ impl Engine<'_> {
             capacity
         };
         let pool = if dynamic {
-            ensure!(draft && !w.nv4.is_empty(), "dynamic KV requires Spark MTP");
+            ensure!(draft, "dynamic KV requires MTP");
             Some(pages::Pool::new(cap as usize, banks)?)
         } else {
             None
         };
+        let accelerated =
+            !w.nv4.is_empty() || screen || draft || width > 8 || capacity > 1 || dynamic;
+        let cert_mode = screen && w.nv4.is_empty();
         let cap = if dynamic {
             pages::rounded(cap as usize) as u32
         } else {
@@ -111,34 +121,21 @@ impl Engine<'_> {
         let recurrent = gpu.alloc(banks * REC)?;
         let score_count = (width * cap as usize)
             .min(32 << 20)
-            .max(capacity.min(32) * 2 * cap as usize);
+            .max(capacity.clamp(3, 32) * 2 * cap as usize);
         let scores = gpu.alloc(score_count * 4)?;
-        let (offsets, bytes) = prompt::layout(width, !w.nv4.is_empty());
+        let (offsets, bytes) = prompt::layout(width, !w.nv4.is_empty(), cert_mode);
         let base = gpu.alloc(bytes)?;
         let nv_scratch = if !w.nv4.is_empty() {
-            gpu.alloc(32 << 20)?
+            gpu.alloc(48 << 20)?
         } else {
             P::NULL
         };
         let segs_dev = gpu.alloc(64 * 20)?;
         let sample_params = gpu.alloc(64 * 16)?;
         spark_runtime::cublaslt::prewarm(gpu.default_stream());
-        let (codes, scales) = if screen {
-            let codes = gpu.alloc(VOCAB as usize * 3072 / 4)?;
-            let scales = gpu.alloc(VOCAB as usize * 3072 / 8)?;
-            launch(
-                gpu,
-                Q2,
-                "lm_head_q2_quantize",
-                [VOCAB / 16, 96, 1],
-                32,
-                &[w.at("output.weight"), codes, scales],
-                &[VOCAB, 3072],
-            )?;
-            (codes, scales)
-        } else {
-            (P::NULL, P::NULL)
-        };
+        let [codes, scales, cert_q, cert_scale, cert_err] =
+            head::init_sidecars(gpu, w.at("output.weight"), screen, draft, cert_mode)?;
+        let k_snap = if draft { gpu.alloc(6 * REC)? } else { P::NULL };
         Ok(Engine {
             gpu,
             w,
@@ -151,6 +148,7 @@ impl Engine<'_> {
             } else {
                 P::NULL
             },
+            k_snap,
             scores,
             base,
             offsets,
@@ -158,11 +156,16 @@ impl Engine<'_> {
             capacity,
             banks,
             parallel: 0,
+            mtp_step: 1,
+            accelerated,
             count_routes: draft && std::env::var("NANO_PROFILE_ROUTES").as_deref() == Ok("1"),
             visible: cap,
             pool,
             codes,
             scales,
+            cert_q,
+            cert_scale,
+            cert_err,
             nv_scratch,
             segs_dev,
             sample_params,
@@ -198,7 +201,7 @@ impl Engine<'_> {
                 3072,
                 self.gpu.default_stream(),
             )?;
-        } else if !self.w.nv4.is_empty() {
+        } else if self.accelerated {
             self.op(
                 "nano_router_tc",
                 32,
@@ -358,7 +361,7 @@ impl Engine<'_> {
                 let p = format!("{base}.{kind}_connection.writer");
                 let wr = w(&format!("{p}.write_logit"));
                 let keep = w(&format!("{p}.discount.retention_logit"));
-                if self.wide(m) || !self.w.nv4.is_empty() {
+                if self.wide(m) || self.accelerated {
                     Ok(Some([extra, wr, keep]))
                 } else {
                     self.op(

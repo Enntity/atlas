@@ -36,8 +36,8 @@ __device__ __forceinline__ float q2_ordered_to_float(int u) {
     return __int_as_float((u >= 0) ? u : (u ^ 0x7FFFFFFF));
 }
 
-__device__ __forceinline__ unsigned q2_deq2(unsigned nib4, __half2 sc, __half2 mn) {
-    const uint32_t raw = Q2_H2_LUT[nib4];
+__device__ __forceinline__ unsigned q2_deq2(unsigned nib4, __half2 sc, __half2 mn, const uint32_t* s_lut) {
+    const uint32_t raw = s_lut[nib4];
     const __half2 h = __hfma2(*reinterpret_cast<const __half2*>(&raw), sc, mn);
     return *reinterpret_cast<const unsigned*>(&h);
 }
@@ -156,8 +156,10 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
     constexpr unsigned XSTRIDE = 520u;  // 512 + 8 padding -> zero SMEM bank conflicts
     __shared__ __align__(16) __half s_x[RCAP][XSTRIDE];
     __shared__ float s_bmax[RCAP][8];
+    __shared__ uint32_t s_lut[16];
 
     const unsigned tid = threadIdx.x;
+    if (tid < 16u) s_lut[tid] = Q2_H2_LUT[tid];
     const unsigned warp = tid >> 5;
     const unsigned lane = tid & 31u;
     const unsigned g = lane >> 2;
@@ -212,10 +214,10 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
                 for (unsigned half_k = 0u; half_k < 2u; ++half_k) {
                     const unsigned wh = (half_k == 0u) ? w : (w >> 16u);
                     const unsigned a[4] = {
-                        q2_deq2(wh & 0xFu, sc0, mn0),
-                        q2_deq2((wh >> 4u) & 0xFu, sc1, mn1),
-                        q2_deq2((wh >> 8u) & 0xFu, sc0, mn0),
-                        q2_deq2((wh >> 12u) & 0xFu, sc1, mn1),
+                        q2_deq2(wh & 0xFu, sc0, mn0, s_lut),
+                        q2_deq2((wh >> 4u) & 0xFu, sc1, mn1, s_lut),
+                        q2_deq2((wh >> 8u) & 0xFu, sc0, mn0, s_lut),
+                        q2_deq2((wh >> 12u) & 0xFu, sc1, mn1, s_lut),
                     };
                     const unsigned ks = lg * 32u + half_k * 16u;
                     #pragma unroll
@@ -275,6 +277,34 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
         for (unsigned w = 0u; w < 8u; ++w) bmax = fmaxf(bmax, s_bmax[tid][w]);
         atomicMax(&row_max[tid], q2_float_to_ordered(bmax));
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) lm_head_q2_screen_8(
+    const __nv_bfloat16* __restrict__ X,
+    const uint32_t* __restrict__ codes,
+    const __half2* __restrict__ scales,
+    __nv_bfloat16* __restrict__ out,
+    int* __restrict__ row_max,
+    const unsigned rows,
+    const unsigned N,
+    const unsigned K,
+    const unsigned pitch
+) {
+    lm_head_q2_screen_tc<1>(X, codes, scales, out, row_max, rows, N, K, pitch);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) lm_head_q2_screen_16(
+    const __nv_bfloat16* __restrict__ X,
+    const uint32_t* __restrict__ codes,
+    const __half2* __restrict__ scales,
+    __nv_bfloat16* __restrict__ out,
+    int* __restrict__ row_max,
+    const unsigned rows,
+    const unsigned N,
+    const unsigned K,
+    const unsigned pitch
+) {
+    lm_head_q2_screen_tc<2>(X, codes, scales, out, row_max, rows, N, K, pitch);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) lm_head_q2_screen(

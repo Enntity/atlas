@@ -2,9 +2,248 @@
 //! Vocabulary scoring. A verifier pair shares a weight read, including the Q2 scan.
 //! Only selection is approximate in screened mode. Refine in FP32 to avoid BF16 ties.
 use super::*;
+
+pub(super) fn init_sidecars(
+    gpu: &dyn GpuBackend,
+    w: P,
+    screen: bool,
+    draft: bool,
+    cert_mode: bool,
+) -> Result<[P; 5]> {
+    if cert_mode {
+        let cq = gpu.alloc(VOCAB as usize * 3072)?;
+        let cs = gpu.alloc(VOCAB as usize * 4)?;
+        let ce = gpu.alloc(VOCAB as usize * 4)?;
+        launch(
+            gpu,
+            CERT,
+            "lm_head_cert_row_stats",
+            [VOCAB, 1, 1],
+            256,
+            &[w, cs, ce],
+            &[VOCAB, 3072],
+        )?;
+        launch(
+            gpu,
+            CERT,
+            "lm_head_cert_pack",
+            [VOCAB / 16, 96, 1],
+            32,
+            &[w, cs, cq],
+            &[VOCAB, 3072],
+        )?;
+        let (codes, scales) = if draft {
+            let c = gpu.alloc(VOCAB as usize * 3072 / 4)?;
+            let s = gpu.alloc(VOCAB as usize * 3072 / 8)?;
+            launch(
+                gpu,
+                Q2,
+                "lm_head_q2_quantize",
+                [VOCAB / 16, 96, 1],
+                32,
+                &[w, c, s],
+                &[VOCAB, 3072],
+            )?;
+            (c, s)
+        } else {
+            (P::NULL, P::NULL)
+        };
+        Ok([codes, scales, cq, cs, ce])
+    } else if screen {
+        let codes = gpu.alloc(VOCAB as usize * 3072 / 4)?;
+        let scales = gpu.alloc(VOCAB as usize * 3072 / 8)?;
+        launch(
+            gpu,
+            Q2,
+            "lm_head_q2_quantize",
+            [VOCAB / 16, 96, 1],
+            32,
+            &[w, codes, scales],
+            &[VOCAB, 3072],
+        )?;
+        Ok([codes, scales, P::NULL, P::NULL, P::NULL])
+    } else {
+        Ok([P::NULL; 5])
+    }
+}
+
 impl Engine<'_> {
     pub fn head(&self, row: u32, screen: bool) -> Result<()> {
         self.score(row, 1, screen, VOCAB, false)
+    }
+    pub(crate) fn score_draft(&self, start: u32, rows: u32, scan: u32) -> Result<()> {
+        let x = self.slot(2).offset(start as usize * 6144);
+        let w = self.w.at("output.weight");
+        let (out, refined, max, count, ids) = (
+            self.slot(13),
+            self.slot(17),
+            self.slot(21),
+            self.slot(22),
+            self.slot(23),
+        );
+        ensure!(!self.codes.is_null(), "draft Q2 screening unavailable");
+        self.run_q2_screen(x, w, out, refined, max, count, ids, rows, scan)?;
+        self.op(
+            "nano_best_batch",
+            rows,
+            1,
+            1,
+            1024,
+            &[out, refined, count, ids, self.token()],
+            &[0],
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn run_q2_screen(
+        &self,
+        x: P,
+        w: P,
+        out: P,
+        refined: P,
+        max: P,
+        count: P,
+        ids: P,
+        rows: u32,
+        scan: u32,
+    ) -> Result<()> {
+        launch(
+            self.gpu,
+            Q2,
+            "lm_head_q2_init",
+            [1, 1, 1],
+            64,
+            &[max, count],
+            &[rows],
+        )?;
+        for base in (0..rows).step_by(32) {
+            let batch = (rows - base).min(32);
+            let kname = if batch <= 8 {
+                "lm_head_q2_screen_8"
+            } else if batch <= 16 {
+                "lm_head_q2_screen_16"
+            } else {
+                "lm_head_q2_screen"
+            };
+            launch(
+                self.gpu,
+                Q2,
+                kname,
+                [scan / 128, 1, 1],
+                256,
+                &[
+                    x.offset(base as usize * 6144),
+                    self.codes,
+                    self.scales,
+                    out.offset(base as usize * VOCAB as usize * 2),
+                    max.offset(base as usize * 4),
+                ],
+                &[batch, scan, 3072, VOCAB],
+            )?;
+        }
+        launch(
+            self.gpu,
+            Q2,
+            "lm_head_q2_filter",
+            [scan / 2048, rows, 1],
+            256,
+            &[out, max, count, ids],
+            &[scan, VOCAB],
+        )?;
+        self.op(
+            "nano_refine",
+            512,
+            rows,
+            1,
+            256,
+            &[x, w, refined, count, ids],
+            &[],
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn run_cert_screen(
+        &self,
+        x: P,
+        w: P,
+        out: P,
+        refined: P,
+        meta: P,
+        count: P,
+        ids: P,
+        rows: u32,
+    ) -> Result<()> {
+        let x_norms = meta;
+        let exact_top = meta.offset(256);
+        let row_best = meta.offset(512);
+        launch(
+            self.gpu,
+            CERT,
+            "lm_head_cert_init",
+            [rows, 1, 1],
+            256,
+            &[x, x_norms, row_best, count],
+            &[3072],
+        )?;
+        for base in (0..rows).step_by(32) {
+            let batch = (rows - base).min(32);
+            let kname = if batch <= 8 {
+                "lm_head_cert_screen_8"
+            } else if batch <= 16 {
+                "lm_head_cert_screen_16"
+            } else {
+                "lm_head_cert_screen_32"
+            };
+            launch(
+                self.gpu,
+                CERT,
+                kname,
+                [VOCAB / 128, 1, 1],
+                256,
+                &[
+                    x.offset(base as usize * 6144),
+                    self.cert_q,
+                    self.cert_scale,
+                    out.offset(base as usize * VOCAB as usize * 4),
+                    row_best.offset(base as usize * 8),
+                ],
+                &[batch, VOCAB, 3072],
+            )?;
+        }
+        launch(
+            self.gpu,
+            CERT,
+            "lm_head_cert_exact_top",
+            [rows, 1, 1],
+            64,
+            &[x, w, row_best, exact_top],
+            &[3072],
+        )?;
+        launch(
+            self.gpu,
+            CERT,
+            "lm_head_cert_filter",
+            [VOCAB / 2048, rows, 1],
+            256,
+            &[out, x_norms, self.cert_err, exact_top, row_best, count, ids],
+            &[VOCAB],
+        )?;
+        launch(
+            self.gpu,
+            CERT,
+            "lm_head_cert_overflow_fallback",
+            [256, rows, 1],
+            256,
+            &[x, w, out, count],
+            &[VOCAB, 3072],
+        )?;
+        self.op(
+            "nano_refine",
+            512,
+            rows,
+            1,
+            256,
+            &[x, w, refined, count, ids],
+            &[],
+        )
     }
     pub(crate) fn score(
         &self,
@@ -24,53 +263,11 @@ impl Engine<'_> {
             self.slot(22),
             self.slot(23),
         );
-        if screen {
+        if screen && !self.cert_q.is_null() {
+            self.run_cert_screen(x, w, out, refined, max, count, ids, rows)?;
+        } else if screen {
             ensure!(!self.codes.is_null(), "screening disabled at load");
-            launch(
-                self.gpu,
-                Q2,
-                "lm_head_q2_init",
-                [1, 1, 1],
-                64,
-                &[max, count],
-                &[rows],
-            )?;
-            for base in (0..rows).step_by(32) {
-                let batch = (rows - base).min(32);
-                launch(
-                    self.gpu,
-                    Q2,
-                    "lm_head_q2_screen",
-                    [scan / 128, 1, 1],
-                    256,
-                    &[
-                        x.offset(base as usize * 6144),
-                        self.codes,
-                        self.scales,
-                        out.offset(base as usize * VOCAB as usize * 2),
-                        max.offset(base as usize * 4),
-                    ],
-                    &[batch, scan, 3072, VOCAB],
-                )?;
-            }
-            launch(
-                self.gpu,
-                Q2,
-                "lm_head_q2_filter",
-                [scan / 2048, rows, 1],
-                256,
-                &[out, max, count, ids],
-                &[scan, VOCAB],
-            )?;
-            self.op(
-                "nano_refine",
-                512,
-                rows,
-                1,
-                256,
-                &[x, w, refined, count, ids],
-                &[],
-            )?;
+            self.run_q2_screen(x, w, out, refined, max, count, ids, rows, scan)?;
         } else if rows == 2 {
             self.op("nano_head_pair", VOCAB / 4, 1, 1, 256, &[x, w, out], &[])?;
         } else if rows > 2 {

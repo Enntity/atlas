@@ -16,7 +16,7 @@ pub(crate) fn tile(left: usize, width: usize) -> usize {
 }
 // Slab bytes per token indexed by scratch slot. KV score windows are separate.
 // Leave each slot at least as large as the original eight-row decode workspace.
-pub(crate) fn layout(width: usize, nv4: bool) -> ([usize; 26], usize) {
+pub(crate) fn layout(width: usize, nv4: bool, cert: bool) -> ([usize; 26], usize) {
     let mut offset = 0;
     let mut slots = [0; 26];
     for (i, b) in [
@@ -56,10 +56,16 @@ pub(crate) fn layout(width: usize, nv4: bool) -> ([usize; 26], usize) {
             capacity = capacity.max(width.min(64) * 81920);
         }
         if i == 13 {
-            // Cover 64-row Q2 head scan and split MQA partials.
-            let partial_rows = if nv4 { 64 } else { width.min(MQA_WINDOW) };
+            // Cover 64-row Q2/certified head scan and split MQA partials.
+            let partial_rows = if nv4 || cert {
+                64
+            } else {
+                width.min(MQA_WINDOW)
+            };
             capacity = capacity.max(partial_rows * 16 * 16 * 258 * 4);
-            if nv4 {
+            if cert {
+                capacity = capacity.max(64 * VOCAB as usize * 4);
+            } else if nv4 {
                 capacity = capacity.max(64 * VOCAB as usize * 2);
             }
         }
@@ -107,7 +113,7 @@ impl Engine<'_> {
         let window = ((32 << 20) / span).min(self.width as u32);
         for start in (0..m).step_by(window as usize) {
             let rows = (m - start).min(window);
-            let fast_idx = !self.w.nv4.is_empty();
+            let fast_idx = self.accelerated;
             self.op(
                 if fast_idx {
                     "nano_index_tile64"
@@ -175,24 +181,55 @@ impl Engine<'_> {
         let t = |i| self.slot(i);
         let w = |k: &str| self.w.at(&format!("{f}.{k}"));
         profile::mark("route_sort")?;
-        if !self.w.nv4.is_empty() {
+        if self.accelerated {
             if self.wide(m) {
-                group(self.gpu, t(6), t(20), m, 128)?;
-                return self.expert_w4a8(f, m);
+                if !self.w.nv4.is_empty() {
+                    group(self.gpu, t(6), t(20), m, 128)?;
+                    return self.expert_w4a8(f, m);
+                }
+                group(self.gpu, t(6), t(20), m, 64)?;
+                for (k, i, j, down) in [("w1", 8, 9, 0u32), ("w2", 9, 10, 1)] {
+                    let weight = w(&format!("experts.{k}.weight"));
+                    let scale = w(&format!("experts.{k}.weight_scale"));
+                    profile::mark(if down == 0 {
+                        "expert_up"
+                    } else {
+                        "expert_down"
+                    })?;
+                    grouped(self.gpu, [t(i), weight, scale, t(20), t(j)], m, down)?;
+                }
+                return Ok(());
             }
             self.op("nano_moe_plan", 1, 1, 1, 512, &[t(6), t(20)], &[m * 10])?;
             for (k, i, j, down) in [("w1", 8, 9, 0u32), ("w2", 9, 10, 1)] {
                 let weight = w(&format!("experts.{k}.weight"));
                 let scale = w(&format!("experts.{k}.weight_scale"));
-                self.op(
-                    "nano_moe_tc",
-                    192,
-                    1,
-                    1,
-                    256,
-                    &[t(i), weight, scale, t(20), t(j)],
-                    &[down],
-                )?;
+                if m <= 8 {
+                    let kname = if down == 0 {
+                        "nano_moe_tc_w1_nt1"
+                    } else {
+                        "nano_moe_tc_w2_nt1"
+                    };
+                    self.op(
+                        kname,
+                        192,
+                        1,
+                        1,
+                        256,
+                        &[t(i), weight, scale, t(20), t(j)],
+                        &[],
+                    )?;
+                } else {
+                    self.op(
+                        "nano_moe_tc",
+                        192,
+                        1,
+                        1,
+                        256,
+                        &[t(i), weight, scale, t(20), t(j)],
+                        &[down],
+                    )?;
+                }
             }
             return Ok(());
         }
