@@ -64,7 +64,7 @@ impl Scheduler {
                 });
             }
         }
-        let default_quantum = if e.w.nv4.is_empty() { 6144 } else { 8192 };
+        let default_quantum = if e.w.nv4.is_empty() { 3072 } else { 4096 };
         let quantum = std::env::var("NANO_PREFILL_QUANTUM")
             .ok()
             .map(|v| v.parse::<usize>())
@@ -182,17 +182,7 @@ impl Scheduler {
                 tag: a.tag,
                 start,
                 admission_s: start.elapsed().as_secs_f64(),
-                lane: Lane {
-                    req: a.req,
-                    ids: Vec::new(),
-                    ttft: 0.,
-                    end: 0.,
-                    drafted: 0,
-                    accepted: 0,
-                    parity: 0,
-                    mtp_k: 2,
-                    streak: 0,
-                },
+                lane: Lane::new(a.req, Vec::new(), 0.),
                 cached: pos,
                 pos,
                 from_disk: pos > 0 && cached == 0,
@@ -377,7 +367,7 @@ impl Scheduler {
                 ensure!(token < VOCAB, "invalid first token");
                 let w = self.slots[i].job.as_mut().unwrap();
                 let l = &mut w.lane;
-                l.ids.push(token);
+                l.push_token(token);
                 l.ttft = w.start.elapsed().as_secs_f64();
                 l.end = l.ttft;
                 if l.req.stream {

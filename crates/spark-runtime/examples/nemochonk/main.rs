@@ -22,6 +22,7 @@ mod profile;
 mod sampling;
 mod scheduler;
 mod speculation;
+mod suffix;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

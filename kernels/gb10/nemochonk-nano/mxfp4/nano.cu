@@ -192,13 +192,15 @@ extern "C" __global__ void nano_conv_lanes(B *x,const B *w,B *hist,B *saved,cons
     xl[dim+i]=B(s1*sig(s1));
     alt[i]=v; alt[i+dim]=z; alt[i+dim*2]=a1;
 }
-// Multi-depth MTP (step = K+1 in {3, 4}): write post-row conv history to k_snap[l*4 + row]
-// without modifying src so nano_lanes_commit_snap can commit exact accepted prefix a in 0..K.
+// Multi-depth MTP (step = K+1 in 3..=8): row 0 writes in-place to src (zero-copy a=0),
+// row 1 writes to alt (zero-copy a=1 via parity flip), rows >= 2 write to k_snap[l*step + row].
 extern "C" __global__ void nano_conv_lanes_k(
-    B *x, const B *w, const B *hist, const B *saved, B *k_snap, const int *p, int dim
+    B *x, const B *w, B *hist, B *saved, B *k_snap, const int *p, int dim
 ) {
     int step=-p[0], l=blockIdx.y, slot=p[2+l*4], parity=p[5+l*4];
-    const B *src=(parity?saved:hist)+size_t(slot)*(NANO_REC/2);
+    size_t shift=size_t(slot)*(NANO_REC/2);
+    B *src=(parity?saved:hist)+shift;
+    B *alt=(parity?hist:saved)+shift;
     int i=blockIdx.x*256+threadIdx.x;
     B u=src[i], v=src[i+dim], z=src[i+dim*2];
     B *xl=x+l*step*dim;
@@ -208,7 +210,7 @@ extern "C" __global__ void nano_conv_lanes_k(
                +float(z)*float(w[4*i+2])+float(a)*float(w[4*i+3]);
         xl[row*dim+i]=B(s*sig(s));
         u=v; v=z; z=a;
-        B *dst=k_snap+size_t(l*4+row)*(NANO_REC/2);
+        B *dst=(row==0)?src:((row==1)?alt:(k_snap+size_t(l*step+row)*(NANO_REC/2)));
         dst[i]=u; dst[i+dim]=v; dst[i+dim*2]=z;
     }
 }
@@ -295,15 +297,18 @@ extern "C" __global__ void nano_gdp_lanes(const B *q,const B *k,const B *v,const
         if(!lane) y[head*64+c]=z;
     }
 }
-// Multi-depth MTP (step = K+1 in {3, 4}): write post-row GDP state to k_snap[l*4 + row].
+// Multi-depth MTP (step = K+1 in 3..=8): row 0 writes in-place to src (zero-copy a=0),
+// row 1 writes to alt (zero-copy a=1 via parity flip), rows >= 2 write to k_snap[l*step + row].
 extern "C" __global__ void nano_gdp_lanes_k(
     const B *q, const B *k, const B *v, const B *beta, const B *decay,
-    const B *alog, const B *bias, const float *state, float *y,
-    const float *saved, float *k_snap, const int *p
+    const B *alog, const B *bias, float *state, float *y,
+    float *saved, float *k_snap, const int *p
 ) {
     int step=-p[0], l=blockIdx.z, slot=p[2+l*4], parity=p[5+l*4];
     int t=l*step;
-    const float *src=(parity?saved:state)+size_t(slot)*(NANO_REC/4);
+    size_t shift=size_t(slot)*(NANO_REC/4);
+    float *src=(parity?saved:state)+shift;
+    float *alt=(parity?state:saved)+shift;
     int h=blockIdx.x, lane=threadIdx.x%32, c=blockIdx.y*8+threadIdx.x/32;
     size_t col=size_t(h*64+c)*128+lane;
     float a[4];
@@ -325,7 +330,7 @@ extern "C" __global__ void nano_gdp_lanes_k(
             float d=(float(v[r*64+c])-sum32(dot)*inv)*sig(float(beta[r]))*inv;
             for(int i=0;i<4;i++) a[i]=fmaf(d,key[i],a[i]);
         }
-        float *dst=k_snap+size_t(l*4+row)*(NANO_REC/4)+col;
+        float *dst=((row==0)?src:((row==1)?alt:(k_snap+size_t(l*step+row)*(NANO_REC/4))))+col;
         for(int i=0;i<4;i++) dst[32*i]=a[i];
         float dot=0,n=0;
         for(int i=0;i<4;i++) {
@@ -556,6 +561,32 @@ extern "C" __global__ void nano_best_batch(const float *logits,const float *scre
     }
     if(!t) token[reverse?(gridDim.x-1-row):row]=isfinite(v)?id:-1;
 }
+// Fast 64-thread argmax over <=64 draft-refined candidates (32 primary + 32 secondary).
+extern "C" __global__ void nano_best_draft(const float *screen,
+    const unsigned *counts,const unsigned *candidates,int *token) {
+    __shared__ float best[2]; __shared__ int ids[2];
+    int row=blockIdx.x, t=threadIdx.x, id=0;
+    float v=-INFINITY;
+    const float *row_screen=screen+(size_t)row*2048;
+    const unsigned *row_cnt=counts+(size_t)row*2;
+    const unsigned *row_cand=candidates+(size_t)row*2048;
+    int a=min(32u,row_cnt[0]), n=a+min(32u,row_cnt[1]);
+    if(t<n) {
+        id=row_cand[t<a?t:512+t-a];
+        v=row_screen[t];
+    }
+    for(int k=16;k;k>>=1){
+        float z=__shfl_xor_sync(0xffffffff,v,k);
+        int j=__shfl_xor_sync(0xffffffff,id,k);
+        if(z>v||(z==v&&j<id)){id=j;v=z;}
+    }
+    if((t&31)==0){best[t>>5]=v; ids[t>>5]=id;}
+    __syncthreads();
+    if(t==0){
+        if(best[1]>best[0]||(best[1]==best[0]&&ids[1]<ids[0])){best[0]=best[1]; ids[0]=ids[1];}
+        token[row]=isfinite(best[0])?ids[0]:-1;
+    }
+}
 // Apply checkpoint E8M0 weight scales on upload for the W8A16 fast path.
 extern "C" __global__ void nano_pack(const B *x,const float *s,unsigned char *w,unsigned char *e,int n){
     int i=blockIdx.x*256+threadIdx.x;
@@ -594,7 +625,7 @@ extern "C" __global__ void nano_mtp_norm(const B *x,const B *a,const B *b,const 
 // Match dense_gemv_bf16_fp32out's accumulation order, including the two
 // warps per output. Reuse every weight load across the verifier pair.
 // The screened variant gathers a bounded list and writes compact FP32 logits.
-template<int M, bool Screen>
+template<int M, bool Screen, unsigned B0 = 512u, unsigned B1 = 1536u>
 __device__ __forceinline__ void vocab_dot(const B *x,const B *w,float *out,
                                           const unsigned *counts,const unsigned *ids) {
     int lane=threadIdx.x%64, group=threadIdx.x/64;
@@ -603,7 +634,7 @@ __device__ __forceinline__ void vocab_dot(const B *x,const B *w,float *out,
     int stride=262144;
     if constexpr(Screen) {
         if (counts[2*row+1] == 0xFFFFFFFFu) return;
-        unsigned a=min(counts[2*row],512u), b=min(counts[2*row+1],1536u);
+        unsigned a=min(counts[2*row],B0), b=min(counts[2*row+1],B1);
         valid=i<a+b;
         token=valid?ids[row*2048+(i<a?i:512+i-a)]:0;
         stride=2048;
@@ -644,7 +675,11 @@ extern "C" __global__ void nano_head_pair(const B *x,const B *w,float *out) {
 }
 extern "C" __global__ void nano_refine(const B *x,const B *w,float *out,
                                       const unsigned *counts,const unsigned *ids) {
-    vocab_dot<1,true>(x,w,out,counts,ids);
+    vocab_dot<1,true,512u,1536u>(x,w,out,counts,ids);
+}
+extern "C" __global__ void nano_refine_draft(const B *x,const B *w,float *out,
+                                            const unsigned *counts,const unsigned *ids) {
+    vocab_dot<1,true,32u,32u>(x,w,out,counts,ids);
 }
 // Full-vocab per-row GPU sampler (temp > 0 with min_p, or exact greedy argmax when temp == 0).
 // params[row*4 + 0..3] = {temp, min_p, u_lo_bits, u_hi_bits} (u in [0,1) as IEEE f64).
@@ -792,4 +827,5 @@ extern "C" __global__ void nano_expert_pair(const B *x,const unsigned char *w,co
 #include "logprobs.cuh"
 #include "router_tc.cuh"
 #include "moe_tc.cuh"
+#include "sparse_ffn_w2.cuh"
 #include "gdp_chunk_tc.cuh"

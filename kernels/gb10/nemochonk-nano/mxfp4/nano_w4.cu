@@ -98,3 +98,672 @@ extern "C" __global__ void __launch_bounds__(256,2) nano_w4_tile(
         }
     }
 }
+
+namespace nano_w4a4_exp {
+
+// Convert two checkpoint UE8M0 scales (each covering 32 K) to four E4M3 scales
+// scaled by 256 (each covering 16 K, bit-identical to nano_expert_scales), zero VRAM.
+__device__ __forceinline__ unsigned int ue8m0_to_e4m3_x256_byte(unsigned int s) {
+    if (s >= 113u && s <= 127u) return (s - 112u) << 3;
+    if (s > 127u) return 0x7Eu;
+    if (s == 112u) return 0x04u;
+    if (s == 111u) return 0x02u;
+    if (s == 110u) return 0x01u;
+    return 0u;
+}
+__device__ __forceinline__ unsigned int ue8m0x2_to_e4m3x4_x256(unsigned int s0, unsigned int s1) {
+    const unsigned int e0 = ue8m0_to_e4m3_x256_byte(s0);
+    const unsigned int e1 = ue8m0_to_e4m3_x256_byte(s1);
+    return (e0 * 257u) | ((e1 * 257u) << 16);
+}
+
+} // namespace nano_w4a4_exp
+
+// Native SM121 365-TFLOPs W4A4 routed expert w1 + fused sq-ReLU -> contiguous sorted NVFP4.
+// Reads checkpoint MXFP4 w1 [512, 4096, 384] and unmodified UE8M0 scales [512, 4096, 24]
+// (converting UE8M0 -> E4M3 x 256 on-the-fly in registers, zero extra VRAM).
+// Grid: (N / 128, max_tiles(m), 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 2) nano_w4a4_up(
+    const unsigned char* __restrict__ x_codes,
+    const unsigned char* __restrict__ x_sf,
+    const unsigned char* __restrict__ w_codes,
+    const unsigned char* __restrict__ w_sf,
+    const int* __restrict__ meta,
+    unsigned char* __restrict__ out_buf,
+    unsigned int m,
+    unsigned int N,
+    unsigned int K
+) {
+    const unsigned int tile = blockIdx.y;
+    if (tile >= (unsigned int)meta[512]) return;
+    const int* desc = meta + 516 + tile * 3;
+    const unsigned int expert = (unsigned int)desc[0];
+    const unsigned int start = (unsigned int)desc[1];
+    const unsigned int count = (unsigned int)desc[2];
+    const int* order = meta + 516 + 3 * gridDim.y + start;
+
+    __shared__ __align__(16) W4Smem sm;
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned int q = lane >> 2, c = lane & 3u, wm = warp & 1u, wn = warp >> 1;
+    if (tid < W4_BM) {
+        sm.tok[tid] = (tid < count) ? (order[tid] / 10) : 0;
+    }
+    __syncthreads();
+
+    const unsigned int base = blockIdx.x * 128u;
+    const unsigned int kh = K >> 1, ks_a = K >> 4, ks_b = K >> 5;
+    const unsigned char* ew = w_codes + (size_t)expert * N * kh + (size_t)base * kh;
+    const unsigned char* es = w_sf + (size_t)expert * N * ks_b + (size_t)base * ks_b;
+
+    float acc[16][4];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+
+    const unsigned int steps = K / W4_BK;
+    const unsigned int here = (count > wm * 64u) ? (count - wm * 64u) : 0u;
+    const unsigned int sets = min((here + 15u) >> 4, 4u);
+    auto issue = [&](unsigned int s, unsigned int buf) {
+        if (s < steps) {
+            const unsigned int kb = s * W4_ROW;
+            #pragma unroll
+            for (unsigned int i = tid; i < W4_BM * W4_CHUNKS; i += 256u) {
+                const unsigned int r = i / W4_CHUNKS, j = i % W4_CHUNKS;
+                const bool valid = r < count;
+                const unsigned char* src = x_codes + (size_t)(valid ? sm.tok[r] : 0) * kh + kb + 16u * j;
+                w4_cp16(&sm.a[buf][r][16u * w4_swz(r, j)], src, valid);
+            }
+            #pragma unroll
+            for (unsigned int i = tid; i < 128u * W4_CHUNKS; i += 256u) {
+                const unsigned int col = i / W4_CHUNKS, j = i % W4_CHUNKS;
+                w4_cp16(&sm.b[buf][col][16u * w4_swz(col, j)], ew + (size_t)col * kh + kb + 16u * j, true);
+            }
+            if (tid < W4_BM) {
+                const bool valid = tid < count;
+                w4_cps<W4_SROW>(&sm.as[buf][tid][0], x_sf + (size_t)(valid ? sm.tok[tid] : 0) * ks_a + s * W4_SROW, valid);
+            } else {
+                const unsigned int col = tid - W4_BM;
+                w4_cps<W4_SROW / 2>(&sm.bs[buf][col][0], es + (size_t)col * ks_b + s * (W4_SROW / 2), true);
+            }
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+
+    #pragma unroll
+    for (unsigned int i = 0; i + 1 < W4_STAGES; ++i) issue(i, i);
+    for (unsigned int s = 0; s < steps; ++s) {
+        const unsigned int buf = s % W4_STAGES;
+        issue(s + W4_STAGES - 1, (s + W4_STAGES - 1) % W4_STAGES);
+        asm volatile("cp.async.wait_group %0;" ::"n"(W4_STAGES - 1));
+        __syncthreads();
+        #pragma unroll
+        for (unsigned int kk = 0; kk < W4_BK / 64 && sets > 0u; ++kk) {
+            const unsigned int j0 = 2u * kk, j1 = j0 + 1u;
+            const unsigned int sk_a = 4u * kk, sk_b = 2u * kk;
+            unsigned int b[4][2], sfb[4];
+            #pragma unroll
+            for (unsigned int h = 0; h < 2u; ++h) {
+                const unsigned int mp = lane >> 3, nl = w4_nt(wn, 2u * h + (mp >> 1)) * 8u + (lane & 7u);
+                w4_ldsm_x4(&sm.b[buf][nl][16u * w4_swz(nl, (mp & 1u) ? j1 : j0)],
+                           b[2u * h][0], b[2u * h][1], b[2u * h + 1u][0], b[2u * h + 1u][1]);
+            }
+            #pragma unroll
+            for (unsigned int j = 0; j < 4u; ++j) {
+                const unsigned int nc = w4_nt(wn, j) * 8u + q;
+                sfb[j] = nano_w4a4_exp::ue8m0x2_to_e4m3x4_x256(sm.bs[buf][nc][sk_b], sm.bs[buf][nc][sk_b + 1u]);
+            }
+            #pragma unroll
+            for (unsigned int mt = 0; mt < 4u; ++mt) {
+                if (mt < sets) {
+                    const unsigned int ra = wm * 64u + mt * 16u + q;
+                    const unsigned int rl = wm * 64u + mt * 16u + (lane & 7u) + 8u * ((lane >> 3) & 1u);
+                    unsigned int a0, a1, a2, a3;
+                    w4_ldsm_x4(&sm.a[buf][rl][16u * w4_swz(rl, (lane >> 4) ? j1 : j0)], a0, a1, a2, a3);
+                    const unsigned int sfa = *reinterpret_cast<const unsigned int*>(&sm.as[buf][ra + 8u * (c & 1u)][sk_a]);
+                    #pragma unroll
+                    for (unsigned int j = 0; j < 4u; ++j) {
+                        w4_mma(acc[mt * 4u + j], a0, a1, a2, a3, b[j][0], b[j][1], sfa, sfb[j]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    asm volatile("cp.async.wait_group 0;");
+
+    // Epilogue: fused fast tanh.approx sq-ReLU -> SMEM staged coalesced sorted NVFP4 [m*10, N/2] + [m*10, N/16].
+    unsigned char* ep_p = &sm.a[0][0][0];   // 128 rows x 64 B = 8,192 B
+    unsigned char* ep_s = &sm.as[0][0][0];  // 128 rows x  8 B = 1,024 B
+    #pragma unroll
+    for (int band = 0; band < 2; ++band) {
+        const unsigned int grp_l = 4u * band + wn;
+        #pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+            if ((unsigned int)mt < sets) {
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    float v[4], amax = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float sq = nano_w4a8::sq_relu_bf16(
+                            acc[4 * mt + 2 * band + (j >> 1)][h * 2 + (j & 1)] * (1.f / 2048.f));
+                        v[j] = sq;
+                        amax = fmaxf(amax, sq);
+                    }
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                    const float raw = fminf(amax * (8.0f / 6.0f), 448.0f);
+                    const unsigned char sb = (unsigned char)__nv_cvt_float_to_fp8(raw, __NV_SATFINITE, __NV_E4M3);
+                    const float dec = (float)(*reinterpret_cast<const __nv_fp8_e4m3*>(&sb));
+                    const float inv = (sb == 0u) ? 0.0f : (8.0f / dec);
+                    const unsigned int p0 = (sb == 0u) ? 0u : (unsigned int)__nv_cvt_float2_to_fp4x2(
+                        make_float2(v[0] * inv, v[1] * inv), __NV_E2M1, cudaRoundNearest);
+                    const unsigned int p1 = (sb == 0u) ? 0u : (unsigned int)__nv_cvt_float2_to_fp4x2(
+                        make_float2(v[2] * inv, v[3] * inv), __NV_E2M1, cudaRoundNearest);
+                    const unsigned int mine = p0 | (p1 << 16);
+                    const unsigned int pair = mine | (__shfl_xor_sync(0xffffffffu, mine, 1) << 8);
+                    const unsigned int other = __shfl_xor_sync(0xffffffffu, pair, 2);
+                    const unsigned int lr = wm * 64u + mt * 16u + q + 8u * h;
+                    if (c == 0u && lr < count) {
+                        *reinterpret_cast<uint2*>(ep_p + lr * 64u + grp_l * 8u) = make_uint2(
+                            (pair & 0xFFFFu) | (other << 16),
+                            (pair >> 16) | (other & 0xFFFF0000u));
+                        ep_s[lr * 8u + grp_l] = sb;
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    unsigned char* packed = out_buf;
+    unsigned char* scale = packed + (size_t)m * 10u * (N >> 1);
+    const unsigned int total_u4 = count * 4u;
+    for (unsigned int idx = tid; idx < total_u4; idx += 256u) {
+        const unsigned int lr = idx >> 2;
+        const unsigned int c16 = (idx & 3u) * 16u;
+        *reinterpret_cast<uint4*>(packed + (size_t)(start + lr) * (N >> 1) + (base >> 1) + c16) =
+            *reinterpret_cast<const uint4*>(ep_p + lr * 64u + c16);
+    }
+    if (tid < count) {
+        *reinterpret_cast<uint2*>(scale + (size_t)(start + tid) * (N >> 4) + (base >> 4)) =
+            *reinterpret_cast<const uint2*>(ep_s + tid * 8u);
+    }
+}
+
+// Native SM121 365-TFLOPs W4A4 routed expert down projection reading in-place transposed
+// w2_col [512, K, N/2] and unmodified s2_col [512, K/32, N] (UE8M0 -> E4M3 x 256 in regs).
+// Grid: (N / 128, max_tiles(m), 1), Block: (128, 1, 1). Static SMEM = 23,552 B (3-4 blocks/SM).
+extern "C" __global__ void __launch_bounds__(128, 3) nano_w4a4_down_col(
+    const unsigned char* __restrict__ x_codes,
+    const unsigned char* __restrict__ x_sf,
+    const unsigned char* __restrict__ w_col,
+    const unsigned char* __restrict__ s_col,
+    const int* __restrict__ meta,
+    __nv_bfloat16* __restrict__ y,
+    unsigned int N,
+    unsigned int K
+) {
+    using namespace nano_w4a8;
+    struct DownColW4Smem {
+        unsigned char a[2][128][32];  // 8,192 B (ping-pong K=64 NVFP4 activations)
+        unsigned char w[2][64][64];   // 8,192 B (ping-pong K=64 x 128 N col-major weights)
+        unsigned char w_mat[128][32]; // 4,096 B (transposed 128 N x 64 K packed nibbles)
+        unsigned char as[2][128][8];  // 2,048 B (2 iterations = 128 K activation E4M3 scales)
+        unsigned char ws[2][4][128];  // 1,024 B (2 iterations = 128 K weight UE8M0 scales)
+    };
+    static_assert(sizeof(DownColW4Smem) == 23552u, "fits 24 KB SMEM");
+
+    const unsigned int tile = blockIdx.y;
+    if (tile >= (unsigned int)meta[512]) return;
+    const int* desc = meta + 516 + tile * 3;
+    const unsigned int expert = (unsigned int)desc[0];
+    const unsigned int start = (unsigned int)desc[1];
+    const unsigned int count = (unsigned int)desc[2];
+    const int* order = meta + 516 + 3 * gridDim.y + start;
+
+    __shared__ __align__(16) DownColW4Smem sm;
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned int g = lane >> 2, t = lane & 3u, half = warp & 1u, group = warp >> 1;
+    const unsigned int base = blockIdx.x * 128u;
+    const unsigned int pairs = K >> 6; // K / 64 = 64 iterations
+    const unsigned int nh = N >> 1;
+    const unsigned int kh = K >> 1;
+    const unsigned int ks_a = K >> 4;
+    const unsigned int ks_b = K >> 5;
+
+    const unsigned char* ew = w_col + (size_t)expert * K * nh + (base >> 1);
+    const unsigned char* es = s_col + (size_t)expert * ks_b * N + base;
+
+    auto issue = [&](unsigned int u) {
+        const unsigned int buf = u & 1u;
+        const unsigned int k0 = u << 6;
+        #pragma unroll
+        for (unsigned int p = 0u; p < 2u; ++p) {
+            const unsigned int idx = p * 128u + tid;
+            const unsigned int kk = idx >> 2, c16 = idx & 3u;
+            const unsigned int swz = (c16 ^ ((kk >> 2) & 3u)) * 16u;
+            cp16_cg((unsigned int)__cvta_generic_to_shared(&sm.w[buf][kk][swz]),
+                    ew + (size_t)(k0 + kk) * nh + c16 * 16u, true);
+        }
+        const unsigned int ac = tid & 1u, r0 = tid >> 1, r1 = r0 + 64u;
+        const bool v0 = r0 < count, v1 = r1 < count;
+        const unsigned int sw0 = (ac ^ ((r0 >> 2) & 1u)) * 16u;
+        const unsigned int sw1 = (ac ^ ((r1 >> 2) & 1u)) * 16u;
+        cp16_ca((unsigned int)__cvta_generic_to_shared(&sm.a[buf][r0][sw0]),
+                x_codes + (size_t)(start + (v0 ? r0 : 0u)) * kh + (k0 >> 1) + ac * 16u, v0);
+        cp16_ca((unsigned int)__cvta_generic_to_shared(&sm.a[buf][r1][sw1]),
+                x_codes + (size_t)(start + (v1 ? r1 : 0u)) * kh + (k0 >> 1) + ac * 16u, v1);
+        if ((u & 1u) == 0u) {
+            const unsigned int sb = (u >> 1) & 1u;
+            const unsigned int as_off = u * 4u;
+            cp8_pred((unsigned int)__cvta_generic_to_shared(&sm.as[sb][tid][0]),
+                     x_sf + (size_t)(start + (tid < count ? tid : 0u)) * ks_a + as_off, tid < count);
+            if (tid < 32u) {
+                const unsigned int k4 = tid >> 3, n16 = tid & 7u;
+                const unsigned int s_row = (u << 1) + k4;
+                cp16_ca((unsigned int)__cvta_generic_to_shared(&sm.ws[sb][k4][n16 * 16u]),
+                        es + (size_t)s_row * N + n16 * 16u, s_row < ks_b);
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    const unsigned int here = (count > group * 64u) ? (count - group * 64u) : 0u;
+    const unsigned int sets = min((here + 15u) >> 4, 4u);
+    const unsigned int n_blk = tid >> 3, k_blk = tid & 7u;
+    const unsigned int n0 = n_blk * 8u, kk_base = k_blk * 8u;
+    const unsigned int c16_dst = k_blk >> 2;
+
+    float acc[4][8][4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p)
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) acc[p][c][0] = acc[p][c][1] = acc[p][c][2] = acc[p][c][3] = 0.f;
+
+    issue(0u);
+    for (unsigned int u = 0u; u < pairs; ++u) {
+        if (u + 1u < pairs) issue(u + 1u);
+        else asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+
+        const unsigned int buf = u & 1u;
+        // 128-thread bank-conflict-free 4x LDS.U32 nibble transpose: sm.w[64][64] -> sm.w_mat[128][32].
+        #pragma unroll
+        for (unsigned int h = 0u; h < 2u; ++h) {
+            const unsigned int kk = kk_base + h * 4u;
+            const unsigned int col_swz = (((n_blk >> 2) ^ ((kk >> 2) & 3u)) << 4) | ((n_blk & 3u) << 2);
+            const unsigned int in_chunk = (k_blk & 3u) * 4u + h * 2u;
+            const unsigned int r0 = *reinterpret_cast<const unsigned int*>(&sm.w[buf][kk + 0u][col_swz]);
+            const unsigned int r1 = *reinterpret_cast<const unsigned int*>(&sm.w[buf][kk + 1u][col_swz]);
+            const unsigned int r2 = *reinterpret_cast<const unsigned int*>(&sm.w[buf][kk + 2u][col_swz]);
+            const unsigned int r3 = *reinterpret_cast<const unsigned int*>(&sm.w[buf][kk + 3u][col_swz]);
+            #pragma unroll
+            for (unsigned int b = 0u; b < 4u; ++b) {
+                const unsigned int b0 = (r0 >> (8u * b)) & 0xFFu;
+                const unsigned int b1 = (r1 >> (8u * b)) & 0xFFu;
+                const unsigned int b2 = (r2 >> (8u * b)) & 0xFFu;
+                const unsigned int b3 = (r3 >> (8u * b)) & 0xFFu;
+                const unsigned short ev = (unsigned short)((b0 & 0xFu) | ((b1 & 0xFu) << 4) | ((b2 & 0xFu) << 8) | ((b3 & 0xFu) << 12));
+                const unsigned short od = (unsigned short)((b0 >> 4) | ((b1 >> 4) << 4) | ((b2 >> 4) << 8) | ((b3 >> 4) << 12));
+                const unsigned int ne = n0 + 2u * b;
+                const unsigned int dst_col = ((c16_dst ^ ((ne >> 2) & 1u)) << 4) | in_chunk;
+                *reinterpret_cast<unsigned short*>(&sm.w_mat[ne][dst_col]) = ev;
+                *reinterpret_cast<unsigned short*>(&sm.w_mat[ne + 1u][dst_col]) = od;
+            }
+        }
+        __syncthreads();
+
+        if (sets > 0u) {
+            const unsigned int sb = (u >> 1) & 1u;
+            const unsigned int u_half = u & 1u;
+            unsigned int b[8][2], sfb[8];
+            #pragma unroll
+            for (unsigned int h = 0u; h < 4u; ++h) {
+                const unsigned int mp = lane >> 3;
+                const unsigned int nl = half * 64u + (2u * h + (mp >> 1)) * 8u + (lane & 7u);
+                const unsigned int j = mp & 1u;
+                w4_ldsm_x4(&sm.w_mat[nl][16u * (j ^ ((nl >> 2) & 1u))],
+                           b[2u * h][0], b[2u * h][1], b[2u * h + 1u][0], b[2u * h + 1u][1]);
+            }
+            #pragma unroll
+            for (unsigned int c = 0u; c < 8u; ++c) {
+                const unsigned int nc = half * 64u + c * 8u + g;
+                sfb[c] = nano_w4a4_exp::ue8m0x2_to_e4m3x4_x256(
+                    sm.ws[sb][2u * u_half][nc], sm.ws[sb][2u * u_half + 1u][nc]);
+            }
+            #pragma unroll
+            for (unsigned int p = 0u; p < 4u; ++p) {
+                if (p < sets) {
+                    const unsigned int rl = group * 64u + p * 16u + (lane & 7u) + 8u * ((lane >> 3) & 1u);
+                    const unsigned int j = lane >> 4;
+                    unsigned int a0, a1, a2, a3;
+                    w4_ldsm_x4(&sm.a[buf][rl][16u * (j ^ ((rl >> 2) & 1u))], a0, a1, a2, a3);
+                    const unsigned int sfa = *reinterpret_cast<const unsigned int*>(
+                        &sm.as[sb][group * 64u + p * 16u + g + 8u * (t & 1u)][4u * u_half]);
+                    #pragma unroll
+                    for (unsigned int c = 0u; c < 8u; ++c) {
+                        w4_mma(acc[p][c], a0, a1, a2, a3, b[c][0], b[c][1], sfa, sfb[c]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+
+    if (sets == 0u) return;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const unsigned int r0 = group * 64u + p * 16u + g, r1 = r0 + 8u;
+        const unsigned int out0 = (r0 < count) ? (unsigned int)order[r0] : 0u;
+        const unsigned int out1 = (r1 < count) ? (unsigned int)order[r1] : 0u;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const unsigned int col = base + half * 64u + c * 8u + 2u * t;
+            if (r0 < count)
+                *reinterpret_cast<__nv_bfloat162*>(y + (size_t)out0 * N + col) =
+                    __floats2bfloat162_rn(acc[p][c][0] * (1.f / 2048.f), acc[p][c][1] * (1.f / 2048.f));
+            if (r1 < count)
+                *reinterpret_cast<__nv_bfloat162*>(y + (size_t)out1 * N + col) =
+                    __floats2bfloat162_rn(acc[p][c][2] * (1.f / 2048.f), acc[p][c][3] * (1.f / 2048.f));
+        }
+    }
+}
+
+// ── Chunk-tiled streaming W4A16 NVFP4 decode GEMV (100% coalesced 512B + 128B bursts) ──
+// Eliminates 4x scale cache-line sector amplification in untiled w4a16_gemv_tc8.
+// Layout for N % 16 == 0, K % 128 == 0, chunks = K / 128:
+//   Wt[(tile * chunks + ch) * 64 + 0..31]  = uint4 of row r0 (32 E2M1 nibbles)
+//   Wt[(tile * chunks + ch) * 64 + 32..63] = uint4 of row r1 (32 E2M1 nibbles)
+//   St[(tile * chunks + ch) * 32 + 0..31]  = u32 { s0_lo | (s0_hi << 8) | (s1_lo << 16) | (s1_hi << 24) }
+extern "C" __global__ void nano_w4a16_tile16(
+    const unsigned char* __restrict__ W,
+    const unsigned char* __restrict__ S,
+    uint4* __restrict__ Wt,
+    unsigned int* __restrict__ St,
+    unsigned int N,
+    unsigned int K
+) {
+    const unsigned int chunks = K >> 7;
+    const unsigned long long total = (unsigned long long)(N >> 4) * chunks * 32u;
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const unsigned int lane = (unsigned int)(i & 31u);
+    const unsigned long long tc = i >> 5;
+    const unsigned int ch = (unsigned int)(tc % chunks);
+    const unsigned long long tile = tc / chunks;
+    const unsigned int g = lane >> 2, c = lane & 3u;
+    const unsigned long long r0 = tile * 16u + g, r1 = r0 + 8u;
+    const unsigned int kb = ch * 128u + 32u * c;
+    const unsigned long long kh = K >> 1, ks = K >> 4;
+    Wt[tc * 64u + lane] = *reinterpret_cast<const uint4*>(W + r0 * kh + (kb >> 1));
+    Wt[tc * 64u + 32u + lane] = *reinterpret_cast<const uint4*>(W + r1 * kh + (kb >> 1));
+    const unsigned char* sp0 = S + r0 * ks + (kb >> 4);
+    const unsigned char* sp1 = S + r1 * ks + (kb >> 4);
+    St[tc * 32u + lane] = (unsigned int)sp0[0]
+        | ((unsigned int)sp0[1] << 8)
+        | ((unsigned int)sp1[0] << 16)
+        | ((unsigned int)sp1[1] << 24);
+}
+
+namespace nano_w4t {
+struct Chunk {
+    uint4 w0, w1;
+    unsigned int sc;
+};
+
+__device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ unsigned int ld_cs_u32(const void* p) {
+    unsigned int v;
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ __nv_bfloat162 sc_bf2(unsigned int byte) {
+    __nv_fp8_e4m3 f;
+    *(unsigned char*)&f = (unsigned char)byte;
+    return __float2bfloat162_rn((float)f);
+}
+__device__ __forceinline__ void load_chunk(
+    Chunk& dst, const uint4* w_tile, const unsigned int* s_tile, unsigned int ch, unsigned int lane
+) {
+    dst.w0 = ld_cs_u4(w_tile + (size_t)ch * 64u + lane);
+    dst.w1 = ld_cs_u4(w_tile + (size_t)ch * 64u + 32u + lane);
+    dst.sc = ld_cs_u32(s_tile + (size_t)ch * 32u + lane);
+}
+__device__ __forceinline__ void mma_chunk(
+    float (&acc)[4], const Chunk& cur, const uint4 (&x)[4], const unsigned int* s_pair
+) {
+    const unsigned int wb0[4] = {cur.w0.x, cur.w0.y, cur.w0.z, cur.w0.w};
+    const unsigned int wb1[4] = {cur.w1.x, cur.w1.y, cur.w1.z, cur.w1.w};
+    const unsigned int xw[16] = {
+        x[0].x, x[0].y, x[0].z, x[0].w, x[1].x, x[1].y, x[1].z, x[1].w,
+        x[2].x, x[2].y, x[2].z, x[2].w, x[3].x, x[3].y, x[3].z, x[3].w
+    };
+    const unsigned int s0 = cur.sc & 0xFFFFu, s1 = cur.sc >> 16;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const __nv_bfloat162 sc0 = sc_bf2(s0 >> (8 * half));
+        const __nv_bfloat162 sc1 = sc_bf2(s1 >> (8 * half));
+        #pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+            const int j = half * 4 + jj;
+            const unsigned int wd0 = wb0[j >> 1] >> ((j & 1) * 16);
+            const unsigned int wd1 = wb1[j >> 1] >> ((j & 1) * 16);
+            unsigned int a[4];
+            __nv_bfloat162 v;
+            v = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&s_pair[wd0 & 0xFFu]), sc0);
+            a[0] = *reinterpret_cast<unsigned int*>(&v);
+            v = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&s_pair[wd1 & 0xFFu]), sc1);
+            a[1] = *reinterpret_cast<unsigned int*>(&v);
+            v = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&s_pair[(wd0 >> 8) & 0xFFu]), sc0);
+            a[2] = *reinterpret_cast<unsigned int*>(&v);
+            v = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&s_pair[(wd1 >> 8) & 0xFFu]), sc1);
+            a[3] = *reinterpret_cast<unsigned int*>(&v);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(xw[2 * j]), "r"(xw[2 * j + 1]));
+        }
+    }
+}
+
+template <int NT>
+__device__ __forceinline__ void sweep(
+    const NVB* __restrict__ A, const uint4* w_tile, const unsigned int* s_tile,
+    const unsigned int* s_pair, float (*s_red)[32][4], NVB* __restrict__ C,
+    float scale2, unsigned int r0, unsigned int r1, unsigned int M, unsigned int N, unsigned int K
+) {
+    const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned int g = lane >> 2, c = lane & 3u;
+    const unsigned int chunks = K >> 7;
+    float acc[NT][4];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
+    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+    Chunk cur, nxt;
+    unsigned int ch = warp;
+    if (ch < chunks) load_chunk(cur, w_tile, s_tile, ch, lane);
+    for (; ch < chunks; ch += 8u) {
+        const unsigned int next = ch + 8u;
+        if (next < chunks) load_chunk(nxt, w_tile, s_tile, next, lane);
+        const unsigned int kb = ch * 128u + 32u * c;
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const unsigned int row = 8u * t + g;
+            uint4 x[4] = {zero, zero, zero, zero};
+            if (row < M) {
+                const uint4* xp = reinterpret_cast<const uint4*>(A + (size_t)row * K + kb);
+                x[0] = xp[0]; x[1] = xp[1]; x[2] = xp[2]; x[3] = xp[3];
+            }
+            mma_chunk(acc[t], cur, x, s_pair);
+        }
+        cur = nxt;
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (t > 0) __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) s_red[warp][lane][i] = acc[t][i];
+        __syncthreads();
+        if (warp == 0u) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float v = 0.f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) v += s_red[w][lane][i];
+                const unsigned int n = (i < 2) ? r0 : r1;
+                const unsigned int m = 8u * t + 2u * c + (i & 1u);
+                if (n < N && m < M) C[(size_t)m * N + n] = __float2bfloat16(v * scale2);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void init_lut(unsigned int* s_pair) {
+    static constexpr float LUT[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    const __nv_bfloat162 pv = __floats2bfloat162_rn(LUT[threadIdx.x & 15u], LUT[threadIdx.x >> 4]);
+    s_pair[threadIdx.x] = *reinterpret_cast<const unsigned int*>(&pv);
+    __syncthreads();
+}
+
+template <int NT>
+__device__ __forceinline__ void impl_tcn(
+    const NVB* __restrict__ A, const uint4* __restrict__ Wt, const unsigned int* __restrict__ St,
+    float scale2, NVB* __restrict__ C, unsigned int M, unsigned int N, unsigned int K, unsigned int cta
+) {
+    __shared__ unsigned int s_pair[256];
+    __shared__ float s_red[8][32][4];
+    init_lut(s_pair);
+
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int g = lane >> 2;
+    const unsigned int r0 = cta * 16u + g, r1 = r0 + 8u;
+    const unsigned int chunks = K >> 7;
+    const uint4* w_tile = Wt + (size_t)cta * chunks * 64u;
+    const unsigned int* s_tile = St + (size_t)cta * chunks * 32u;
+    sweep<NT>(A, w_tile, s_tile, s_pair, s_red, C, scale2, r0, r1, M, N, K);
+}
+} // namespace nano_w4t
+
+extern "C" __global__ void __launch_bounds__(256, 4) nano_w4a16_gemv_tc8_tiled(
+    const NVB* __restrict__ A, const uint4* __restrict__ Wt, const unsigned int* __restrict__ St,
+    float scale2, NVB* __restrict__ C, unsigned int M, unsigned int N, unsigned int K
+) {
+    nano_w4t::impl_tcn<1>(A, Wt, St, scale2, C, M, N, K, blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) nano_w4a16_gemv_tc16_tiled(
+    const NVB* __restrict__ A, const uint4* __restrict__ Wt, const unsigned int* __restrict__ St,
+    float scale2, NVB* __restrict__ C, unsigned int M, unsigned int N, unsigned int K
+) {
+    nano_w4t::impl_tcn<2>(A, Wt, St, scale2, C, M, N, K, blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) nano_w4a16_gemv_tc32_tiled(
+    const NVB* __restrict__ A, const uint4* __restrict__ Wt, const unsigned int* __restrict__ St,
+    float scale2, NVB* __restrict__ C, unsigned int M, unsigned int N, unsigned int K
+) {
+    if (M <= 24u) nano_w4t::impl_tcn<3>(A, Wt, St, scale2, C, M, N, K, blockIdx.x);
+    else nano_w4t::impl_tcn<4>(A, Wt, St, scale2, C, M, N, K, blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) nano_w4a16_gemv_tc8_tiled_parts(
+    const NVB* __restrict__ A, unsigned int M, unsigned int K,
+    const uint4* __restrict__ P0, const unsigned int* __restrict__ S0, float s0, NVB* __restrict__ C0, unsigned int N0,
+    const uint4* __restrict__ P1, const unsigned int* __restrict__ S1, float s1, NVB* __restrict__ C1, unsigned int N1, unsigned int start1,
+    const uint4* __restrict__ P2, const unsigned int* __restrict__ S2, float s2, NVB* __restrict__ C2, unsigned int N2, unsigned int start2
+) {
+    const unsigned int b = blockIdx.x;
+    if (b >= start2) nano_w4t::impl_tcn<1>(A, P2, S2, s2, C2, M, N2, K, b - start2);
+    else if (b >= start1) nano_w4t::impl_tcn<1>(A, P1, S1, s1, C1, M, N1, K, b - start1);
+    else nano_w4t::impl_tcn<1>(A, P0, S0, s0, C0, M, N0, K, b);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) nano_w4a16_gemv_tc16_tiled_parts(
+    const NVB* __restrict__ A, unsigned int M, unsigned int K,
+    const uint4* __restrict__ P0, const unsigned int* __restrict__ S0, float s0, NVB* __restrict__ C0, unsigned int N0,
+    const uint4* __restrict__ P1, const unsigned int* __restrict__ S1, float s1, NVB* __restrict__ C1, unsigned int N1, unsigned int start1,
+    const uint4* __restrict__ P2, const unsigned int* __restrict__ S2, float s2, NVB* __restrict__ C2, unsigned int N2, unsigned int start2
+) {
+    const unsigned int b = blockIdx.x;
+    if (b >= start2) nano_w4t::impl_tcn<2>(A, P2, S2, s2, C2, M, N2, K, b - start2);
+    else if (b >= start1) nano_w4t::impl_tcn<2>(A, P1, S1, s1, C1, M, N1, K, b - start1);
+    else nano_w4t::impl_tcn<2>(A, P0, S0, s0, C0, M, N0, K, b);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) nano_w4a16_gemv_tc32_tiled_parts(
+    const NVB* __restrict__ A, unsigned int M, unsigned int K,
+    const uint4* __restrict__ P0, const unsigned int* __restrict__ S0, float s0, NVB* __restrict__ C0, unsigned int N0,
+    const uint4* __restrict__ P1, const unsigned int* __restrict__ S1, float s1, NVB* __restrict__ C1, unsigned int N1, unsigned int start1,
+    const uint4* __restrict__ P2, const unsigned int* __restrict__ S2, float s2, NVB* __restrict__ C2, unsigned int N2, unsigned int start2
+) {
+    const unsigned int b = blockIdx.x;
+    if (M <= 24u) {
+        if (b >= start2) nano_w4t::impl_tcn<3>(A, P2, S2, s2, C2, M, N2, K, b - start2);
+        else if (b >= start1) nano_w4t::impl_tcn<3>(A, P1, S1, s1, C1, M, N1, K, b - start1);
+        else nano_w4t::impl_tcn<3>(A, P0, S0, s0, C0, M, N0, K, b);
+    } else {
+        if (b >= start2) nano_w4t::impl_tcn<4>(A, P2, S2, s2, C2, M, N2, K, b - start2);
+        else if (b >= start1) nano_w4t::impl_tcn<4>(A, P1, S1, s1, C1, M, N1, K, b - start1);
+        else nano_w4t::impl_tcn<4>(A, P0, S0, s0, C0, M, N0, K, b);
+    }
+}
+
+// 4-part fused GDP QKV + wo_gate tiled W4A16 decode (eliminates 32 launches/step, 24 exact waves on 48 SMs).
+extern "C" __global__ void __launch_bounds__(256, 4) nano_w4a16_gemv_tc8_tiled_parts4(
+    const NVB* __restrict__ A, unsigned int M, unsigned int K,
+    const uint4* __restrict__ P0, const unsigned int* __restrict__ S0, float s0, NVB* __restrict__ C0, unsigned int N0,
+    const uint4* __restrict__ P1, const unsigned int* __restrict__ S1, float s1, NVB* __restrict__ C1, unsigned int N1, unsigned int start1,
+    const uint4* __restrict__ P2, const unsigned int* __restrict__ S2, float s2, NVB* __restrict__ C2, unsigned int N2, unsigned int start2,
+    const uint4* __restrict__ P3, const unsigned int* __restrict__ S3, float s3, NVB* __restrict__ C3, unsigned int N3, unsigned int start3
+) {
+    const unsigned int b = blockIdx.x;
+    if (b >= start3) nano_w4t::impl_tcn<1>(A, P3, S3, s3, C3, M, N3, K, b - start3);
+    else if (b >= start2) nano_w4t::impl_tcn<1>(A, P2, S2, s2, C2, M, N2, K, b - start2);
+    else if (b >= start1) nano_w4t::impl_tcn<1>(A, P1, S1, s1, C1, M, N1, K, b - start1);
+    else nano_w4t::impl_tcn<1>(A, P0, S0, s0, C0, M, N0, K, b);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) nano_w4a16_gemv_tc16_tiled_parts4(
+    const NVB* __restrict__ A, unsigned int M, unsigned int K,
+    const uint4* __restrict__ P0, const unsigned int* __restrict__ S0, float s0, NVB* __restrict__ C0, unsigned int N0,
+    const uint4* __restrict__ P1, const unsigned int* __restrict__ S1, float s1, NVB* __restrict__ C1, unsigned int N1, unsigned int start1,
+    const uint4* __restrict__ P2, const unsigned int* __restrict__ S2, float s2, NVB* __restrict__ C2, unsigned int N2, unsigned int start2,
+    const uint4* __restrict__ P3, const unsigned int* __restrict__ S3, float s3, NVB* __restrict__ C3, unsigned int N3, unsigned int start3
+) {
+    const unsigned int b = blockIdx.x;
+    if (b >= start3) nano_w4t::impl_tcn<2>(A, P3, S3, s3, C3, M, N3, K, b - start3);
+    else if (b >= start2) nano_w4t::impl_tcn<2>(A, P2, S2, s2, C2, M, N2, K, b - start2);
+    else if (b >= start1) nano_w4t::impl_tcn<2>(A, P1, S1, s1, C1, M, N1, K, b - start1);
+    else nano_w4t::impl_tcn<2>(A, P0, S0, s0, C0, M, N0, K, b);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) nano_w4a16_gemv_tc32_tiled_parts4(
+    const NVB* __restrict__ A, unsigned int M, unsigned int K,
+    const uint4* __restrict__ P0, const unsigned int* __restrict__ S0, float s0, NVB* __restrict__ C0, unsigned int N0,
+    const uint4* __restrict__ P1, const unsigned int* __restrict__ S1, float s1, NVB* __restrict__ C1, unsigned int N1, unsigned int start1,
+    const uint4* __restrict__ P2, const unsigned int* __restrict__ S2, float s2, NVB* __restrict__ C2, unsigned int N2, unsigned int start2,
+    const uint4* __restrict__ P3, const unsigned int* __restrict__ S3, float s3, NVB* __restrict__ C3, unsigned int N3, unsigned int start3
+) {
+    const unsigned int b = blockIdx.x;
+    if (M <= 24u) {
+        if (b >= start3) nano_w4t::impl_tcn<3>(A, P3, S3, s3, C3, M, N3, K, b - start3);
+        else if (b >= start2) nano_w4t::impl_tcn<3>(A, P2, S2, s2, C2, M, N2, K, b - start2);
+        else if (b >= start1) nano_w4t::impl_tcn<3>(A, P1, S1, s1, C1, M, N1, K, b - start1);
+        else nano_w4t::impl_tcn<3>(A, P0, S0, s0, C0, M, N0, K, b);
+    } else {
+        if (b >= start3) nano_w4t::impl_tcn<4>(A, P3, S3, s3, C3, M, N3, K, b - start3);
+        else if (b >= start2) nano_w4t::impl_tcn<4>(A, P2, S2, s2, C2, M, N2, K, b - start2);
+        else if (b >= start1) nano_w4t::impl_tcn<4>(A, P1, S1, s1, C1, M, N1, K, b - start1);
+        else nano_w4t::impl_tcn<4>(A, P0, S0, s0, C0, M, N0, K, b);
+    }
+}

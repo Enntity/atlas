@@ -122,17 +122,7 @@ impl Session<'_> {
         let ttft = start.elapsed().as_secs_f64();
         if r.screen && !self.engine.count_routes {
             g.copy_d2d_async(self.engine.slot(2), self.engine.slot(25), 6144, stream)?;
-            let mut lane = lanes::Lane {
-                req: r,
-                ids,
-                ttft,
-                end: ttft,
-                drafted: 0,
-                accepted: 0,
-                parity: 0,
-                mtp_k: 2,
-                streak: 0,
-            };
+            let mut lane = lanes::Lane::new(r, ids, ttft);
             while lane.active() {
                 let mut rows = [(0, 0, start, &mut lane)];
                 self.verify_rows(&mut rows)?;

@@ -26,10 +26,10 @@ fn device_parallel_gdp() -> Result<()> {
             &g,
             "nano",
             "nano_conv_rows",
-            [(n / 256) as u32, rows as u32, 1],
+            [(n / 256) as u32, (rows as u32).div_ceil(32), 1],
             256,
             &[x, w, hist, y],
-            &[n as u32],
+            &[n as u32, rows as u32],
         )?;
         launch(
             &g,

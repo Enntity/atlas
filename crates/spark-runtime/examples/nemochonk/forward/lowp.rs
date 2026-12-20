@@ -5,9 +5,11 @@
 //! SM121 E4M3 x E2M1 (W4A8) on the checkpoint's unmodified MXFP4 routed experts.
 use super::*;
 const W_SCALE: f32 = 1. / 256.;
+const ACT_G0: f32 = 8.0;
+const ACT_G1: f32 = 32.0;
 
 impl Engine<'_> {
-    pub(super) fn nv_to_mxfp8(&self, w: P, sf: P, n: u32, k: u32) -> Result<(P, P)> {
+    pub(super) fn nv_to_mxfp8(&self, w: P, sf: P, scale2: f32, n: u32, k: u32) -> Result<(P, P)> {
         let q_out = self.nv_scratch;
         let sf_out = self.nv_scratch.offset(n as usize * k as usize);
         let blocks = n * (k / 32);
@@ -18,7 +20,7 @@ impl Engine<'_> {
             .arg_ptr(sf)
             .arg_ptr(q_out)
             .arg_ptr(sf_out)
-            .arg_f32(W_SCALE)
+            .arg_f32(scale2)
             .arg_u32(n)
             .arg_u32(k)
             .launch(self.gpu.default_stream())?;
@@ -37,50 +39,165 @@ impl Engine<'_> {
         )
     }
 
-    fn pack4(&self, x: P, out: P, sc: P, m: u32, k: u32) -> Result<()> {
-        let groups = m * k / 16;
-        KernelLaunch::new(
-            self.gpu,
-            self.gpu.kernel("nano_w4", "moe_w4a4_quant_input")?,
-        )
-        .grid([groups.div_ceil(256), 1, 1])
-        .block([256, 1, 1])
-        .arg_ptr(x)
-        .arg_ptr(out)
-        .arg_ptr(sc)
-        .arg_f32(8.)
-        .arg_u32(groups)
-        .launch(self.gpu.default_stream())?;
-        if out.0 == self.slot(14).0 {
-            let inner = k / 16;
-            launch(
-                self.gpu,
-                "mxfp8_act_quant",
-                "mxfp8_lt_scale_tile",
-                [(m.next_multiple_of(128) * inner).div_ceil(256), 1, 1],
-                256,
-                &[sc, self.slot(16)],
-                &[m, inner, inner, inner],
-            )?;
-        }
-        Ok(())
+    fn nv_act_ptrs(&self, m: u32, k: u32) -> (P, P, P, P) {
+        let x0 = self.slot(14);
+        let x1 = x0.offset((m as usize * k as usize / 2).next_multiple_of(256));
+        let sf0 = self.slot(16);
+        let sf1 = sf0.offset((m as usize).next_multiple_of(128) * (k as usize / 16));
+        (x0, sf0, x1, sf1)
     }
 
-    fn nv_w4a4_gemm(&self, w: P, sf: P, y: P, [m, n, k]: [u32; 3]) -> Result<()> {
+    fn pack4_lt(&self, x: P, m: u32, k: u32, relu: bool) -> Result<()> {
+        let groups = m.next_multiple_of(128) * (k / 16);
+        let kname = if relu {
+            "nano_relu_quant_nvfp4_lt"
+        } else {
+            "nano_quant_nvfp4_lt"
+        };
+        KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", kname)?)
+            .grid([groups.div_ceil(256), 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(x)
+            .arg_ptr(self.slot(14))
+            .arg_ptr(self.slot(16))
+            .arg_f32(ACT_G0)
+            .arg_u32(m)
+            .arg_u32(k)
+            .launch(self.gpu.default_stream())
+    }
+
+    fn pack4_2term(&self, x: P, m: u32, k: u32, relu: bool) -> Result<()> {
+        let (x0, sf0, x1, sf1) = self.nv_act_ptrs(m, k);
+        let groups = m.next_multiple_of(128) * (k / 16);
+        let kname = if relu {
+            "nano_relu_quant_nvfp4_2term"
+        } else {
+            "nano_quant_nvfp4_2term"
+        };
+        KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", kname)?)
+            .grid([groups.div_ceil(256), 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(x)
+            .arg_ptr(x0)
+            .arg_ptr(sf0)
+            .arg_ptr(x1)
+            .arg_ptr(sf1)
+            .arg_f32(ACT_G0)
+            .arg_f32(ACT_G1)
+            .arg_u32(m)
+            .arg_u32(k)
+            .launch(self.gpu.default_stream())
+    }
+
+    fn nv_w4a4_gemm(&self, w: P, sf: P, scale2: f32, y: P, [m, n, k]: [u32; 3]) -> Result<()> {
         spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned(
             [self.slot(14).0, self.slot(16).0],
             [w.0, sf.offset(n as usize * k as usize / 16).0],
             y.0,
             [m, n, k],
-            W_SCALE / 8.,
+            scale2 / ACT_G0,
             self.gpu.default_stream(),
         )
+    }
+
+    fn nv_w4a4_gemm_2term(&self, w: P, sf: P, scale2: f32, y: P, [m, n, k]: [u32; 3]) -> Result<()> {
+        let (x0, sf0, x1, sf1) = self.nv_act_ptrs(m, k);
+        let w_sf = sf.offset(n as usize * k as usize / 16).0;
+        let stream = self.gpu.default_stream();
+        spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned_beta(
+            [x0.0, sf0.0],
+            [w.0, w_sf],
+            y.0,
+            [m, n, k],
+            scale2 / ACT_G0,
+            0.0,
+            stream,
+        )?;
+        spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned_beta(
+            [x1.0, sf1.0],
+            [w.0, w_sf],
+            y.0,
+            [m, n, k],
+            scale2 / ACT_G1,
+            1.0,
+            stream,
+        )
+    }
+
+    pub(super) fn nv_relu_w2(
+        &self,
+        [x, w, sf, y]: [P; 4],
+        scale2: f32,
+        [m, n, k]: [u32; 3],
+        two_term: bool,
+    ) -> Result<()> {
+        if two_term {
+            self.pack4_2term(x, m, k, true)?;
+            self.nv_w4a4_gemm_2term(w, sf, scale2, y, [m, n, k])
+        } else {
+            self.pack4_lt(x, m, k, true)?;
+            self.nv_w4a4_gemm(w, sf, scale2, y, [m, n, k])
+        }
     }
 
     pub(super) fn expert_w4a8(&self, f: &str, m: u32) -> Result<()> {
         let t = |i| self.slot(i);
         let w = |k: &str| self.w.at(&format!("{f}.{k}"));
         let tiles = prompt::max_tiles(m);
+        let exp_w4 = std::env::var("NANO_EXPERT_W4A4")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(2);
+        if self.w.w2_col && exp_w4 == 1 {
+            profile::mark("expert_up")?;
+            let x_codes = t(13);
+            let x_sf = x_codes.offset(m as usize * (768 / 2));
+            KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", "nano_quant_nvfp4_rowmajor")?)
+                .grid([(m * (768 / 16)).div_ceil(256), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(t(8))
+                .arg_ptr(x_codes)
+                .arg_ptr(x_sf)
+                .arg_f32(ACT_G0)
+                .arg_u32(m)
+                .arg_u32(768)
+                .launch(self.gpu.default_stream())?;
+            launch(
+                self.gpu,
+                "nano_w4",
+                "nano_w4a4_up",
+                [4096 / 128, tiles, 1],
+                256,
+                &[
+                    x_codes,
+                    x_sf,
+                    w("experts.w1.weight"),
+                    w("experts.w1.weight_scale"),
+                    t(20),
+                    t(9),
+                ],
+                &[m, 4096, 768],
+            )?;
+            profile::mark("expert_down")?;
+            let mid_codes = t(9);
+            let mid_sf = mid_codes.offset(m as usize * 10 * (4096 / 2));
+            return launch(
+                self.gpu,
+                "nano_w4",
+                "nano_w4a4_down_col",
+                [768 / 128, tiles, 1],
+                128,
+                &[
+                    mid_codes,
+                    mid_sf,
+                    w("experts.w2.weight"),
+                    w("experts.w2.weight_scale"),
+                    t(20),
+                    t(10),
+                ],
+                &[768, 4096],
+            );
+        }
         profile::mark("expert_up")?;
         // Quantize routed down-proj output [m, 768] BF16 -> row-major MXFP8 in slot(13).
         let x_codes = t(13);
@@ -94,7 +211,8 @@ impl Engine<'_> {
             &[t(8), x_codes, x_sf],
             &[m, 768],
         )?;
-        // w1: checkpoint MXFP4 x MXFP8 -> fused sq-ReLU -> contiguous sorted MXFP8 in slot(9).
+        let w4_down = self.w.w2_col && exp_w4 == 2;
+        // w1: checkpoint MXFP4 x MXFP8 -> fused sq-ReLU -> contiguous sorted MXFP8 (op=1) or NVFP4 (op=3).
         launch(
             self.gpu,
             "nano_w4",
@@ -109,16 +227,40 @@ impl Engine<'_> {
                 t(20),
                 t(9),
             ],
-            &[m, 4096, 768, 1],
+            &[m, 4096, 768, if w4_down { 3 } else { 1 }],
         )?;
         profile::mark("expert_down")?;
+        if w4_down {
+            let mid_codes = t(9);
+            let mid_sf = mid_codes.offset(m as usize * 10 * (4096 / 2));
+            return launch(
+                self.gpu,
+                "nano_w4",
+                "nano_w4a4_down_col",
+                [768 / 128, tiles, 1],
+                128,
+                &[
+                    mid_codes,
+                    mid_sf,
+                    w("experts.w2.weight"),
+                    w("experts.w2.weight_scale"),
+                    t(20),
+                    t(10),
+                ],
+                &[768, 4096],
+            );
+        }
         // w2: contiguous sorted MXFP8 in slot(9) x checkpoint MXFP4 -> scattered BF16 in slot(10).
         let mid_codes = t(9);
         let mid_sf = mid_codes.offset(m as usize * 10 * 4096);
         launch(
             self.gpu,
             "nano_w4",
-            "nano_w4a8_down",
+            if self.w.w2_col {
+                "nano_w4a8_down_col"
+            } else {
+                "nano_w4a8_down"
+            },
             [768 / 128, tiles, 1],
             128,
             &[
@@ -135,96 +277,266 @@ impl Engine<'_> {
 
     pub(super) fn nv_projection(
         &self,
+        key: &str,
         [x, w, scale, y]: [P; 4],
         [m, n, k]: [u32; 3],
+        w4a4: bool,
     ) -> Result<()> {
+        let scale2 = self.w.nv4_scale.get(key).copied().unwrap_or(W_SCALE);
         if self.wide(m) {
-            if self.w.w4a4_gdp {
-                self.pack4(x, self.slot(14), self.slot(15), m, k)?;
-                return self.nv_w4a4_gemm(w, scale, y, [m, n, k]);
+            if self.w.w4a4_2term >= 1 {
+                let use_1term = (self.w.w4a4_2term == 2 || self.w.w4a4_2term == 4)
+                    && key.contains(".attention.")
+                    && self.gdp_w4a4(key);
+                if use_1term {
+                    self.pack4_lt(x, m, k, false)?;
+                    return self.nv_w4a4_gemm(w, scale, scale2, y, [m, n, k]);
+                }
+                self.pack4_2term(x, m, k, false)?;
+                return self.nv_w4a4_gemm_2term(w, scale, scale2, y, [m, n, k]);
+            }
+            if w4a4 {
+                self.pack4_lt(x, m, k, false)?;
+                return self.nv_w4a4_gemm(w, scale, scale2, y, [m, n, k]);
             }
             self.quantize_input(x, m, k)?;
-            let wt = self.nv_to_mxfp8(w, scale, n, k)?;
+            let wt = self.nv_to_mxfp8(w, scale, scale2, n, k)?;
             return self.mx_product(wt, y, [m, n, k]);
         }
+        let tiled = self.w.nv4_tiled.get(key).copied();
         for base in (0..m as usize).step_by(32) {
             let rows = (m as usize - base).min(32) as u32;
-            let kname = if rows <= 8 {
-                "w4a16_gemv_tc8"
-            } else if rows <= 16 {
-                "w4a16_gemv_tc16"
+            if let Some((wt, st)) = tiled {
+                let kname = if rows <= 8 {
+                    "nano_w4a16_gemv_tc8_tiled"
+                } else if rows <= 16 {
+                    "nano_w4a16_gemv_tc16_tiled"
+                } else {
+                    "nano_w4a16_gemv_tc32_tiled"
+                };
+                KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", kname)?)
+                    .grid([n / 16, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(x.offset(base * k as usize * 2))
+                    .arg_ptr(wt)
+                    .arg_ptr(st)
+                    .arg_f32(scale2)
+                    .arg_ptr(y.offset(base * n as usize * 2))
+                    .arg_u32(rows)
+                    .arg_u32(n)
+                    .arg_u32(k)
+                    .launch(self.gpu.default_stream())?;
             } else {
-                "w4a16_gemv_tc32"
-            };
-            KernelLaunch::new(self.gpu, self.gpu.kernel("w4a16_gemv", kname)?)
-                .grid([n / 16, 1, 1])
-                .block([256, 1, 1])
-                .arg_ptr(x.offset(base * k as usize * 2))
-                .arg_ptr(w)
-                .arg_ptr(scale)
-                .arg_f32(W_SCALE)
-                .arg_ptr(y.offset(base * n as usize * 2))
-                .arg_u32(rows)
-                .arg_u32(n)
-                .arg_u32(k)
-                .launch(self.gpu.default_stream())?;
+                let kname = if rows <= 8 {
+                    "w4a16_gemv_tc8"
+                } else if rows <= 16 {
+                    "w4a16_gemv_tc16"
+                } else {
+                    "w4a16_gemv_tc32"
+                };
+                KernelLaunch::new(self.gpu, self.gpu.kernel("w4a16_gemv", kname)?)
+                    .grid([n / 16, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(x.offset(base * k as usize * 2))
+                    .arg_ptr(w)
+                    .arg_ptr(scale)
+                    .arg_f32(scale2)
+                    .arg_ptr(y.offset(base * n as usize * 2))
+                    .arg_u32(rows)
+                    .arg_u32(n)
+                    .arg_u32(k)
+                    .launch(self.gpu.default_stream())?;
+            }
         }
         Ok(())
     }
 
-    pub(super) fn nv_qkv(&self, keys: &[String; 3], m: u32, ns: [u32; 3]) -> Result<()> {
+    fn gdp_w4a4(&self, key: &str) -> bool {
+        if !self.w.w4a4_gdp {
+            return false;
+        }
+        let layer = key
+            .strip_prefix("layers.")
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        layer >= self.w.w4a4_gdp_min_layer
+    }
+
+    pub(super) fn nv_qkv(&self, keys: &[String; 3], m: u32, ns: [u32; 3]) -> Result<bool> {
         profile::mark("nvfp4_qkv")?;
         if self.wide(m) {
-            if self.w.w4a4_gdp {
-                self.pack4(self.slot(2), self.slot(14), self.slot(15), m, 3072)?;
+            if self.w.w4a4_2term >= 1 {
+                let use_1term = (self.w.w4a4_2term == 2 || self.w.w4a4_2term == 4)
+                    && self.gdp_w4a4(&keys[0]);
+                if use_1term {
+                    self.pack4_lt(self.slot(2), m, 3072, false)?;
+                } else {
+                    self.pack4_2term(self.slot(2), m, 3072, false)?;
+                }
                 for (j, key) in keys.iter().enumerate() {
+                    let s2 = self.w.nv4_scale.get(key).copied().unwrap_or(W_SCALE);
+                    if use_1term {
+                        self.nv_w4a4_gemm(
+                            self.w.at(key),
+                            self.w.nv4[key],
+                            s2,
+                            self.slot(5 + j),
+                            [m, ns[j], 3072],
+                        )?;
+                    } else {
+                        self.nv_w4a4_gemm_2term(
+                            self.w.at(key),
+                            self.w.nv4[key],
+                            s2,
+                            self.slot(5 + j),
+                            [m, ns[j], 3072],
+                        )?;
+                    }
+                }
+                if ns[0] == 3072 {
+                    let gate = keys[0].replace(".wq.weight", ".wo_gate.weight");
+                    let s2 = self.w.nv4_scale.get(&gate).copied().unwrap_or(W_SCALE);
+                    if use_1term {
+                        self.nv_w4a4_gemm(
+                            self.w.at(&gate),
+                            self.w.nv4[&gate],
+                            s2,
+                            self.slot(10),
+                            [m, 1536, 3072],
+                        )?;
+                    } else {
+                        self.nv_w4a4_gemm_2term(
+                            self.w.at(&gate),
+                            self.w.nv4[&gate],
+                            s2,
+                            self.slot(10),
+                            [m, 1536, 3072],
+                        )?;
+                    }
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            if self.gdp_w4a4(&keys[0]) {
+                self.pack4_lt(self.slot(2), m, 3072, false)?;
+                for (j, key) in keys.iter().enumerate() {
+                    let s2 = self.w.nv4_scale.get(key).copied().unwrap_or(W_SCALE);
                     self.nv_w4a4_gemm(
                         self.w.at(key),
                         self.w.nv4[key],
+                        s2,
                         self.slot(5 + j),
                         [m, ns[j], 3072],
                     )?;
                 }
                 if ns[0] == 3072 {
                     let gate = keys[0].replace(".wq.weight", ".wo_gate.weight");
+                    let s2 = self.w.nv4_scale.get(&gate).copied().unwrap_or(W_SCALE);
                     self.nv_w4a4_gemm(
                         self.w.at(&gate),
                         self.w.nv4[&gate],
+                        s2,
                         self.slot(10),
                         [m, 1536, 3072],
                     )?;
+                    return Ok(true);
                 }
-                return Ok(());
+                return Ok(false);
             }
             self.quantize_input(self.slot(2), m, 3072)?;
             for (j, key) in keys.iter().enumerate() {
-                let wt = self.nv_to_mxfp8(self.w.at(key), self.w.nv4[key], ns[j], 3072)?;
+                let s2 = self.w.nv4_scale.get(key).copied().unwrap_or(W_SCALE);
+                let wt = self.nv_to_mxfp8(self.w.at(key), self.w.nv4[key], s2, ns[j], 3072)?;
                 self.mx_product(wt, self.slot(5 + j), [m, ns[j], 3072])?;
             }
             if ns[0] == 3072 {
                 let gate = keys[0].replace(".wq.weight", ".wo_gate.weight");
-                let wt = self.nv_to_mxfp8(self.w.at(&gate), self.w.nv4[&gate], 1536, 3072)?;
+                let s2 = self.w.nv4_scale.get(&gate).copied().unwrap_or(W_SCALE);
+                let wt = self.nv_to_mxfp8(self.w.at(&gate), self.w.nv4[&gate], s2, 1536, 3072)?;
                 self.mx_product(wt, self.slot(10), [m, 1536, 3072])?;
+                return Ok(true);
             }
-            return Ok(());
+            return Ok(false);
         }
+        let gate_key = (ns[0] == 3072).then(|| keys[0].replace(".wq.weight", ".wo_gate.weight"));
+        let fuse_gate = gate_key
+            .as_ref()
+            .is_some_and(|g| self.w.nv4_tiled.contains_key(g));
+        let all_tiled = keys.iter().all(|k| self.w.nv4_tiled.contains_key(k));
         for base in (0..m as usize).step_by(32) {
             let rows = (m as usize - base).min(32) as u32;
-            let mut launch = KernelLaunch::new(
-                self.gpu,
-                self.gpu.kernel("w4a16_gemv", "w4a16_gemv_tc8_parts")?,
-            )
-            .grid([ns.iter().sum::<u32>() / 16, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(self.slot(2).offset(base * 3072 * 2))
-            .arg_u32(rows)
-            .arg_u32(3072);
+            if all_tiled && fuse_gate {
+                let gk = gate_key.as_ref().unwrap();
+                let kn = if rows <= 8 {
+                    "nano_w4a16_gemv_tc8_tiled_parts4"
+                } else if rows <= 16 {
+                    "nano_w4a16_gemv_tc16_tiled_parts4"
+                } else {
+                    "nano_w4a16_gemv_tc32_tiled_parts4"
+                };
+                let mut l = KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", kn)?)
+                    .grid([(ns.iter().sum::<u32>() + 1536) / 16, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(self.slot(2).offset(base * 3072 * 2))
+                    .arg_u32(rows)
+                    .arg_u32(3072);
+                let mut offset = 0u32;
+                for (j, key) in keys.iter().enumerate() {
+                    let s2 = self.w.nv4_scale.get(key).copied().unwrap_or(W_SCALE);
+                    let (wp, sp) = self.w.nv4_tiled[key];
+                    l = l
+                        .arg_ptr(wp)
+                        .arg_ptr(sp)
+                        .arg_f32(s2)
+                        .arg_ptr(self.slot(5 + j).offset(base * ns[j] as usize * 2))
+                        .arg_u32(ns[j]);
+                    if j > 0 {
+                        l = l.arg_u32(offset);
+                    }
+                    offset += ns[j] / 16;
+                }
+                let gs2 = self.w.nv4_scale.get(gk).copied().unwrap_or(W_SCALE);
+                let (gwp, gsp) = self.w.nv4_tiled[gk];
+                l.arg_ptr(gwp)
+                    .arg_ptr(gsp)
+                    .arg_f32(gs2)
+                    .arg_ptr(self.slot(10).offset(base * 1536 * 2))
+                    .arg_u32(1536)
+                    .arg_u32(offset)
+                    .launch(self.gpu.default_stream())?;
+                continue;
+            }
+            let (module, kname) = if all_tiled {
+                let kn = if rows <= 8 {
+                    "nano_w4a16_gemv_tc8_tiled_parts"
+                } else if rows <= 16 {
+                    "nano_w4a16_gemv_tc16_tiled_parts"
+                } else {
+                    "nano_w4a16_gemv_tc32_tiled_parts"
+                };
+                ("nano_w4", kn)
+            } else {
+                ("w4a16_gemv", "w4a16_gemv_tc8_parts")
+            };
+            let mut launch = KernelLaunch::new(self.gpu, self.gpu.kernel(module, kname)?)
+                .grid([ns.iter().sum::<u32>() / 16, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(self.slot(2).offset(base * 3072 * 2))
+                .arg_u32(rows)
+                .arg_u32(3072);
             let mut offset = 0;
             for (j, key) in keys.iter().enumerate() {
+                let s2 = self.w.nv4_scale.get(key).copied().unwrap_or(W_SCALE);
+                let (wp, sp) = if all_tiled {
+                    self.w.nv4_tiled[key]
+                } else {
+                    (self.w.at(key), self.w.nv4[key])
+                };
                 launch = launch
-                    .arg_ptr(self.w.at(key))
-                    .arg_ptr(self.w.nv4[key])
-                    .arg_f32(W_SCALE)
+                    .arg_ptr(wp)
+                    .arg_ptr(sp)
+                    .arg_f32(s2)
                     .arg_ptr(self.slot(5 + j).offset(base * ns[j] as usize * 2))
                     .arg_u32(ns[j]);
                 if j > 0 {
@@ -233,6 +545,65 @@ impl Engine<'_> {
                 offset += ns[j] / 16;
             }
             launch.launch(self.gpu.default_stream())?;
+        }
+        Ok(all_tiled && fuse_gate)
+    }
+
+    pub(super) fn mx_sparse_w2(&self, [x, w, sc, y]: [P; 4], [m, n, k]: [u32; 3]) -> Result<()> {
+        for base in (0..m as usize).step_by(16) {
+            let rows = (m as usize - base).min(16) as u32;
+            let kname = if rows == 1 {
+                "nano_mxfp8_sparse_w2_m1"
+            } else if rows <= 4 {
+                "nano_mxfp8_sparse_w2_m4"
+            } else if rows <= 8 {
+                "nano_mxfp8_sparse_w2_m8"
+            } else {
+                "nano_mxfp8_sparse_w2_m16"
+            };
+            launch(
+                self.gpu,
+                "nano",
+                kname,
+                [n / 32, 1, 1],
+                256,
+                &[
+                    x.offset(base * k as usize * 2),
+                    w,
+                    sc,
+                    y.offset(base * n as usize * 2),
+                ],
+                &[rows, n, k],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn bf16_sparse_w2(&self, [x, wc, y]: [P; 3], [m, n, k]: [u32; 3]) -> Result<()> {
+        for base in (0..m as usize).step_by(16) {
+            let rows = (m as usize - base).min(16) as u32;
+            let kname = if rows == 1 {
+                "nano_bf16_sparse_w2_m1"
+            } else if rows <= 4 {
+                "nano_bf16_sparse_w2_m4"
+            } else if rows <= 8 {
+                "nano_bf16_sparse_w2_m8"
+            } else {
+                "nano_bf16_sparse_w2_m16"
+            };
+            launch(
+                self.gpu,
+                "nano",
+                kname,
+                [n / 32, 1, 1],
+                256,
+                &[
+                    x.offset(base * k as usize * 2),
+                    wc,
+                    y.offset(base * n as usize * 2),
+                ],
+                &[rows, n, k],
+            )?;
         }
         Ok(())
     }
@@ -293,9 +664,14 @@ impl Engine<'_> {
     pub(super) fn proj(&self, key: &str, x: P, y: P, m: u32, n: u32, k: u32) -> Result<()> {
         if let Some(&scale) = self.w.nv4.get(key) {
             profile::mark("nvfp4_proj")?;
-            return self.nv_projection([x, self.w.at(key), scale, y], [m, n, k]);
+            let w4a4 = if key.contains(".attention.") {
+                self.gdp_w4a4(key)
+            } else {
+                self.w.w4a4_ffn >= 1
+            };
+            return self.nv_projection(key, [x, self.w.at(key), scale, y], [m, n, k], w4a4);
         }
-        profile::mark(if self.w.mx.contains_key(key) {
+        profile::mark(if self.w.mx.contains_key(key) || self.w.mx_col.contains_key(key) {
             "mx_proj"
         } else {
             "bf16_proj"
@@ -317,18 +693,47 @@ impl Engine<'_> {
                 self.gpu.default_stream(),
             );
         }
-        if let Some(&e) = self.w.mx.get(key) {
+        if let Some(&sc) = self.w.mx_col.get(key) {
+            self.mx_sparse_w2([x, w, sc, y], [m, n, k])
+        } else if let Some(&e) = self.w.mx.get(key) {
             self.mx_small_proj([x, w, e, y], [m, n, k])
-        } else if m > 8 {
+        } else if let Some(&wc) = self.w.bf16_col.get(key) {
+            self.bf16_sparse_w2([x, wc, y], [m, n, k])
+        } else if self.accelerated && n <= 128 && k.is_multiple_of(8) {
             launch(
                 self.gpu,
                 "nano",
-                "nano_bf16_tc",
-                [n.div_ceil(16), 1, 1],
+                "nano_bf16_small_n",
+                [n, 1, 1],
                 256,
                 &[x, w, y],
                 &[m, n, k],
             )
+        } else if m > 8 {
+            for base in (0..m as usize).step_by(32) {
+                let rows = (m as usize - base).min(32) as u32;
+                let kname = if rows <= 8 {
+                    "nano_bf16_tc8"
+                } else if rows <= 16 {
+                    "nano_bf16_tc16"
+                } else {
+                    "nano_bf16_tc32"
+                };
+                launch(
+                    self.gpu,
+                    "nano",
+                    kname,
+                    [n.div_ceil(16), 1, 1],
+                    256,
+                    &[
+                        x.offset(base * k as usize * 2),
+                        w,
+                        y.offset(base * n as usize * 2),
+                    ],
+                    &[rows, n, k],
+                )?;
+            }
+            Ok(())
         } else if m == 1 {
             launch(
                 self.gpu,

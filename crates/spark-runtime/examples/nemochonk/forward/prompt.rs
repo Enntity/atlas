@@ -55,6 +55,9 @@ pub(crate) fn layout(width: usize, nv4: bool, cert: bool) -> ([usize; 26], usize
         if nv4 && i == 9 {
             capacity = capacity.max(width.min(64) * 81920);
         }
+        if nv4 && i == 16 {
+            capacity = capacity.max(width.next_multiple_of(128) * 1536);
+        }
         if i == 13 {
             // Cover 64-row Q2/certified head scan and split MQA partials.
             let partial_rows = if nv4 || cert {
@@ -111,15 +114,20 @@ impl Engine<'_> {
         // Only the currently visible keys need scores. The KV stride stays fixed.
         let span = self.visible.min(self.cap);
         let window = ((32 << 20) / span).min(self.width as u32);
+        let fp8_idx = !self.w.nv4.is_empty()
+            && std::env::var("NANO_FP8_INDEXER").as_deref() == Ok("1");
         for start in (0..m).step_by(window as usize) {
             let rows = (m - start).min(window);
             let fast_idx = self.accelerated;
+            let kname = if fast_idx && fp8_idx {
+                "nano_index_tile64_fp8"
+            } else if fast_idx {
+                "nano_index_tile64"
+            } else {
+                "nano_index_tile"
+            };
             self.op(
-                if fast_idx {
-                    "nano_index_tile64"
-                } else {
-                    "nano_index_tile"
-                },
+                kname,
                 (span - m + start + window.min(m - start)).div_ceil(64),
                 rows.div_ceil(if fast_idx { 64 } else { 16 }),
                 1,
@@ -154,10 +162,16 @@ impl Engine<'_> {
         let q = t(11).offset(tok0 as usize * 512 * 2);
         let g = t(9).offset(tok0 as usize * 4 * 2);
         let ids = t(12).offset(tok0 as usize * 2048 * 4);
+        let fp8_idx = !self.w.nv4.is_empty()
+            && std::env::var("NANO_FP8_INDEXER").as_deref() == Ok("1");
         for start in (0..len).step_by(window as usize) {
             let rows = (len - start).min(window);
             self.op(
-                "nano_index_tile64",
+                if fp8_idx {
+                    "nano_index_tile64_fp8"
+                } else {
+                    "nano_index_tile64"
+                },
                 (pos_start + start + rows).div_ceil(64),
                 rows.div_ceil(64),
                 1,
@@ -196,39 +210,92 @@ impl Engine<'_> {
                     } else {
                         "expert_down"
                     })?;
-                    grouped(self.gpu, [t(i), weight, scale, t(20), t(j)], m, down)?;
+                    if down == 1 && self.w.w2_col {
+                        launch(
+                            self.gpu,
+                            "nano",
+                            "nano_grouped_down_col",
+                            [768 / 128, max_tiles(m), 1],
+                            256,
+                            &[t(i), weight, scale, t(20), t(j)],
+                            &[],
+                        )?;
+                    } else {
+                        grouped(self.gpu, [t(i), weight, scale, t(20), t(j)], m, down)?;
+                    }
                 }
                 return Ok(());
             }
             self.op("nano_moe_plan", 1, 1, 1, 512, &[t(6), t(20)], &[m * 10])?;
-            for (k, i, j, down) in [("w1", 8, 9, 0u32), ("w2", 9, 10, 1)] {
-                let weight = w(&format!("experts.{k}.weight"));
-                let scale = w(&format!("experts.{k}.weight_scale"));
-                if m <= 8 {
-                    let kname = if down == 0 {
-                        "nano_moe_tc_w1_nt1"
-                    } else {
-                        "nano_moe_tc_w2_nt1"
-                    };
+            {
+                let weight = w("experts.w1.weight");
+                let scale = w("experts.w1.weight_scale");
+                self.op(
+                    "nano_moe_tc_w1_nt1",
+                    192,
+                    1,
+                    1,
+                    256,
+                    &[t(8), weight, scale, t(20), t(9)],
+                    &[],
+                )?;
+                if m > 8 {
                     self.op(
-                        kname,
+                        "nano_moe_tc_heavy",
                         192,
                         1,
                         1,
                         256,
-                        &[t(i), weight, scale, t(20), t(j)],
+                        &[t(8), weight, scale, t(20), t(9)],
+                        &[0],
+                    )?;
+                }
+            }
+            {
+                let weight = w("experts.w2.weight");
+                let scale = w("experts.w2.weight_scale");
+                if self.w.w2_col {
+                    self.op(
+                        "nano_moe_sparse_w2_c1",
+                        192,
+                        1,
+                        1,
+                        256,
+                        &[t(9), weight, scale, t(20), t(10)],
                         &[],
                     )?;
+                    if m > 1 {
+                        self.op(
+                            "nano_moe_sparse_w2_multi",
+                            192,
+                            1,
+                            1,
+                            256,
+                            &[t(9), weight, scale, t(20), t(10)],
+                            &[],
+                        )?;
+                    }
                 } else {
                     self.op(
-                        "nano_moe_tc",
+                        "nano_moe_tc_w2_nt1",
                         192,
                         1,
                         1,
                         256,
-                        &[t(i), weight, scale, t(20), t(j)],
-                        &[down],
+                        &[t(9), weight, scale, t(20), t(10)],
+                        &[],
                     )?;
+                    if m > 8 {
+                        self.op(
+                            "nano_moe_tc_heavy",
+                            192,
+                            1,
+                            1,
+                            256,
+                            &[t(9), weight, scale, t(20), t(10)],
+                            &[1],
+                        )?;
+                    }
                 }
             }
             return Ok(());
@@ -263,8 +330,9 @@ impl Engine<'_> {
 }
 
 impl Engine<'_> {
-    // Short decode and verification tiles share one GLM launch across Q/K/V.
-    pub(super) fn qkv(&self, a: &str, m: u32, ns: [u32; 3]) -> Result<()> {
+    // Short decode and verification tiles share one GLM launch across Q/K/V (+ wo_gate on GDP).
+    // Returns true when GDP wo_gate (slot 10) was fused into the call.
+    pub(super) fn qkv(&self, a: &str, m: u32, ns: [u32; 3]) -> Result<bool> {
         let keys = ["wq", "wk", "wv"].map(|k| format!("{a}.{k}.weight"));
         if self.w.nv4.contains_key(&keys[0]) {
             return self.nv_qkv(&keys, m, ns);
@@ -283,8 +351,9 @@ impl Engine<'_> {
                     self.slot(10),
                     [m, 1536, 3072],
                 )?;
+                return Ok(true);
             }
-            return Ok(());
+            return Ok(false);
         }
         if !self.wide(m) && self.w.tiled && self.w.mx.contains_key(&keys[0]) {
             for base in (0..m as usize).step_by(32) {
@@ -314,11 +383,54 @@ impl Engine<'_> {
                     .arg_u32(0)
                     .launch(self.gpu.default_stream())?;
             }
-            return Ok(());
+            return Ok(false);
+        }
+        if !self.wide(m)
+            && self.accelerated
+            && m > 8
+            && ns[0] == 3072
+            && !self.w.mx.contains_key(&keys[0])
+            && !self.w.nv4.contains_key(&keys[0])
+        {
+            profile::mark("bf16_proj")?;
+            let gate = format!("{a}.wo_gate.weight");
+            for base in (0..m as usize).step_by(32) {
+                let rows = (m as usize - base).min(32) as u32;
+                let kn = if rows <= 8 {
+                    "nano_bf16_tc8_parts4"
+                } else if rows <= 16 {
+                    "nano_bf16_tc16_parts4"
+                } else {
+                    "nano_bf16_tc32_parts4"
+                };
+                let mut l = KernelLaunch::new(self.gpu, self.gpu.kernel("nano", kn)?)
+                    .grid([(ns.iter().sum::<u32>() + 1536) / 16, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(self.slot(2).offset(base * 3072 * 2))
+                    .arg_u32(rows)
+                    .arg_u32(3072);
+                let mut offset = 0u32;
+                for (j, key) in keys.iter().enumerate() {
+                    l = l
+                        .arg_ptr(self.w.at(key))
+                        .arg_ptr(self.slot(5 + j).offset(base * ns[j] as usize * 2))
+                        .arg_u32(ns[j]);
+                    if j > 0 {
+                        l = l.arg_u32(offset);
+                    }
+                    offset += ns[j] / 16;
+                }
+                l.arg_ptr(self.w.at(&gate))
+                    .arg_ptr(self.slot(10).offset(base * 1536 * 2))
+                    .arg_u32(1536)
+                    .arg_u32(offset)
+                    .launch(self.gpu.default_stream())?;
+            }
+            return Ok(true);
         }
         for (j, key) in keys.iter().enumerate() {
             self.proj(key, self.slot(2), self.slot(5 + j), m, ns[j], 3072)?;
         }
-        Ok(())
+        Ok(false)
     }
 }

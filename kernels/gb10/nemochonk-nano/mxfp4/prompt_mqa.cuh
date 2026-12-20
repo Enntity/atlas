@@ -62,10 +62,32 @@ static __device__ __forceinline__ void nano_fast_topk2048(
     for (int i = 0; i < 4; ++i) sm.hist[tid + i * 1024] = 0u;
     __syncthreads();
 
-    // Pass 1: 12-bit MSD histogram over coalesced global reads (alignment-safe for any cap).
-    for (int i = tid; i < n; i += 1024) {
-        atomicAdd(&sm.hist[qsa_rank_key_u32(scores[i]) >> 20], 1u);
+    // Pass 1: 12-bit MSD histogram with 128-bit coalesced loads (when 16B-aligned) and
+    // warp-aggregated __match_any_sync + register zero-bin accumulation (100% bit-exact).
+    const int lane = tid & 31;
+    unsigned int zeros = 0u;
+    auto hist_val = [&](float fv) {
+        const unsigned int bin = qsa_rank_key_u32(fv) >> 20;
+        const unsigned int active = __activemask();
+        const unsigned int same = __match_any_sync(active, bin);
+        if (lane == (__ffs(same) - 1)) {
+            if (bin == 0x800u) zeros += (unsigned int)__popc(same);
+            else atomicAdd(&sm.hist[bin], (unsigned int)__popc(same));
+        }
+    };
+    if (((unsigned long long)scores & 15ull) == 0ull) {
+        const int n4 = n >> 2;
+        const float4* __restrict__ s4 = reinterpret_cast<const float4*>(scores);
+        for (int i4 = tid; i4 < n4; i4 += 1024) {
+            const float4 v = s4[i4];
+            hist_val(v.x); hist_val(v.y); hist_val(v.z); hist_val(v.w);
+        }
+        const int tail0 = n4 << 2;
+        if (tail0 + tid < n) hist_val(scores[tail0 + tid]);
+    } else {
+        for (int i = tid; i < n; i += 1024) hist_val(scores[i]);
     }
+    if (zeros) atomicAdd(&sm.hist[0x800u], zeros);
     __syncthreads();
 
     if (tid < 32) {
@@ -107,16 +129,32 @@ static __device__ __forceinline__ void nano_fast_topk2048(
     const int need0 = s_need0;
 
     // Pass 2: single coalesced gather of strictly-greater + boundary bucket into SMEM.
-    for (int i = tid; i < n; i += 1024) {
-        const unsigned int k = qsa_rank_key_u32(scores[i]);
+    auto gather_val = [&](int idx, float fv) {
+        const unsigned int k = qsa_rank_key_u32(fv);
         const unsigned int bin = k >> 20;
         if (bin > b0) {
-            s_sel[atomicAdd(&s_out, 1)] = i;
+            s_sel[atomicAdd(&s_out, 1)] = idx;
         } else if (bin == b0) {
             const int slot = atomicAdd(&s_tie, 1);
             sm.tie.k[slot] = k;
-            sm.tie.b[slot] = i;
+            sm.tie.b[slot] = idx;
         }
+    };
+    if (((unsigned long long)scores & 15ull) == 0ull) {
+        const int n4 = n >> 2;
+        const float4* __restrict__ s4 = reinterpret_cast<const float4*>(scores);
+        for (int i4 = tid; i4 < n4; i4 += 1024) {
+            const float4 v = s4[i4];
+            const int base = i4 << 2;
+            gather_val(base, v.x);
+            gather_val(base + 1, v.y);
+            gather_val(base + 2, v.z);
+            gather_val(base + 3, v.w);
+        }
+        const int tail0 = n4 << 2;
+        if (tail0 + tid < n) gather_val(tail0 + tid, scores[tail0 + tid]);
+    } else {
+        for (int i = tid; i < n; i += 1024) gather_val(i, scores[i]);
     }
     __syncthreads();
 
@@ -240,6 +278,133 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_index_tile64(
             totals[j][1] += fmaxf(dot[j][1], 0.f) * g0;
             totals[j][2] += fmaxf(dot[j][2], 0.f) * g1;
             totals[j][3] += fmaxf(dot[j][3], 0.f) * g1;
+        }
+        if (h < 3) __syncthreads();
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        #pragma unroll
+        for (int z = 0; z < 4; ++z) {
+            const int i = row0 + wq * 16 + r + 8 * (z >> 1);
+            const int col = col0 + wk * 32 + j * 8 + c * 2 + (z & 1);
+            const int visible = p0 + start + i + 1;
+            if (i < rows && visible > 2048 && col < visible) {
+                scores[(size_t)i * cap + col] = totals[j][z];
+            }
+        }
+    }
+}
+
+// SM121 FP8 E4M3 64x64 SMEM-staged sparse indexer (2x tensor core throughput, 4 blocks/SM).
+// Reads pure BF16 KV cache (no KV format change), quantizes 64 keys once per tile with exact
+// per-row amax/448 scales into SMEM, runs mma.sync.m16n8k32.e4m3.e4m3 (4 K-steps per head).
+// Matches checkpoint params.json `"fp8_indexer": true`. Grid: (ceil(end/64), ceil(rows/64), 1).
+extern "C" __global__ void __launch_bounds__(256, 4) nano_index_tile64_fp8(
+    const B *__restrict__ q, const B *__restrict__ g, const B *__restrict__ cache,
+    float *__restrict__ scores, const int *__restrict__ pos, int cap, int start, int rows
+) {
+    const int col0 = blockIdx.x * 64, row0 = blockIdx.y * 64;
+    if (row0 >= rows) return;
+    const int p0 = pos[0];
+    const int max_vis = p0 + start + min(row0 + 63, rows - 1) + 1;
+    if (max_vis <= 2048 || col0 >= max_vis) return;
+    const int end = p0 + start + rows;
+
+    __shared__ __align__(16) unsigned char s_k[64][144]; // 9,216 B (128 + 16 pad)
+    __shared__ __align__(16) unsigned char s_q[64][144]; // 9,216 B
+    __shared__ float s_ks[64];                           //   256 B
+    __shared__ float s_qs[64];                           //   256 B
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int r = lane >> 2, c = lane & 3;
+    const int wq = warp >> 1, wk = warp & 1;
+
+    // 4 threads per row (64 rows x 4 = 256 threads), 32 elements per thread.
+    const int qr_id = tid >> 2, q4 = tid & 3;
+    auto quant_row_to_smem = [&](const B* src_row, unsigned char (*dst)[144], float* sc_out) {
+        float vals[32];
+        float amax = 0.f;
+        const uint4* vp = reinterpret_cast<const uint4*>(src_row + q4 * 32);
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint4 raw = vp[u];
+            const __nv_bfloat162* hb = reinterpret_cast<const __nv_bfloat162*>(&raw);
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                const float2 f = __bfloat1622float2(hb[m]);
+                vals[u * 8 + 2 * m] = f.x;
+                vals[u * 8 + 2 * m + 1] = f.y;
+                amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
+            }
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const float sc = (amax > 0.f) ? (amax * (1.f / 448.f)) : 0.f;
+        const float inv = (amax > 0.f) ? (448.f / amax) : 0.f;
+        if (q4 == 0) sc_out[qr_id] = sc;
+        unsigned int w[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            unsigned short p0_e, p1_e;
+            asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+                         : "=h"(p0_e) : "f"(vals[4 * i + 1] * inv), "f"(vals[4 * i + 0] * inv));
+            asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;"
+                         : "=h"(p1_e) : "f"(vals[4 * i + 3] * inv), "f"(vals[4 * i + 2] * inv));
+            w[i] = (unsigned int)p0_e | ((unsigned int)p1_e << 16);
+        }
+        uint4* dp = reinterpret_cast<uint4*>(&dst[qr_id][q4 * 32]);
+        dp[0] = make_uint4(w[0], w[1], w[2], w[3]);
+        dp[1] = make_uint4(w[4], w[5], w[6], w[7]);
+    };
+
+    // Quantize 64 keys ONCE across all 4 heads and all 64 queries.
+    const int k_key = min(col0 + qr_id, end - 1);
+    quant_row_to_smem(cache + (size_t)k_key * 640 + 512, s_k, s_ks);
+
+    const int q_lrow = wq * 16 + (lane & 7) + 8 * ((lane >> 3) & 1);
+    const int q_lcol = 16 * (lane >> 4);
+    const int k_lrow = wk * 32 + (lane & 7);
+    const int k_lcol = 16 * ((lane >> 3) & 1);
+    const int gi0 = start + min(row0 + wq * 16 + r, rows - 1);
+    const int gi1 = start + min(row0 + wq * 16 + 8 + r, rows - 1);
+    const int q_gi = start + min(row0 + qr_id, rows - 1);
+
+    float totals[4][4] = {};
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        quant_row_to_smem(q + ((size_t)q_gi * 4 + h) * 128, s_q, s_qs);
+        __syncthreads();
+        float dot[4][4] = {};
+        #pragma unroll
+        for (int k = 0; k < 128; k += 32) {
+            unsigned a0, a1, a2, a3;
+            const unsigned qa = (unsigned)__cvta_generic_to_shared(&s_q[q_lrow][k + q_lcol]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(qa));
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unsigned b0, b1;
+                const unsigned kb = (unsigned)__cvta_generic_to_shared(&s_k[k_lrow + j * 8][k + k_lcol]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                             : "=r"(b0), "=r"(b1) : "r"(kb));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                    : "+f"(dot[j][0]), "+f"(dot[j][1]), "+f"(dot[j][2]), "+f"(dot[j][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+        const float qs0 = s_qs[wq * 16 + r], qs1 = s_qs[wq * 16 + 8 + r];
+        const float g0 = float(g[gi0 * 4 + h]), g1 = float(g[gi1 * 4 + h]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int kc = wk * 32 + j * 8 + c * 2;
+            const float ks0 = s_ks[kc], ks1 = s_ks[kc + 1];
+            totals[j][0] += fmaxf(dot[j][0] * (qs0 * ks0), 0.f) * g0;
+            totals[j][1] += fmaxf(dot[j][1] * (qs0 * ks1), 0.f) * g0;
+            totals[j][2] += fmaxf(dot[j][2] * (qs1 * ks0), 0.f) * g1;
+            totals[j][3] += fmaxf(dot[j][3] * (qs1 * ks1), 0.f) * g1;
         }
         if (h < 3) __syncthreads();
     }

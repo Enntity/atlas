@@ -39,6 +39,8 @@ pub struct Engine<'a> {
     pub recurrent: P,
     pub saved: P,
     pub k_snap: P,
+    pub hist_toks: P,
+    pub hist_lens: P,
     pub cap: u32,
     pub scores: P,
     pub codes: P,
@@ -77,7 +79,7 @@ impl Engine<'_> {
     }
     pub fn new<'a>(
         gpu: &'a dyn GpuBackend,
-        w: Weights,
+        mut w: Weights,
         blocks: Vec<Block>,
         cap: u32,
         screen: bool,
@@ -107,6 +109,10 @@ impl Engine<'_> {
         };
         let accelerated =
             !w.nv4.is_empty() || screen || draft || width > 8 || capacity > 1 || dynamic;
+        if accelerated {
+            w.transpose_w2_inplace(gpu, &blocks, draft)?;
+            w.build_sparse_bf16_w2(gpu, &blocks)?;
+        }
         let cert_mode = screen && w.nv4.is_empty();
         let cap = if dynamic {
             pages::rounded(cap as usize) as u32
@@ -121,7 +127,7 @@ impl Engine<'_> {
         let recurrent = gpu.alloc(banks * REC)?;
         let score_count = (width * cap as usize)
             .min(32 << 20)
-            .max(capacity.clamp(3, 32) * 2 * cap as usize);
+            .max(capacity.clamp(4, 16) * 2 * cap as usize);
         let scores = gpu.alloc(score_count * 4)?;
         let (offsets, bytes) = prompt::layout(width, !w.nv4.is_empty(), cert_mode);
         let base = gpu.alloc(bytes)?;
@@ -133,9 +139,48 @@ impl Engine<'_> {
         let segs_dev = gpu.alloc(64 * 20)?;
         let sample_params = gpu.alloc(64 * 16)?;
         spark_runtime::cublaslt::prewarm(gpu.default_stream());
+        if width > 8 {
+            let ref_m = (width as u32).min(8192);
+            let stream = gpu.default_stream();
+            let mut mx_shapes = std::collections::BTreeSet::new();
+            for key in w.fp8.keys() {
+                if let Some(&(n, k)) = w.shapes.get(key) {
+                    mx_shapes.insert((n as u32, k as u32));
+                }
+            }
+            for (n, k) in mx_shapes {
+                let _ = spark_runtime::cublaslt::fp8_gemm_mx_pinned_prepare(n, k, ref_m, stream);
+            }
+            let mut nv_shapes = std::collections::BTreeSet::new();
+            for key in w.nv4.keys() {
+                if let Some(&(n, k)) = w.shapes.get(key) {
+                    nv_shapes.insert((n as u32, k as u32));
+                }
+            }
+            for (n, k) in nv_shapes {
+                let _ = spark_runtime::cublaslt::nvfp4_gemm_pinned_prepare(n, k, ref_m, stream);
+            }
+        }
         let [codes, scales, cert_q, cert_scale, cert_err] =
             head::init_sidecars(gpu, w.at("output.weight"), screen, draft, cert_mode)?;
-        let k_snap = if draft { gpu.alloc(8 * REC)? } else { P::NULL };
+        let snap_slots = if capacity > 1 { 32 } else { 8 };
+        let k_snap = if draft {
+            gpu.alloc(snap_slots * REC)?
+        } else {
+            P::NULL
+        };
+        let hist_toks = if draft {
+            gpu.alloc(banks * 4096 * 4)?
+        } else {
+            P::NULL
+        };
+        let hist_lens = if draft {
+            let p = gpu.alloc(banks * 4)?;
+            gpu.memset_async(p, 0, banks * 4, gpu.default_stream())?;
+            p
+        } else {
+            P::NULL
+        };
         Ok(Engine {
             gpu,
             w,
@@ -149,6 +194,8 @@ impl Engine<'_> {
                 P::NULL
             },
             k_snap,
+            hist_toks,
+            hist_lens,
             scores,
             base,
             offsets,
@@ -201,16 +248,30 @@ impl Engine<'_> {
                 3072,
                 self.gpu.default_stream(),
             )?;
-        } else if self.accelerated {
-            self.op(
-                "nano_router_tc",
-                32,
-                1,
-                1,
-                256,
-                &[t(3), w("gate.weight"), t(5)],
-                &[m, 512, 3072],
-            )?;
+        } else if self.accelerated && m > 1 {
+            for base in (0..m as usize).step_by(32) {
+                let rows = (m as usize - base).min(32) as u32;
+                let kname = if rows <= 8 {
+                    "nano_router_tc8"
+                } else if rows <= 16 {
+                    "nano_router_tc16"
+                } else {
+                    "nano_router_tc32"
+                };
+                self.op(
+                    kname,
+                    32,
+                    1,
+                    1,
+                    256,
+                    &[
+                        t(3).offset(base * 6144),
+                        w("gate.weight"),
+                        t(5).offset(base * 2048),
+                    ],
+                    &[rows, 512, 3072],
+                )?;
+            }
         } else {
             for r in 0..m as usize {
                 launch(
@@ -411,12 +472,26 @@ impl Engine<'_> {
                 self.proj(&format!("{f}.{path}.w1.weight"), t(2), t(5), m, n, 3072)?;
                 let w2_key = format!("{f}.{path}.w2.weight");
                 if self.wide(m)
+                    && self.w.nv4.contains_key(&w2_key)
+                    && (self.w.w4a4_2term >= 1 || self.w.w4a4_ffn >= 2)
+                {
+                    profile::mark("nvfp4_proj")?;
+                    let s2 = self.w.nv4_scale.get(&w2_key).copied().unwrap_or(1. / 256.);
+                    let two_term = self.w.w4a4_2term == 1 || self.w.w4a4_2term == 2;
+                    self.nv_relu_w2(
+                        [t(5), self.w.at(&w2_key), self.w.nv4[&w2_key], t(4)],
+                        s2,
+                        [m, 3072, n],
+                        two_term,
+                    )?;
+                } else if self.wide(m)
                     && (self.w.fp8.contains_key(&w2_key) || self.w.nv4.contains_key(&w2_key))
                 {
                     profile::mark("mx_proj")?;
                     self.relu_quant_lt(t(5), m, n)?;
                     let wt = if let Some(&sf) = self.w.nv4.get(&w2_key) {
-                        self.nv_to_mxfp8(self.w.at(&w2_key), sf, 3072, n)?
+                        let s2 = self.w.nv4_scale.get(&w2_key).copied().unwrap_or(1. / 256.);
+                        self.nv_to_mxfp8(self.w.at(&w2_key), sf, s2, 3072, n)?
                     } else {
                         self.w.fp8[&w2_key]
                     };

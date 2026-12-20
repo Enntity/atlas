@@ -37,12 +37,15 @@ pub(super) fn quantize_nv4_mse(
     let old = w.at(&key);
     let inner = k / 16;
     let (packed, sf) = (gpu.alloc(n * k / 2)?, gpu.alloc(2 * n * inner)?);
+    let norm_buf = gpu.alloc(8)?;
+    gpu.memset_async(norm_buf, 0, 8, gpu.default_stream())?;
     KernelLaunch::new(gpu, gpu.kernel("nano_w4", "nano_quant_nvfp4_mse")?)
         .grid([n as u32, 1, 1])
         .block([256, 1, 1])
         .arg_ptr(old)
         .arg_ptr(packed)
         .arg_ptr(sf)
+        .arg_ptr(norm_buf)
         .arg_f32(1. / 256.)
         .arg_u32(n as u32)
         .arg_u32(k as u32)
@@ -56,8 +59,37 @@ pub(super) fn quantize_nv4_mse(
         &[sf, sf.offset(n * inner)],
         &[n as u32, inner as u32, inner as u32, inner as u32],
     )?;
+    if n.is_multiple_of(16) && k.is_multiple_of(128) {
+        let (wt, st) = (gpu.alloc(n * k / 2)?, gpu.alloc(n * inner)?);
+        let total = (n / 16) * (k / 128) * 32;
+        launch(
+            gpu,
+            "nano_w4",
+            "nano_w4a16_tile16",
+            [total.div_ceil(256) as u32, 1, 1],
+            256,
+            &[packed, sf, wt, st],
+            &[n as u32, k as u32],
+        )?;
+        w.nv4_tiled.insert(key.clone(), (wt, st));
+    }
     gpu.synchronize(gpu.default_stream())?;
+    let mut norm_bytes = [0u8; 8];
+    gpu.copy_d2h(norm_buf, &mut norm_bytes)?;
+    gpu.free(norm_buf)?;
+    let orig_ss = f32::from_le_bytes(norm_bytes[0..4].try_into().unwrap());
+    let quant_ss = f32::from_le_bytes(norm_bytes[4..8].try_into().unwrap());
+    let norm_pow: f32 = std::env::var("NANO_NV4_NORM_POW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.5);
+    let comp = if norm_pow != 0. && orig_ss > 0. && quant_ss > 0. {
+        (orig_ss / quant_ss).powf(norm_pow)
+    } else {
+        1.0
+    };
     w.nv4.insert(key.clone(), sf);
+    w.nv4_scale.insert(key.clone(), (1. / 256.) * comp);
     w.ptrs.insert(key, packed);
     gpu.free(old)
 }
@@ -125,20 +157,51 @@ pub(super) fn finalize_mx(
             weights.dense.insert(key.clone(), twin);
         }
         if need_tiled {
-            ensure!(n % 16 == 0 && k % 64 == 0, "unsupported MX tile");
-            let (wt, et) = (gpu.alloc(*count)?, gpu.alloc(count / 32)?);
-            launch(
-                gpu,
-                "mxfp8_gemv",
-                "mxfp8_tile16",
-                [(count / 32).div_ceil(256) as u32, 1, 1],
-                256,
-                &[w, e, wt, et],
-                &[n as u32, k as u32],
-            )?;
-            gpu.synchronize(gpu.default_stream())?;
-            weights.mx.insert(key.clone(), et);
-            weights.ptrs.insert(key.clone(), wt);
+            let sparse_ffn = std::env::var("NANO_SPARSE_FFN_W2").as_deref() == Ok("1")
+                && (key.ends_with(".shared_experts.w2.weight")
+                    || key.ends_with(".ffn.ffn.w2.weight"))
+                && n.is_multiple_of(32)
+                && k.is_multiple_of(1024);
+            if sparse_ffn {
+                let (wc, ec) = (gpu.alloc(*count)?, gpu.alloc(count / 32)?);
+                launch(
+                    gpu,
+                    "nano",
+                    "nano_u8_transpose_col",
+                    [(k / 32) as u32, (n / 32) as u32, 1],
+                    256,
+                    &[w, wc],
+                    &[n as u32, k as u32],
+                )?;
+                launch(
+                    gpu,
+                    "nano",
+                    "nano_u8_transpose_col",
+                    [(k / 1024) as u32, (n / 32) as u32, 1],
+                    256,
+                    &[e, ec],
+                    &[n as u32, (k / 32) as u32],
+                )?;
+                gpu.synchronize(gpu.default_stream())?;
+                weights.mx.remove(key);
+                weights.mx_col.insert(key.clone(), ec);
+                weights.ptrs.insert(key.clone(), wc);
+            } else {
+                ensure!(n % 16 == 0 && k % 64 == 0, "unsupported MX tile");
+                let (wt, et) = (gpu.alloc(*count)?, gpu.alloc(count / 32)?);
+                launch(
+                    gpu,
+                    "mxfp8_gemv",
+                    "mxfp8_tile16",
+                    [(count / 32).div_ceil(256) as u32, 1, 1],
+                    256,
+                    &[w, e, wt, et],
+                    &[n as u32, k as u32],
+                )?;
+                gpu.synchronize(gpu.default_stream())?;
+                weights.mx.insert(key.clone(), et);
+                weights.ptrs.insert(key.clone(), wt);
+            }
             if !need_fp8 {
                 gpu.free(w)?;
             }
