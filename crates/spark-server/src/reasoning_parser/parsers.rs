@@ -70,23 +70,25 @@ impl ReasoningParser for MuseReasoningParser {
         "<|eom|>"
     }
     fn extract_thinking(&self, text: &str, enable_thinking: bool) -> (Option<String>, String) {
-        let (reasoning, content) = if let Some(pos) = text.find(self.start_tag()) {
-            let rest = &text[pos + self.start_tag().len()..];
-            let (reasoning, after) = rest.split_once(self.end_tag()).unwrap_or((rest, ""));
+        // The prompt ends with `<|start|>assistant`, so generation usually
+        // begins at ` to=self<|message|>` rather than repeating the opener.
+        // Accept both that form and a full `<|start|>assistant to=self...`.
+        let (reasoning, content) = if let Some(pos) = text.find("to=self") {
+            let rest = &text[pos + "to=self".len()..];
+            let rest = rest.strip_prefix("<|message|>").unwrap_or(rest);
+            let (reasoning, after) = rest.split_once("<|eom|>").unwrap_or((rest, ""));
             let content = after
-                .find("assistant to=user")
-                .map(|p| &after[p + "assistant to=user".len()..])
-                .unwrap_or("")
-                .trim_start_matches("<|message|>")
-                .trim_end_matches("<|eot|>")
-                .trim();
-            (reasoning.trim(), content)
-        } else if let Some(pos) = text.find("assistant to=self") {
-            let rest = &text[pos + "assistant to=self".len()..];
-            let (reasoning, content) = rest.split_once("assistant to=user").unwrap_or((rest, ""));
+                .find("to=user")
+                .map(|p| &after[p + "to=user".len()..])
+                .unwrap_or("");
+            let content = content.strip_prefix("<|message|>").unwrap_or(content);
+            let content = content.strip_suffix("<|eot|>").unwrap_or(content);
             (reasoning.trim(), content.trim())
-        } else if let Some(pos) = text.find("assistant to=user") {
-            ("", text[pos + "assistant to=user".len()..].trim())
+        } else if let Some(pos) = text.find("to=user") {
+            let content = &text[pos + "to=user".len()..];
+            let content = content.strip_prefix("<|message|>").unwrap_or(content);
+            let content = content.strip_suffix("<|eot|>").unwrap_or(content);
+            ("", content.trim())
         } else {
             ("", text.trim())
         };
