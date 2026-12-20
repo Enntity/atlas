@@ -27,7 +27,7 @@ pub(crate) type Dsv41PieceKey = (u64, usize, usize, usize, u64, u64);
 pub(crate) type Dsv41MultiPieceKey = (usize, usize, usize, usize, bool, bool);
 
 /// Model-wide DeepSeek-V4.1 piecewise graph cache (evicted per sequence on
-/// `free_sequence_dispatch`).
+/// `free_sequence_dispatch`, with LRU eviction once `budget` fills).
 pub(crate) fn new_cache() -> Pieces<Dsv41PieceKey> {
     let budget = std::env::var("ATLAS_DSV41_GRAPH_MAX_GRAPHS")
         .ok()
@@ -39,20 +39,23 @@ pub(crate) fn new_cache() -> Pieces<Dsv41PieceKey> {
         budget,
         true,
     )
+    .with_lru_eviction()
 }
 
-/// Pointer-independent multi-seq piecewise graph cache for `C = 2..=16`.
+/// Pointer-independent multi-seq piecewise graph cache for `C = 2..=16`
+/// (with LRU eviction once `budget` fills).
 pub(crate) fn new_multi_cache() -> Pieces<Dsv41MultiPieceKey> {
     let budget = std::env::var("ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(256);
+        .unwrap_or(1024);
     Pieces::new(
         "dsv41_multi",
         "(run, r_total, n, keys, k_gt_1, pending)",
         budget,
         true,
     )
+    .with_lru_eviction()
 }
 
 impl TransformerModel {

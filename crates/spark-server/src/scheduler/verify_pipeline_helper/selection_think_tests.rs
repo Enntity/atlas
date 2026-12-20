@@ -69,16 +69,58 @@ fn watchdogs_gate_unless_disabled() {
     let s = SchedCtx::for_test();
     let a = thinking_seq();
     let mut c = ctx(&s);
-    // Either auto-watchdog alone can act on a think row.
+    // Confidence early-stop reads logits and always blocks GPU argmax.
     c.watchdog.confidence_early_stop = true;
     c.watchdog.enable_think_loop_watchdog = false;
     assert!(!thinking_rows_raw(&a, &c, &[100]));
+    // Think-loop watchdog only inspects token IDs on non-final stride rows:
+    // a 1-row span or non-looping multi-row span stays on the GPU fast path.
     c.watchdog.confidence_early_stop = false;
     c.watchdog.enable_think_loop_watchdog = true;
-    assert!(!thinking_rows_raw(&a, &c, &[100]));
-    // disable_watchdogs overrides both.
+    assert!(thinking_rows_raw(&a, &c, &[100]));
+    assert!(thinking_rows_raw(&a, &c, &[100, 200, 300, 400]));
+    // disable_watchdogs overrides both, including F2.
+    c.watchdog.confidence_early_stop = true;
     c.sampling.disable_watchdogs = true;
     assert!(thinking_rows_raw(&a, &c, &[100]));
+}
+
+#[test]
+fn think_loop_watchdog_blocks_only_when_non_final_row_triggers() {
+    let s = SchedCtx::for_test();
+    let mut c = ctx(&s);
+    c.watchdog.confidence_early_stop = false;
+    c.watchdog.enable_think_loop_watchdog = true;
+    c.watchdog.think_loop_min_repeats = 3;
+
+    // Build a 48-token history ending with 3x repeat of [10, 11, 12, 13].
+    let mut a = thinking_seq();
+    a.output_tokens = (1000u32..1036).collect();
+    for _ in 0..3 {
+        a.output_tokens.extend_from_slice(&[10, 11, 12, 13]);
+    }
+    // Row 0 advances thinking_tokens from 47 -> 48 (stride hit) and inspects
+    // prior = 48 tokens (exact loop). Non-final row 0 would arm force_end_thinking
+    // before row 1, so thinking_rows_raw must stand down.
+    a.thinking_tokens = 47;
+    assert!(!thinking_rows_raw(&a, &c, &[99, 100]));
+    // Same history with k=1 (final row only): row 0 is already picked before commit,
+    // so GPU argmax is still exact and emit_token arms force_end_thinking afterward.
+    assert!(thinking_rows_raw(&a, &c, &[99]));
+
+    // Loop completes mid-span: 2 repeats + 3 tokens in output_tokens, 4th token
+    // arrives at argmax_ids[0], and row 1 lands on thinking_tokens=56 (stride hit).
+    let mut b = thinking_seq();
+    b.output_tokens = (1000u32..1040).collect();
+    b.output_tokens
+        .extend_from_slice(&[10, 11, 12, 13, 10, 11, 12, 13, 10, 11, 12]);
+    b.thinking_tokens = 54;
+    // row 0 -> 55 (not stride), row 1 -> 56 (stride, prior includes argmax_ids[0]=13 -> 3x loop!)
+    assert!(!thinking_rows_raw(&b, &c, &[13, 99, 100]));
+    // Non-looping argmax_ids[0]=777 breaks the repeat -> stays on GPU fast path.
+    assert!(thinking_rows_raw(&b, &c, &[777, 99, 100]));
+    // Loop hits only on final row (k=2 -> row 1 is final): safe for GPU fast path.
+    assert!(thinking_rows_raw(&b, &c, &[13, 99]));
 }
 
 #[test]

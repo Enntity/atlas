@@ -11,7 +11,7 @@ pub(super) use cancel::retire_if_cancelled;
 pub(in crate::scheduler) use think_commit::should_suppress_post_think_eos;
 pub(in crate::scheduler) use think_commit::{
     CommitEnv, EndToken, PickEffects, SpanShadow, advance_thinking, end_token, hard_stop,
-    think_gate, tool_state,
+    think_gate, think_loop_may_fire, tool_state,
 };
 
 #[cfg(test)]
