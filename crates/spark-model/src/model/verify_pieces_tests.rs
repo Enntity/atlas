@@ -368,21 +368,21 @@ fn lru_evicts_coldest_entry_after_warm_threshold() {
     step(2);
     step(2);
     assert_eq!(bodies.get(), 4);
-    assert_eq!(gpu.destroy_graph_count(), 0);
+    assert_eq!(cached(&pieces.cache.lock().entries), 2);
     // Touch rows=1 so rows=2 becomes the LRU victim.
     step(1);
     assert_eq!(bodies.get(), 4, "rows=1 replays without running body");
     // Transient rows=3: 1st and 2nd visits run eager without evicting hot entries.
+    let syncs_before = gpu.sync_count();
     step(3);
     step(3);
     assert_eq!(bodies.get(), 6);
-    assert_eq!(gpu.destroy_graph_count(), 0);
+    assert_eq!(gpu.sync_count(), syncs_before);
     // 3rd visit proves rows=3 is recurring: captures rows=3 and evicts rows=2 after stream sync.
-    let syncs_before = gpu.sync_count();
     step(3);
     assert_eq!(bodies.get(), 7, "rows=3 captured on 3rd visit");
     assert_eq!(gpu.sync_count(), syncs_before + 1);
-    assert_eq!(gpu.destroy_graph_count(), 1);
+    assert_eq!(cached(&pieces.cache.lock().entries), 2);
     // Both rows=1 (hot) and rows=3 (newly captured) now replay; rows=2 was evicted.
     step(1);
     step(3);
@@ -405,5 +405,5 @@ fn lru_zero_budget_stays_eager() {
             .unwrap();
     }
     assert_eq!(bodies.get(), 5);
-    assert_eq!(gpu.destroy_graph_count(), 0);
+    assert_eq!(cached(&pieces.cache.lock().entries), 0);
 }
