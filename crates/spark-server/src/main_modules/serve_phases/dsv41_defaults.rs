@@ -23,6 +23,8 @@ const COMMON: &[Lever] = &[
     ("ATLAS_GLM_PC_EVICT", "1"),
     ("ATLAS_GLM_PC_BRANCH", "1"),
     ("ATLAS_GLM_PC_BRANCH_MIN", "512"),
+    ("ATLAS_GLM_WARM_SKIP_CACHED", "1"),
+    ("ATLAS_GLM_WARM_CHUNK_RUN", "1"),
     ("ATLAS_MAX_BODY_BYTES", "268435456"),
     ("ATLAS_DECODE_SHARE_MAX_CHUNK", "10240"),
     ("ATLAS_DECODE_TIME_SHARE", "0.05"),
@@ -224,6 +226,8 @@ mod tests {
         assert_eq!(map["ATLAS_GLM_PC_EVICT"], "1");
         assert_eq!(map["ATLAS_GLM_PC_BRANCH"], "1");
         assert_eq!(map["ATLAS_GLM_PC_BRANCH_MIN"], "512");
+        assert_eq!(map["ATLAS_GLM_WARM_SKIP_CACHED"], "1");
+        assert_eq!(map["ATLAS_GLM_WARM_CHUNK_RUN"], "1");
         assert_eq!(map["ATLAS_MTP_SPEC_THINK"], "1");
         assert_eq!(map["ATLAS_STRICT_SPEC"], "1");
         assert_eq!(map["ATLAS_MAX_BODY_BYTES"], "268435456");

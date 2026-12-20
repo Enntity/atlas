@@ -539,13 +539,14 @@ pub fn start_chunked_prefill(
         tracing::error!("prefill_a_step: stream_wait_event(default_stream, prefill_event): {e:#}");
     }
 
-    // chunk_offset = chunk_len; DRY comes from the request (api.rs
-    // `sampling_presets.tools.dry_*`), 0.0 leaves it inert.
+    // chunk_offset = seq.seq_len (fast-skipped past Marconi cached chunks when
+    // EarlyReturn jumped ahead); DRY comes from the request (`sampling_presets.tools`).
+    let chunk_offset = seq.seq_len.max(chunk_len);
     let mut p = super::prefill_a_step_params::build_prefill_in_progress(
         prompt_tokens,
         req_session_hash,
         seq,
-        chunk_len,
+        chunk_offset,
         max_tokens,
         req_min_tokens,
         eos_tokens.to_vec(),

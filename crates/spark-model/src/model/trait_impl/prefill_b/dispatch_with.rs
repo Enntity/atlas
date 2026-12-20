@@ -256,9 +256,16 @@ impl TransformerModel {
                 // token→block branches + refcount leaks), and rep-penalty
                 // context — operated on the wrong sequence. Cached chunks
                 // must record their tokens like any other chunk.
+                let advance_end = self.prefill_fast_skip_end(
+                    seq,
+                    chunk_start + chunk_len,
+                    kv_write_start,
+                    total,
+                    bs,
+                );
                 seq.tokens
-                    .extend_from_slice(&tokens[chunk_start..chunk_start + chunk_len]);
-                seq.seq_len = chunk_start + chunk_len;
+                    .extend_from_slice(&tokens[chunk_start..advance_end]);
+                seq.seq_len = advance_end;
                 self.kv_window
                     .trim(seq, &mut kv_cache, self.gpu.as_ref(), stream)?;
                 seq.last_decode_ckpt_block = seq.tokens.len() / bs;

@@ -308,7 +308,7 @@ pub(super) fn run_standard_chunk_loop(
     };
     match chunk_res {
         Ok(logits) => {
-            p.chunk_offset += chunk_len;
+            p.chunk_offset = p.seq.seq_len.max(p.chunk_offset + chunk_len);
             tracing::info!(
                 "Prefill chunk {}/{} tokens",
                 p.chunk_offset,

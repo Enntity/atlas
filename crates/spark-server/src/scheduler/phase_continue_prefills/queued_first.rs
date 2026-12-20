@@ -87,7 +87,7 @@ pub(super) fn run(
             return true;
         }
     };
-    p.chunk_offset = chunk_len;
+    p.chunk_offset = p.seq.seq_len.max(chunk_len);
     if let Err(e) = model.record_event(prefill_event, prefill_stream) {
         tracing::warn!("Queued prefill record_event: {e:#}");
     }
@@ -116,7 +116,7 @@ pub(super) fn run(
             }
         }
     } else {
-        tracing::info!("Prefill chunk {chunk_len}/{total} tokens");
+        tracing::info!("Prefill chunk {}/{total} tokens", p.chunk_offset);
     }
     true
 }
