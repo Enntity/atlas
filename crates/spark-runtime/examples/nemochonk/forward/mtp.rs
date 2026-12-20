@@ -151,13 +151,23 @@ impl Engine<'_> {
             ],
             &[],
         )?;
-        // Draft-only hot vocabulary: 196K on step 0 (99.2% coverage, +6% acc),
+        // Draft-only hot vocabulary: 131K on step 0 (tunable via NANO_DRAFT_VOCAB0),
         // 65K on deeper steps to keep multi-step structured decoding fast.
+        let step0_vocab = std::env::var("NANO_DRAFT_VOCAB0")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| matches!(v, 32768 | 65536 | 131072 | 196608 | 262144))
+            .unwrap_or(131072);
+        let base_vocab = if default_vocab == 196608 {
+            step0_vocab
+        } else {
+            default_vocab
+        };
         let draft_vocab = std::env::var("NANO_DRAFT_VOCAB")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| matches!(v, 32768 | 65536 | 131072 | 196608 | 262144))
-            .unwrap_or(default_vocab);
+            .unwrap_or(base_vocab);
         self.score_draft(0, rows, draft_vocab)
     }
     pub fn verify_pair(&self, screen: bool, indexed: bool) -> Result<()> {

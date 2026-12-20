@@ -117,3 +117,70 @@ extern "C" __global__ void nano_grouped(const B *x,const unsigned char *w,const 
     if(down) grouped_mx<768,4096,true>(x,w,sc,meta,out);
     else grouped_mx<4096,768,false>(x,w,sc,meta,out);
 }
+// Strict Native prefill w2 reading in-place column-major w2_col [512, 4096, 384] and s2_col [512, 128, 768].
+// Bit-identical arithmetic to grouped_mx<768, 4096, true>. Grid: (6, max_tiles(m), 1), Block: (256, 1, 1).
+extern "C" __global__ void nano_grouped_down_col(
+    const B *x, const unsigned char *w_col, const unsigned char *s_col,
+    const int *meta, B *out
+) {
+    constexpr int N = 768, K = 4096;
+    const int tile = blockIdx.y;
+    if (tile >= meta[512]) return;
+    const int *desc = meta + 516 + tile * 3;
+    const int count = desc[2], expert = desc[0];
+    const int *permutation = meta + 516 + gridDim.y * 3 + desc[1];
+    const int tid = threadIdx.x, warp = tid >> 5, g = (tid / 4) % 8, c = tid % 4;
+    const int base = blockIdx.x * 128;
+    const int n = base + warp * 16;
+
+    __shared__ uint4 activation[256];
+    __shared__ __align__(8) unsigned char s_w[32][72];
+    __shared__ unsigned char s_sc[128];
+
+    const int slot = permutation[min(tid / 4, count - 1)];
+    const unsigned char *ew = w_col + (size_t)expert * (K * (N / 2)) + (base >> 1);
+    const unsigned char *es = s_col + (size_t)expert * ((K / 32) * N) + base;
+    float acc[8][4] = {};
+
+    #pragma unroll 1
+    for (int i = 0; i < K; i += 32) {
+        const uint4 data = *(const uint4*)(x + (size_t)slot * K + i + 8 * c);
+        const int kk = tid >> 3, c8 = tid & 7;
+        const uint2 wv = *reinterpret_cast<const uint2*>(ew + (size_t)(i + kk) * (N / 2) + c8 * 8);
+        __syncthreads();
+        activation[tid] = data;
+        *reinterpret_cast<uint2*>(&s_w[kk][c8 * 8]) = wv;
+        if (tid < 128) s_sc[tid] = es[(size_t)(i >> 5) * N + tid];
+        __syncthreads();
+        uint4 a[2];
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int ln = warp * 16 + g + h * 8;
+            const int p = ln >> 1, sh = (ln & 1) * 4;
+            unsigned raw = 0u;
+            #pragma unroll
+            for (int k8 = 0; k8 < 8; k8++) {
+                raw |= (((unsigned)s_w[8 * c + k8][p] >> sh) & 0xFu) << (4 * k8);
+            }
+            a[h] = mx8(raw, s_sc[ln]);
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            const uint4 v = activation[32 * j + 4 * g + c];
+            nano_mma(acc[j], a[0].x, a[1].x, a[0].y, a[1].y, v.x, v.y);
+            nano_mma(acc[j], a[0].z, a[1].z, a[0].w, a[1].w, v.z, v.w);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        #pragma unroll
+        for (int z = 0; z < 2; z++) {
+            const int col = j * 8 + c * 2 + z;
+            if (col < count) {
+                B *y = out + (size_t)permutation[col] * N + n + g;
+                y[0] = B(acc[j][z]);
+                y[8] = B(acc[j][2 + z]);
+            }
+        }
+    }
+}

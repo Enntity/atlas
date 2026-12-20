@@ -12,7 +12,7 @@ impl Engine<'_> {
             P::NULL
         };
         let mut hist = state.offset(STATE);
-        self.qkv(a, m, [3072, 9216, 4608])?;
+        let fused_gate = self.qkv(a, m, [3072, 9216, 4608])?;
         for (c, n, i) in [("q", 3072, 5), ("k", 9216, 6), ("v", 4608, 7)] {
             if self.seg_count > 0 {
                 let tmp = t(13).offset(
@@ -31,7 +31,7 @@ impl Engine<'_> {
                 self.op(
                     "nano_conv_varlen",
                     n / 256,
-                    self.seg_max_len,
+                    self.seg_max_len.div_ceil(32),
                     self.seg_count,
                     256,
                     &[
@@ -65,11 +65,11 @@ impl Engine<'_> {
                 self.op(
                     "nano_conv_rows",
                     n / 256,
-                    m,
+                    m.div_ceil(32),
                     1,
                     256,
                     &[t(i), w(&format!("{c}_conv1d.weight")), hist, tmp],
-                    &[n],
+                    &[n, m],
                 )?;
                 self.gpu.copy_d2d_async(
                     t(i).offset((m as usize - 3) * n as usize * 2),
@@ -133,13 +133,30 @@ impl Engine<'_> {
             }
             hist = hist.offset(n as usize * 6);
         }
-        for (k, n, i) in [("w_beta", 72, 8), ("w_decay", 24, 9), ("wo_gate", 1536, 10)] {
-            let key = format!("{a}.{k}.weight");
-            if i != 10
-                || !self.wide(m)
-                || (!self.w.fp8.contains_key(&key) && !self.w.nv4.contains_key(&key))
-            {
-                self.proj(&key, t(2), t(i), m, n, 3072)?;
+        if !self.wide(m) && self.accelerated {
+            profile::mark("bf16_proj")?;
+            KernelLaunch::new(self.gpu, self.gpu.kernel("nano", "nano_bf16_small_n_pair")?)
+                .grid([72 + 24, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(t(2))
+                .arg_u32(m)
+                .arg_u32(3072)
+                .arg_ptr(w("w_beta.weight"))
+                .arg_ptr(t(8))
+                .arg_u32(72)
+                .arg_ptr(w("w_decay.weight"))
+                .arg_ptr(t(9))
+                .arg_u32(24)
+                .launch(self.gpu.default_stream())?;
+            if !fused_gate {
+                self.proj(&format!("{a}.wo_gate.weight"), t(2), t(10), m, 1536, 3072)?;
+            }
+        } else {
+            for (k, n, i) in [("w_beta", 72, 8), ("w_decay", 24, 9), ("wo_gate", 1536, 10)] {
+                if i == 10 && fused_gate {
+                    continue;
+                }
+                self.proj(&format!("{a}.{k}.weight"), t(2), t(i), m, n, 3072)?;
             }
         }
         if self.seg_count > 0 || (self.wide(m) && self.accelerated) {

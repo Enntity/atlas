@@ -10,12 +10,20 @@ use std::{collections::HashMap, fs::File, path::Path};
 pub struct Weights {
     pub(self) ptrs: HashMap<String, P>,
     pub mx: HashMap<String, P>,
+    pub mx_col: HashMap<String, P>,
+    pub bf16_col: HashMap<String, P>,
     pub dense: HashMap<String, P>,
     pub nv4: HashMap<String, P>,
+    pub nv4_scale: HashMap<String, f32>,
+    pub nv4_tiled: HashMap<String, (P, P)>,
     pub w4a4_gdp: bool,
+    pub w4a4_gdp_min_layer: usize,
+    pub w4a4_ffn: u8,
+    pub w4a4_2term: u8,
     pub tiled: bool,
+    pub w2_col: bool,
     pub fp8: HashMap<String, (P, P)>,
-    pub(self) shapes: HashMap<String, (usize, usize)>,
+    pub(crate) shapes: HashMap<String, (usize, usize)>,
 }
 struct Slot {
     base: P,
@@ -285,10 +293,35 @@ impl Weights {
             weights: Weights {
                 ptrs: HashMap::new(),
                 mx: HashMap::new(),
+                mx_col: HashMap::new(),
+                bf16_col: HashMap::new(),
                 dense: HashMap::new(),
                 nv4: HashMap::new(),
+                nv4_scale: HashMap::new(),
+                nv4_tiled: HashMap::new(),
                 w4a4_gdp: options.nv4 && std::env::var("NANO_W4A4_GDP").as_deref() != Ok("0"),
+                w4a4_gdp_min_layer: std::env::var("NANO_W4A4_GDP_MIN_LAYER")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(10),
+                w4a4_ffn: if options.nv4 {
+                    std::env::var("NANO_NV4_W4A4_FFN")
+                        .ok()
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .unwrap_or(0)
+                } else {
+                    0
+                },
+                w4a4_2term: if options.nv4 {
+                    std::env::var("NANO_W4A4_2TERM")
+                        .ok()
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .unwrap_or(2)
+                } else {
+                    0
+                },
                 tiled: options.tiled || options.nv4,
+                w2_col: false,
                 fp8: HashMap::new(),
                 shapes: HashMap::new(),
             },
@@ -331,7 +364,18 @@ impl Weights {
         );
         let mut weights = l.weights;
         if options.nv4 {
-            // Hybrid Spark mode: 32 GDP layers use MSE-NVFP4; sensitive layers and draft-only MTP use official MXFP8.
+            // Hybrid Spark mode: 32 GDP layers (and NANO_NV4_EXT bitmask: 1=shared_experts,
+            // 2=all dense ffn.ffn, 4=routed_proj, 8=layers.2..3 ffn.ffn) plus draft-only MTP
+            // (when NANO_MTP_NV4 != 0) use MSE-NVFP4 + Frobenius norm compensation + tiled twins.
+            let nv4_ext: u8 = std::env::var("NANO_NV4_EXT")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0);
+            let shared_min_layer: usize = std::env::var("NANO_NV4_SHARED_MIN_LAYER")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let mtp_nv4 = draft && std::env::var("NANO_MTP_NV4").as_deref() != Ok("0");
             let mut mx_shapes = Vec::new();
             for (base, blocks_cnt) in scales {
                 let key = format!("{base}.weight");
@@ -339,8 +383,32 @@ impl Weights {
                     .ptrs
                     .remove(&format!("{base}.qscale_weight"))
                     .unwrap();
-                let count = pack_mx(gpu, &mut weights, key.clone(), s, blocks_cnt)?;
-                mx_shapes.push((key, count));
+                let is_mtp = key.starts_with("mtp_");
+                let layer_idx = key
+                    .strip_prefix("layers.")
+                    .and_then(|rest| rest.split('.').next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let use_nv4 = (is_mtp && mtp_nv4)
+                    || (key.starts_with("layers.")
+                        && (((nv4_ext & 1) != 0
+                            && key.contains(".shared_experts.")
+                            && layer_idx >= shared_min_layer)
+                            || ((nv4_ext & 2) != 0 && key.contains(".ffn.ffn."))
+                            || ((nv4_ext & 8) != 0
+                                && (key.starts_with("layers.2.ffn.ffn.")
+                                    || key.starts_with("layers.3.ffn.ffn.")))
+                            || ((nv4_ext & 16) != 0
+                                && (key.starts_with("layers.1.ffn.ffn.")
+                                    || key.starts_with("layers.2.ffn.ffn.")
+                                    || key.starts_with("layers.3.ffn.ffn.")))));
+                if use_nv4 {
+                    let (n, k) = weights.shapes[&key];
+                    quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
+                } else {
+                    let count = pack_mx(gpu, &mut weights, key.clone(), s, blocks_cnt)?;
+                    mx_shapes.push((key, count));
+                }
                 gpu.free(s)?;
             }
             for b in blocks {
@@ -354,16 +422,24 @@ impl Weights {
                     let f = b.ffn_key();
                     for (name, n, k) in ROUTED_PROJ {
                         let key = format!("layers.{f}.{name}.weight");
-                        quantize_mxfp8(gpu, &mut weights, key.clone(), n, k)?;
-                        mx_shapes.push((key, n * k));
+                        if (nv4_ext & 4) != 0 {
+                            quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
+                        } else {
+                            quantize_mxfp8(gpu, &mut weights, key.clone(), n, k)?;
+                            mx_shapes.push((key, n * k));
+                        }
                     }
                 }
             }
             if draft {
                 for (name, n, k) in ROUTED_PROJ {
                     let key = format!("mtp_layers.0.{name}.weight");
-                    quantize_mxfp8(gpu, &mut weights, key.clone(), n, k)?;
-                    mx_shapes.push((key, n * k));
+                    if mtp_nv4 {
+                        quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
+                    } else {
+                        quantize_mxfp8(gpu, &mut weights, key.clone(), n, k)?;
+                        mx_shapes.push((key, n * k));
+                    }
                 }
             }
             finalize_mx(gpu, &mut weights, &mx_shapes, true, true, false)?;
@@ -410,5 +486,116 @@ impl Weights {
             options.width > 8,
         )?;
         Ok(weights)
+    }
+
+    pub fn transpose_w2_inplace(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        blocks: &[Block],
+        draft: bool,
+    ) -> Result<()> {
+        if self.w2_col || std::env::var("NANO_SPARSE_W2").as_deref() == Ok("0") {
+            return Ok(());
+        }
+        const BATCH_E: usize = 16;
+        const W_E_BYTES: usize = 768 * 2048;
+        const S_E_BYTES: usize = 768 * 128;
+        let w_tmp = gpu.alloc(BATCH_E * W_E_BYTES)?;
+        let s_tmp = gpu.alloc(BATCH_E * S_E_BYTES)?;
+        let stream = gpu.default_stream();
+        let mut prefixes: Vec<String> = blocks
+            .iter()
+            .filter(|b| b.ffn == Some(b'E'))
+            .map(|b| format!("layers.{}", b.ffn_key()))
+            .collect();
+        if draft {
+            prefixes.push("mtp_layers.0".to_string());
+        }
+        for f in &prefixes {
+            let w_base = self.at(&format!("{f}.experts.w2.weight"));
+            let s_base = self.at(&format!("{f}.experts.w2.weight_scale"));
+            for chunk in (0..512).step_by(BATCH_E) {
+                let w_off = w_base.offset(chunk * W_E_BYTES);
+                let s_off = s_base.offset(chunk * S_E_BYTES);
+                launch(
+                    gpu,
+                    "nano",
+                    "nano_w2_transpose_w",
+                    [64, 6, BATCH_E as u32],
+                    256,
+                    &[w_off, w_tmp],
+                    &[],
+                )?;
+                gpu.copy_d2d_async(w_tmp, w_off, BATCH_E * W_E_BYTES, stream)?;
+                launch(
+                    gpu,
+                    "nano",
+                    "nano_w2_transpose_s",
+                    [4, 12, BATCH_E as u32],
+                    256,
+                    &[s_off, s_tmp],
+                    &[],
+                )?;
+                gpu.copy_d2d_async(s_tmp, s_off, BATCH_E * S_E_BYTES, stream)?;
+            }
+        }
+        gpu.synchronize(stream)?;
+        gpu.free(w_tmp)?;
+        gpu.free(s_tmp)?;
+        self.w2_col = true;
+        Ok(())
+    }
+
+    pub fn build_sparse_bf16_w2(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        blocks: &[Block],
+    ) -> Result<()> {
+        if std::env::var("NANO_SPARSE_FFN_W2").as_deref() != Ok("1") {
+            return Ok(());
+        }
+        if gpu.free_memory()? < (6usize << 30) {
+            return Ok(());
+        }
+        let mut built = false;
+        for b in blocks {
+            let (key, n, k) = match b.ffn {
+                Some(b'E') => (
+                    format!("layers.{}.shared_experts.w2.weight", b.ffn_key()),
+                    3072usize,
+                    4096usize,
+                ),
+                Some(b'-') => (
+                    format!("layers.{}.ffn.ffn.w2.weight", b.ffn_key()),
+                    3072usize,
+                    12288usize,
+                ),
+                _ => continue,
+            };
+            if self.nv4.contains_key(&key)
+                || self.mx.contains_key(&key)
+                || self.mx_col.contains_key(&key)
+                || self.bf16_col.contains_key(&key)
+            {
+                continue;
+            }
+            let src = self.at(&key);
+            let dst = gpu.alloc(n * k * 2)?;
+            launch(
+                gpu,
+                "nano",
+                "nano_bf16_transpose_col",
+                [(k / 32) as u32, (n / 32) as u32, 1],
+                256,
+                &[src, dst],
+                &[n as u32, k as u32],
+            )?;
+            self.bf16_col.insert(key, dst);
+            built = true;
+        }
+        if built {
+            gpu.synchronize(gpu.default_stream())?;
+        }
+        Ok(())
     }
 }

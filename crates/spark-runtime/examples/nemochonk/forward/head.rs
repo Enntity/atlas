@@ -82,7 +82,8 @@ impl Engine<'_> {
             self.slot(23),
         );
         ensure!(!self.codes.is_null(), "draft Q2 screening unavailable");
-        self.run_q2_screen(x, w, out, refined, max, count, ids, rows, scan)?;
+        let top64 = std::env::var("NANO_DRAFT_TOP64").as_deref() != Ok("0");
+        self.run_q2_screen(x, w, out, refined, max, count, ids, rows, scan, top64)?;
         self.op(
             "nano_best_batch",
             rows,
@@ -105,6 +106,7 @@ impl Engine<'_> {
         ids: P,
         rows: u32,
         scan: u32,
+        draft: bool,
     ) -> Result<()> {
         launch(
             self.gpu,
@@ -140,24 +142,45 @@ impl Engine<'_> {
                 &[batch, scan, 3072, VOCAB],
             )?;
         }
-        launch(
-            self.gpu,
-            Q2,
-            "lm_head_q2_filter",
-            [scan / 2048, rows, 1],
-            256,
-            &[out, max, count, ids],
-            &[scan, VOCAB],
-        )?;
-        self.op(
-            "nano_refine",
-            512,
-            rows,
-            1,
-            256,
-            &[x, w, refined, count, ids],
-            &[],
-        )
+        if draft {
+            launch(
+                self.gpu,
+                Q2,
+                "lm_head_q2_top64_draft",
+                [16, rows, 1],
+                256,
+                &[out, count, ids],
+                &[scan, VOCAB],
+            )?;
+            self.op(
+                "nano_refine",
+                16,
+                rows,
+                1,
+                256,
+                &[x, w, refined, count, ids],
+                &[],
+            )
+        } else {
+            launch(
+                self.gpu,
+                Q2,
+                "lm_head_q2_filter",
+                [scan / 2048, rows, 1],
+                256,
+                &[out, max, count, ids],
+                &[scan, VOCAB],
+            )?;
+            self.op(
+                "nano_refine",
+                512,
+                rows,
+                1,
+                256,
+                &[x, w, refined, count, ids],
+                &[],
+            )
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn run_cert_screen(
@@ -267,7 +290,7 @@ impl Engine<'_> {
             self.run_cert_screen(x, w, out, refined, max, count, ids, rows)?;
         } else if screen {
             ensure!(!self.codes.is_null(), "screening disabled at load");
-            self.run_q2_screen(x, w, out, refined, max, count, ids, rows, scan)?;
+            self.run_q2_screen(x, w, out, refined, max, count, ids, rows, scan, false)?;
         } else if rows == 2 {
             self.op("nano_head_pair", VOCAB / 4, 1, 1, 256, &[x, w, out], &[])?;
         } else if rows > 2 {

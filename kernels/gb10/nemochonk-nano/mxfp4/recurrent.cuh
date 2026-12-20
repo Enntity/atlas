@@ -3,17 +3,23 @@
 // Read the prior three raw values, write into a separate activation buffer,
 // then commit the final history with an ordered device copy.
 #pragma once
-extern "C" __global__ void nano_conv_rows(const B *x,const B *w,const B *hist,B *y,int dim){
-    int i=blockIdx.x*256+threadIdx.x,r=blockIdx.y;
-    B a=x[r*dim+i];
-    B u=r>=3?x[(r-3)*dim+i]:hist[r*dim+i];
-    B v=r>=2?x[(r-2)*dim+i]:hist[(r+1)*dim+i];
-    B z=r>=1?x[(r-1)*dim+i]:hist[(r+2)*dim+i];
-    float s=float(u)*float(w[4*i])+float(v)*float(w[4*i+1])
-           +float(z)*float(w[4*i+2])+float(a)*float(w[4*i+3]);
-    y[r*dim+i]=B(s*sig(s));
+extern "C" __global__ void nano_conv_rows(const B *__restrict__ x,const B *__restrict__ w,const B *__restrict__ hist,B *__restrict__ y,int dim,int rows){
+    const int i=blockIdx.x*256+threadIdx.x;
+    const int r0=blockIdx.y*32;
+    if(r0>=rows) return;
+    const int r1=min(r0+32,rows);
+    const float w0=float(w[4*i]),w1=float(w[4*i+1]),w2=float(w[4*i+2]),w3=float(w[4*i+3]);
+    B u=r0>=3?x[(size_t)(r0-3)*dim+i]:hist[r0*dim+i];
+    B v=r0>=2?x[(size_t)(r0-2)*dim+i]:hist[(r0+1)*dim+i];
+    B z=r0>=1?x[(size_t)(r0-1)*dim+i]:hist[(r0+2)*dim+i];
+    for(int r=r0;r<r1;++r){
+        const B a=x[(size_t)r*dim+i];
+        const float s=float(u)*w0+float(v)*w1+float(z)*w2+float(a)*w3;
+        y[(size_t)r*dim+i]=B(s*sig(s));
+        u=v; v=z; z=a;
+    }
 }
-// Packed multi-request 4-tap conv1d. Grid: (dim/256, max_len, batch), Block: 256.
+// Packed multi-request 4-tap conv1d (32-row register-tiled). Grid: (dim/256, ceil(max_len/32), batch), Block: 256.
 // segs[4*b + {0,1,2,3}] = {slot, tok0, len, parity}.
 extern "C" __global__ void nano_conv_varlen(
     const B *__restrict__ x, const B *__restrict__ w,
@@ -22,18 +28,22 @@ extern "C" __global__ void nano_conv_varlen(
 ) {
     const int b = blockIdx.z;
     const int slot = segs[4 * b], tok0 = segs[4 * b + 1], len = segs[4 * b + 2], parity = segs[4 * b + 3];
-    const int r = blockIdx.y;
-    if (r >= len) return;
+    const int r0 = blockIdx.y * 32;
+    if (r0 >= len) return;
+    const int r1 = min(r0 + 32, len);
     const int i = blockIdx.x * 256 + threadIdx.x;
     const B *hist = (parity ? saved_base : hist_base) + (size_t)slot * (NANO_REC / 2);
     const B *xs = x + (size_t)tok0 * dim;
-    const B a = xs[(size_t)r * dim + i];
-    const B u = r >= 3 ? xs[(size_t)(r - 3) * dim + i] : hist[r * dim + i];
-    const B v = r >= 2 ? xs[(size_t)(r - 2) * dim + i] : hist[(r + 1) * dim + i];
-    const B z = r >= 1 ? xs[(size_t)(r - 1) * dim + i] : hist[(r + 2) * dim + i];
-    const float s = float(u) * float(w[4 * i]) + float(v) * float(w[4 * i + 1])
-                  + float(z) * float(w[4 * i + 2]) + float(a) * float(w[4 * i + 3]);
-    y[(size_t)(tok0 + r) * dim + i] = B(s * sig(s));
+    const float w0 = float(w[4 * i]), w1 = float(w[4 * i + 1]), w2 = float(w[4 * i + 2]), w3 = float(w[4 * i + 3]);
+    B u = r0 >= 3 ? xs[(size_t)(r0 - 3) * dim + i] : hist[r0 * dim + i];
+    B v = r0 >= 2 ? xs[(size_t)(r0 - 2) * dim + i] : hist[(r0 + 1) * dim + i];
+    B z = r0 >= 1 ? xs[(size_t)(r0 - 1) * dim + i] : hist[(r0 + 2) * dim + i];
+    for (int r = r0; r < r1; ++r) {
+        const B a = xs[(size_t)r * dim + i];
+        const float s = float(u) * w0 + float(v) * w1 + float(z) * w2 + float(a) * w3;
+        y[(size_t)(tok0 + r) * dim + i] = B(s * sig(s));
+        u = v; v = z; z = a;
+    }
 }
 // Race-free conv1d history commit for packed multi-request batches (handles len >= 1).
 // Grid: (dim/256, batch, 1), Block: 256.

@@ -101,6 +101,7 @@ extern "C" __global__ void nano_quant_nvfp4_mse(
     const __nv_bfloat16* __restrict__ input,
     unsigned char* __restrict__ packed_out,
     unsigned char* __restrict__ scale_out,
+    float* __restrict__ norm_ss,
     float scale2,
     unsigned int N,
     unsigned int K
@@ -111,12 +112,14 @@ extern "C" __global__ void nano_quant_nvfp4_mse(
     unsigned char* row_packed = packed_out + (size_t)row * (K / 2);
     unsigned char* row_scale = scale_out + (size_t)row * (K / 16);
     const float inv_scale2 = scale2 > 0.f ? 1.f / scale2 : 0.f;
+    float orig_ss = 0.f, quant_ss = 0.f;
     for (unsigned g = threadIdx.x; g < K / 16; g += blockDim.x) {
         float vals[16], amax = 0.f;
         #pragma unroll
         for (int j = 0; j < 16; ++j) {
             vals[j] = __bfloat162float(row_in[g * 16 + j]);
             amax = fmaxf(amax, fabsf(vals[j]));
+            orig_ss += vals[j] * vals[j];
         }
         if (amax == 0.f) {
             row_scale[g] = 0;
@@ -131,7 +134,7 @@ extern "C" __global__ void nano_quant_nvfp4_mse(
         #pragma unroll
         for (int d = 0; d <= 6; ++d) {
             const int cand = base_b - d;
-            if (cand <= 0) break;
+            if (cand <= 0 || cand >= 0x7e) continue;
             const unsigned char cb = (unsigned char)cand;
             const float eff = (float)(*reinterpret_cast<const __nv_fp8_e4m3*>(&cb)) * scale2;
             const float inv = 1.f / eff;
@@ -152,8 +155,23 @@ extern "C" __global__ void nano_quant_nvfp4_mse(
         const float inv = 1.f / eff;
         #pragma unroll
         for (int j = 0; j < 16; j += 2) {
-            row_packed[g * 8 + j / 2] = __nv_cvt_float2_to_fp4x2(
+            const unsigned char p = __nv_cvt_float2_to_fp4x2(
                 make_float2(vals[j] * inv, vals[j + 1] * inv), __NV_E2M1, cudaRoundNearest);
+            row_packed[g * 8 + j / 2] = p;
+            const float q0 = nano_w4a8::e2m1_val(p & 0xFu) * eff;
+            const float q1 = nano_w4a8::e2m1_val(p >> 4) * eff;
+            quant_ss += q0 * q0 + q1 * q1;
+        }
+    }
+    if (norm_ss) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            orig_ss += __shfl_down_sync(0xffffffffu, orig_ss, off);
+            quant_ss += __shfl_down_sync(0xffffffffu, quant_ss, off);
+        }
+        if ((threadIdx.x & 31) == 0) {
+            atomicAdd(&norm_ss[0], orig_ss);
+            atomicAdd(&norm_ss[1], quant_ss);
         }
     }
 }
@@ -286,6 +304,231 @@ extern "C" __global__ void __launch_bounds__(256) nano_relu_mxfp8_quant_lt(
     }
 }
 
+namespace nano_w4a8 {
+
+// Direct cuBLASLt-tiled NVFP4 activation quantizer (1-term or 2-term residual split X = X0 + X1),
+// with optional fused squared-ReLU. Writes E4M3 block scales directly in cuBLASLt's 128x4 tiled
+// layout (zeroing padded rows [M, M_pad)), eliminating the separate mxfp8_lt_scale_tile launch.
+// Grid: (ceil(M_pad * (K / 16) / 256), 1, 1), Block: (256, 1, 1). Requires K % 64 == 0.
+template <bool RELU, bool TWO_TERM>
+__device__ __forceinline__ void quant_nvfp4_lt_body(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* __restrict__ out0,
+    unsigned char* __restrict__ sf0_lt,
+    unsigned char* __restrict__ out1,
+    unsigned char* __restrict__ sf1_lt,
+    float g0,
+    float g1,
+    unsigned int M,
+    unsigned int K
+) {
+    const unsigned int inner = K >> 4;
+    const unsigned int m_pad = (M + 127u) & ~127u;
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)m_pad * inner) return;
+    const unsigned int r = (unsigned int)(i / inner);
+    const unsigned int blk = (unsigned int)(i % inner);
+    const unsigned long long sf_off = mx_sf_offset(r, blk, inner);
+    if (r >= M) {
+        sf0_lt[sf_off] = 0u;
+        if constexpr (TWO_TERM) sf1_lt[sf_off] = 0u;
+        return;
+    }
+
+    const uint4* src = reinterpret_cast<const uint4*>(x + (size_t)r * K + (size_t)blk * 16u);
+    const uint4 w0 = src[0], w1 = src[1];
+    const unsigned int w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+    float v[16];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float a = __uint_as_float(w[k] << 16);
+        float b = __uint_as_float(w[k] & 0xFFFF0000u);
+        if constexpr (RELU) {
+            const float za = 16.f * tanhf(fmaxf(a, 0.f) * (1.f / 16.f));
+            const float zb = 16.f * tanhf(fmaxf(b, 0.f) * (1.f / 16.f));
+            a = __bfloat162float(__float2bfloat16_rn(za * za));
+            b = __bfloat162float(__float2bfloat16_rn(zb * zb));
+        }
+        v[2 * k] = a;
+        v[2 * k + 1] = b;
+        amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(b)));
+    }
+
+    if (amax == 0.0f) {
+        reinterpret_cast<uint2*>(out0)[i] = make_uint2(0u, 0u);
+        sf0_lt[sf_off] = 0u;
+        if constexpr (TWO_TERM) {
+            reinterpret_cast<uint2*>(out1)[i] = make_uint2(0u, 0u);
+            sf1_lt[sf_off] = 0u;
+        }
+        return;
+    }
+
+    const float raw0 = fminf(amax * (g0 / 6.0f), 448.0f);
+    const unsigned char sb0 = (unsigned char)__nv_cvt_float_to_fp8(raw0, __NV_SATFINITE, __NV_E4M3);
+    const float dec0 = (float)(*reinterpret_cast<const __nv_fp8_e4m3*>(&sb0));
+    const float vs0 = dec0 / g0;
+    unsigned char p0[8];
+    if (sb0 == 0u) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) p0[k] = 0u;
+    } else {
+        const float inv0 = 1.0f / vs0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            p0[k] = __nv_cvt_float2_to_fp4x2(
+                make_float2(v[2 * k] * inv0, v[2 * k + 1] * inv0), __NV_E2M1, cudaRoundNearest);
+        }
+    }
+    const unsigned int lo0 = (unsigned int)p0[0] | ((unsigned int)p0[1] << 8)
+                           | ((unsigned int)p0[2] << 16) | ((unsigned int)p0[3] << 24);
+    const unsigned int hi0 = (unsigned int)p0[4] | ((unsigned int)p0[5] << 8)
+                           | ((unsigned int)p0[6] << 16) | ((unsigned int)p0[7] << 24);
+    reinterpret_cast<uint2*>(out0)[i] = make_uint2(lo0, hi0);
+    sf0_lt[sf_off] = sb0;
+
+    if constexpr (TWO_TERM) {
+        float res[16];
+        float amax1 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float q0a = e2m1_val(p0[k] & 0xFu) * vs0;
+            const float q0b = e2m1_val(p0[k] >> 4) * vs0;
+            res[2 * k] = v[2 * k] - q0a;
+            res[2 * k + 1] = v[2 * k + 1] - q0b;
+            amax1 = fmaxf(amax1, fmaxf(fabsf(res[2 * k]), fabsf(res[2 * k + 1])));
+        }
+        const float raw1 = fminf(amax1 * (g1 / 6.0f), 448.0f);
+        const unsigned char sb1 = (unsigned char)__nv_cvt_float_to_fp8(raw1, __NV_SATFINITE, __NV_E4M3);
+        const float dec1 = (float)(*reinterpret_cast<const __nv_fp8_e4m3*>(&sb1));
+        const float vs1 = dec1 / g1;
+        unsigned char p1[8];
+        if (sb1 == 0u) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) p1[k] = 0u;
+        } else {
+            const float inv1 = 1.0f / vs1;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                p1[k] = __nv_cvt_float2_to_fp4x2(
+                    make_float2(res[2 * k] * inv1, res[2 * k + 1] * inv1), __NV_E2M1, cudaRoundNearest);
+            }
+        }
+        const unsigned int lo1 = (unsigned int)p1[0] | ((unsigned int)p1[1] << 8)
+                               | ((unsigned int)p1[2] << 16) | ((unsigned int)p1[3] << 24);
+        const unsigned int hi1 = (unsigned int)p1[4] | ((unsigned int)p1[5] << 8)
+                               | ((unsigned int)p1[6] << 16) | ((unsigned int)p1[7] << 24);
+        reinterpret_cast<uint2*>(out1)[i] = make_uint2(lo1, hi1);
+        sf1_lt[sf_off] = sb1;
+    }
+}
+
+} // namespace nano_w4a8
+
+extern "C" __global__ void __launch_bounds__(256) nano_quant_nvfp4_lt(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* __restrict__ out0,
+    unsigned char* __restrict__ sf0_lt,
+    float g0,
+    unsigned int M,
+    unsigned int K
+) {
+    nano_w4a8::quant_nvfp4_lt_body<false, false>(x, out0, sf0_lt, nullptr, nullptr, g0, 1.0f, M, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nano_relu_quant_nvfp4_lt(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* __restrict__ out0,
+    unsigned char* __restrict__ sf0_lt,
+    float g0,
+    unsigned int M,
+    unsigned int K
+) {
+    nano_w4a8::quant_nvfp4_lt_body<true, false>(x, out0, sf0_lt, nullptr, nullptr, g0, 1.0f, M, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nano_quant_nvfp4_2term(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* __restrict__ out0,
+    unsigned char* __restrict__ sf0_lt,
+    unsigned char* __restrict__ out1,
+    unsigned char* __restrict__ sf1_lt,
+    float g0,
+    float g1,
+    unsigned int M,
+    unsigned int K
+) {
+    nano_w4a8::quant_nvfp4_lt_body<false, true>(x, out0, sf0_lt, out1, sf1_lt, g0, g1, M, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256) nano_relu_quant_nvfp4_2term(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* __restrict__ out0,
+    unsigned char* __restrict__ sf0_lt,
+    unsigned char* __restrict__ out1,
+    unsigned char* __restrict__ sf1_lt,
+    float g0,
+    float g1,
+    unsigned int M,
+    unsigned int K
+) {
+    nano_w4a8::quant_nvfp4_lt_body<true, true>(x, out0, sf0_lt, out1, sf1_lt, g0, g1, M, K);
+}
+
+// Fast hardware-CVT row-major NVFP4 activation quantizer [M, K] -> [M, K/2] + [M, K/16] E4M3.
+// Grid: (ceil(M * (K / 16) / 256), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256) nano_quant_nvfp4_rowmajor(
+    const __nv_bfloat16* __restrict__ x,
+    unsigned char* __restrict__ out,
+    unsigned char* __restrict__ sf,
+    float g0,
+    unsigned int M,
+    unsigned int K
+) {
+    const unsigned int inner = K >> 4;
+    const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)M * inner) return;
+    const uint4* src = reinterpret_cast<const uint4*>(x) + 2u * i;
+    const uint4 w0 = src[0], w1 = src[1];
+    const unsigned int w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+    float v[16];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        v[2 * k] = __uint_as_float(w[k] << 16);
+        v[2 * k + 1] = __uint_as_float(w[k] & 0xFFFF0000u);
+        amax = fmaxf(amax, fmaxf(fabsf(v[2 * k]), fabsf(v[2 * k + 1])));
+    }
+    if (amax == 0.0f) {
+        reinterpret_cast<uint2*>(out)[i] = make_uint2(0u, 0u);
+        sf[i] = 0u;
+        return;
+    }
+    const float raw = fminf(amax * (g0 / 6.0f), 448.0f);
+    const unsigned char sb = (unsigned char)__nv_cvt_float_to_fp8(raw, __NV_SATFINITE, __NV_E4M3);
+    const float dec = (float)(*reinterpret_cast<const __nv_fp8_e4m3*>(&sb));
+    const float vs = dec / g0;
+    unsigned char p[8];
+    if (sb == 0u) {
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) p[k] = 0u;
+    } else {
+        const float inv = 1.0f / vs;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            p[k] = __nv_cvt_float2_to_fp4x2(
+                make_float2(v[2 * k] * inv, v[2 * k + 1] * inv), __NV_E2M1, cudaRoundNearest);
+        }
+    }
+    const unsigned int lo = (unsigned int)p[0] | ((unsigned int)p[1] << 8)
+                          | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+    const unsigned int hi = (unsigned int)p[4] | ((unsigned int)p[5] << 8)
+                          | ((unsigned int)p[6] << 16) | ((unsigned int)p[7] << 24);
+    reinterpret_cast<uint2*>(out)[i] = make_uint2(lo, hi);
+    sf[i] = sb;
+}
+
 // SM121 native W4A8 grouped MXFP4 routed expert GEMM (op = 1: w1 + sq-ReLU -> MXFP8
 // into contiguous sorted rows; op = 2: w2 from contiguous sorted rows -> scattered BF16).
 // 256 threads (2 blocks/SM = 16 warps/SM), 3-deep 16-byte cp.async.cg ring on swizzled
@@ -333,7 +576,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_w4a8_tile(
     const unsigned int kh = K >> 1;         // K / 2
 
     if (tid < 128u) {
-        sm.tok[tid] = (tid < count) ? ((op == 1u) ? (order[tid] / 10) : (int)(start + tid)) : 0;
+        sm.tok[tid] = (tid < count) ? ((op != 2u) ? (order[tid] / 10) : (int)(start + tid)) : 0;
     }
     __syncthreads();
 
@@ -435,8 +678,64 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_w4a8_tile(
     }
     asm volatile("cp.async.wait_group 0;\n" ::);
 
-    if (op == 1u) {
+    if (op == 1u || op == 3u) {
         __syncthreads();
+        if (op == 3u) {
+            // Fused sq-ReLU -> contiguous sorted NVFP4 [m*10, N/2] + E4M3 [m*10, N/16] (g=8.0).
+            unsigned char* ep_p = &sm.a[0][0][0];   // 128 x 64 B = 8,192 B
+            unsigned char* ep_s = &sm.as[0][0][0];  // 128 x  8 B = 1,024 B (fits in sm.as[2][128][4])
+            #pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                if ((unsigned int)mt < sets) {
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const unsigned int lr = wm * 64u + mt * 16u + q + 8u * h;
+                        #pragma unroll
+                        for (int gh = 0; gh < 2; ++gh) {
+                            float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+                            float amax = 0.f;
+                            if (lr < count) {
+                                v0 = sq_relu_bf16(acc[mt][2 * gh][2 * h]);
+                                v1 = sq_relu_bf16(acc[mt][2 * gh][2 * h + 1]);
+                                v2 = sq_relu_bf16(acc[mt][2 * gh + 1][2 * h]);
+                                v3 = sq_relu_bf16(acc[mt][2 * gh + 1][2 * h + 1]);
+                                amax = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+                            }
+                            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                            const float raw = fminf(amax * (8.0f / 6.0f), 448.0f);
+                            const unsigned char sb = (unsigned char)__nv_cvt_float_to_fp8(raw, __NV_SATFINITE, __NV_E4M3);
+                            const float dec = (float)(*reinterpret_cast<const __nv_fp8_e4m3*>(&sb));
+                            const float inv = (sb == 0u) ? 0.0f : (8.0f / dec);
+                            if (lr < count) {
+                                const unsigned char p0 = (sb == 0u) ? 0u : __nv_cvt_float2_to_fp4x2(
+                                    make_float2(v0 * inv, v1 * inv), __NV_E2M1, cudaRoundNearest);
+                                const unsigned char p1 = (sb == 0u) ? 0u : __nv_cvt_float2_to_fp4x2(
+                                    make_float2(v2 * inv, v3 * inv), __NV_E2M1, cudaRoundNearest);
+                                const unsigned int grp_l = 2u * wn + (unsigned int)gh;
+                                ep_p[lr * 64u + grp_l * 8u + c] = p0;
+                                ep_p[lr * 64u + grp_l * 8u + 4u + c] = p1;
+                                if (c == 0u) ep_s[lr * 8u + grp_l] = sb;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            unsigned char* out_sf = out_buf + (size_t)m * 10u * (N >> 1);
+            const unsigned int total_u4 = count * 4u;
+            for (unsigned int idx = tid; idx < total_u4; idx += 256u) {
+                const unsigned int lr = idx >> 2;
+                const unsigned int c16 = (idx & 3u) * 16u;
+                *reinterpret_cast<uint4*>(out_buf + (size_t)(start + lr) * (N >> 1) + (base >> 1) + c16) =
+                    *reinterpret_cast<const uint4*>(ep_p + lr * 64u + c16);
+            }
+            if (tid < count) {
+                *reinterpret_cast<uint2*>(out_sf + (size_t)(start + tid) * (N >> 4) + (base >> 4)) =
+                    *reinterpret_cast<const uint2*>(ep_s + tid * 8u);
+            }
+            return;
+        }
         unsigned char* ep = &sm.a[0][0][0];
         unsigned char* out_sf = out_buf + (size_t)m * 10u * N;
         const unsigned int sf_stride = N >> 5;
@@ -641,6 +940,178 @@ extern "C" __global__ void __launch_bounds__(128, 2) nano_w4a8_down(
         }
         __syncthreads();
     }
+
+    if (sets == 0u) return;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const unsigned int r0 = group * 64u + p * 16u + g, r1 = r0 + 8u;
+        const unsigned int out0 = (r0 < count) ? (unsigned int)order[r0] : 0u;
+        const unsigned int out1 = (r1 < count) ? (unsigned int)order[r1] : 0u;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const unsigned int col = base + half * 64u + c * 8u + 2u * t;
+            if (r0 < count)
+                *reinterpret_cast<__nv_bfloat162*>(y + (size_t)out0 * N + col) =
+                    __floats2bfloat162_rn(acc[p][c][0], acc[p][c][1]);
+            if (r1 < count)
+                *reinterpret_cast<__nv_bfloat162*>(y + (size_t)out1 * N + col) =
+                    __floats2bfloat162_rn(acc[p][c][2], acc[p][c][3]);
+        }
+    }
+}
+
+// Column-major W4A8 down projection reading in-place transposed w2_col [512, K, N/2]
+// and s2_col [512, K/32, N]. 2-K-step (64 K) ping-pong cp.async.cg pipeline with 4x LDS.U32
+// in-SMEM nibble transpose into ldmatrix.m8n16.x2.b4x16_p64 (matching/beating row-major down).
+// Grid: (N / 128, max_tiles(m), 1), Block: (128, 1, 1). Static SMEM = 34,816 B (2 blocks/SM).
+extern "C" __global__ void __launch_bounds__(128, 2) nano_w4a8_down_col(
+    const unsigned char* __restrict__ x_codes,
+    const unsigned char* __restrict__ x_sf,
+    const unsigned char* __restrict__ w_col,
+    const unsigned char* __restrict__ s_col,
+    const int* __restrict__ meta,
+    __nv_bfloat16* __restrict__ y,
+    unsigned int N,
+    unsigned int K
+) {
+    using namespace nano_w4a8;
+    struct DownColSmem {
+        unsigned char a[2][2][128][32]; // 16,384 B (ping-pong x 2 K-steps)
+        unsigned char w[2][2][32][64];  //  8,192 B (ping-pong x 2 K-steps, swizzled)
+        unsigned char w_mat[2][128][32];//  8,192 B (ld_weights_e2m1 layout: bytes 0..7 & 16..23)
+        unsigned char as[2][128][4];    //  1,024 B (4 K-steps per scale buffer)
+        unsigned char ws[2][4][128];    //  1,024 B (4 K-steps per scale buffer)
+    };
+    static_assert(sizeof(DownColSmem) == 34816u, "fits 48 KB static SMEM for 2 blocks/SM");
+
+    const unsigned int tile = blockIdx.y;
+    if (tile >= (unsigned int)meta[512]) return;
+    const int* desc = meta + 516 + tile * 3;
+    const unsigned int expert = (unsigned int)desc[0];
+    const unsigned int start = (unsigned int)desc[1];
+    const unsigned int count = (unsigned int)desc[2];
+    const int* order = meta + 516 + 3 * gridDim.y + start;
+
+    __shared__ __align__(16) DownColSmem sm;
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned int g = lane >> 2, t = lane & 3u, half = warp & 1u, group = warp >> 1;
+    const unsigned int base = blockIdx.x * 128u;
+    const unsigned int steps = K >> 5;
+    const unsigned int pairs = steps >> 1; // 64 pairs of 2 K-steps (64 K)
+    const unsigned int nh = N >> 1;
+
+    const unsigned char* ew = w_col + (size_t)expert * K * nh + (base >> 1);
+    const unsigned char* es = s_col + (size_t)expert * steps * N + base;
+
+    auto issue_pair = [&](unsigned int u) {
+        const unsigned int buf = u & 1u;
+        const unsigned int s0 = u << 1;
+        const unsigned int kk = tid >> 2, c16 = tid & 3u;
+        const unsigned int swz = (c16 ^ ((kk >> 2) & 3u)) * 16u;
+        const unsigned int ac = tid & 1u, r0 = tid >> 1, r1 = r0 + 64u;
+        const bool v0 = r0 < count, v1 = r1 < count;
+        #pragma unroll
+        for (unsigned int k2 = 0u; k2 < 2u; ++k2) {
+            const unsigned int s = s0 + k2;
+            cp16_cg((unsigned int)__cvta_generic_to_shared(&sm.w[buf][k2][kk][swz]),
+                    ew + (size_t)(s * 32u + kk) * nh + c16 * 16u, true);
+            cp16_ca((unsigned int)__cvta_generic_to_shared(&sm.a[buf][k2][r0][ac * 16u]),
+                    x_codes + (size_t)(start + (v0 ? r0 : 0u)) * K + s * 32u + ac * 16u, v0);
+            cp16_ca((unsigned int)__cvta_generic_to_shared(&sm.a[buf][k2][r1][ac * 16u]),
+                    x_codes + (size_t)(start + (v1 ? r1 : 0u)) * K + s * 32u + ac * 16u, v1);
+        }
+        if ((u & 1u) == 0u) {
+            const unsigned int sb = (u >> 1) & 1u;
+            cp4_ca((unsigned int)__cvta_generic_to_shared(&sm.as[sb][tid][0]),
+                   x_sf + (size_t)(start + (tid < count ? tid : 0u)) * steps + s0, tid < count);
+            if (tid < 32u) {
+                const unsigned int k4 = tid >> 3, n16 = tid & 7u;
+                cp16_ca((unsigned int)__cvta_generic_to_shared(&sm.ws[sb][k4][n16 * 16u]),
+                        es + (size_t)(s0 + k4) * N + n16 * 16u, (s0 + k4) < steps);
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    const unsigned int here = (count > group * 64u) ? (count - group * 64u) : 0u;
+    const unsigned int sets = min((here + 15u) >> 4, 4u);
+    const unsigned int n_blk = tid >> 3, k_blk = tid & 7u;
+    const unsigned int n0 = n_blk * 8u, kk0 = k_blk * 4u;
+    const unsigned int col_swz = (((n_blk >> 2) ^ (k_blk & 3u)) << 4) | ((n_blk & 3u) << 2);
+    const unsigned int dest_off = (k_blk < 4u) ? (2u * k_blk) : (16u + 2u * (k_blk - 4u));
+    const unsigned int a_rl0 = group * 64u + (lane & 7u) + 8u * ((lane >> 3) & 1u);
+    const unsigned int a_c16 = 16u * (lane >> 4);
+    const unsigned int w_lr0 = half * 64u + (lane & 7u);
+    const unsigned int w_c16 = 16u * ((lane >> 3) & 1u);
+
+    float acc[4][8][4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p)
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) acc[p][c][0] = acc[p][c][1] = acc[p][c][2] = acc[p][c][3] = 0.f;
+
+    issue_pair(0u);
+    for (unsigned int u = 0u; u < pairs; ++u) {
+        if (u + 1u < pairs) issue_pair(u + 1u);
+        else asm volatile("cp.async.commit_group;\n" ::);
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+
+        const unsigned int buf = u & 1u;
+        // 128-thread bank-conflict-free 4x LDS.U32 nibble transpose for both K-steps -> sm.w_mat.
+        #pragma unroll
+        for (unsigned int k2 = 0u; k2 < 2u; ++k2) {
+            const unsigned int r0 = *reinterpret_cast<const unsigned int*>(&sm.w[buf][k2][kk0 + 0u][col_swz]);
+            const unsigned int r1 = *reinterpret_cast<const unsigned int*>(&sm.w[buf][k2][kk0 + 1u][col_swz]);
+            const unsigned int r2 = *reinterpret_cast<const unsigned int*>(&sm.w[buf][k2][kk0 + 2u][col_swz]);
+            const unsigned int r3 = *reinterpret_cast<const unsigned int*>(&sm.w[buf][k2][kk0 + 3u][col_swz]);
+            #pragma unroll
+            for (unsigned int b = 0u; b < 4u; ++b) {
+                const unsigned int b0 = (r0 >> (8u * b)) & 0xFFu;
+                const unsigned int b1 = (r1 >> (8u * b)) & 0xFFu;
+                const unsigned int b2 = (r2 >> (8u * b)) & 0xFFu;
+                const unsigned int b3 = (r3 >> (8u * b)) & 0xFFu;
+                const unsigned short ev = (unsigned short)((b0 & 0xFu) | ((b1 & 0xFu) << 4) | ((b2 & 0xFu) << 8) | ((b3 & 0xFu) << 12));
+                const unsigned short od = (unsigned short)((b0 >> 4) | ((b1 >> 4) << 4) | ((b2 >> 4) << 8) | ((b3 >> 4) << 12));
+                *reinterpret_cast<unsigned short*>(&sm.w_mat[k2][n0 + 2u * b][dest_off]) = ev;
+                *reinterpret_cast<unsigned short*>(&sm.w_mat[k2][n0 + 2u * b + 1u][dest_off]) = od;
+            }
+        }
+        __syncthreads();
+
+        if (sets > 0u) {
+            const unsigned int sb = (u >> 1) & 1u;
+            const unsigned int k4_base = (u & 1u) << 1;
+            #pragma unroll
+            for (unsigned int k2 = 0u; k2 < 2u; ++k2) {
+                const unsigned int k4 = k4_base + k2;
+                unsigned int b[8][2], sfb[8];
+                #pragma unroll
+                for (unsigned int c = 0u; c < 8u; ++c) {
+                    const unsigned int wa = (unsigned int)__cvta_generic_to_shared(
+                        &sm.w_mat[k2][w_lr0 + c * 8u][w_c16]);
+                    ld_weights_e2m1(b[c][0], b[c][1], wa);
+                    sfb[c] = (unsigned int)sm.ws[sb][k4][half * 64u + c * 8u + g];
+                }
+                #pragma unroll
+                for (unsigned int p = 0u; p < 4u; ++p) {
+                    if (p < sets) {
+                        const unsigned int aa = (unsigned int)__cvta_generic_to_shared(
+                            &sm.a[buf][k2][a_rl0 + p * 16u][a_c16]);
+                        unsigned int a[4];
+                        ld_pairs(a, aa);
+                        const unsigned int sfa = (unsigned int)sm.as[sb][group * 64u + p * 16u + g + 8u * (t & 1u)][k4];
+                        #pragma unroll
+                        for (unsigned int c = 0u; c < 8u; ++c) {
+                            mma_w4a8(acc[p][c], a, b[c][0], b[c][1], sfa, sfb[c]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
 
     if (sets == 0u) return;
     #pragma unroll

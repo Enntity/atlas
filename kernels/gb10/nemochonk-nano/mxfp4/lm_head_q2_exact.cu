@@ -200,11 +200,18 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
         if (tile < ntiles) {
             const uint32_t* c_ptr = codes + ((size_t)tile * G + g0) * 32u + lane;
             const __half2* s_ptr = scales + ((size_t)tile * G + g0) * 16u;
+            uint32_t w = __ldcs(c_ptr);
+            __half2 s0 = __ldcs(s_ptr + g);
+            __half2 s1 = __ldcs(s_ptr + g + 8u);
             #pragma unroll
             for (unsigned lg = 0u; lg < 16u; ++lg) {
-                const uint32_t w = __ldcs(c_ptr + (size_t)lg * 32u);
-                const __half2 s0 = __ldcs(s_ptr + (size_t)lg * 16u + g);
-                const __half2 s1 = __ldcs(s_ptr + (size_t)lg * 16u + g + 8u);
+                uint32_t wn = 0u;
+                __half2 s0n = s0, s1n = s1;
+                if (lg + 1u < 16u) {
+                    wn = __ldcs(c_ptr + (size_t)(lg + 1u) * 32u);
+                    s0n = __ldcs(s_ptr + (size_t)(lg + 1u) * 16u + g);
+                    s1n = __ldcs(s_ptr + (size_t)(lg + 1u) * 16u + g + 8u);
+                }
                 const __half2 sc0 = __low2half2(s0);
                 const __half2 mn0 = __high2half2(s0);
                 const __half2 sc1 = __low2half2(s1);
@@ -227,6 +234,9 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
                         q2_mma_f16(acc[nt], a, b0, b1);
                     }
                 }
+                w = wn;
+                s0 = s0n;
+                s1 = s1n;
             }
         }
         __syncthreads();
@@ -372,6 +382,167 @@ extern "C" __global__ void lm_head_q2_filter(
         for (unsigned i = 0u; base + i < N && i < 8u; ++i) {
             check(base + i, __bfloat162float(row_ptr[base + i]));
         }
+    }
+}
+
+// Draft-only bounded top-64 candidate filter (32 primary + 32 secondary).
+// Target verification is always exact; capping draft rescore to <=64 rows cuts
+// BF16 output.weight refine traffic by up to 32x per draft step.
+static constexpr unsigned Q2_DRAFT_B0_CAP = 32u;
+static constexpr unsigned Q2_DRAFT_B1_CAP = 32u;
+static constexpr float Q2_DRAFT_MARGIN_HI = 2.0f;
+static constexpr float Q2_DRAFT_MARGIN_LO = 5.0f;
+
+extern "C" __global__ void lm_head_q2_filter_draft(
+    const __nv_bfloat16* __restrict__ out,
+    const int* __restrict__ row_max,
+    unsigned* __restrict__ cand_count,
+    unsigned* __restrict__ cand_ids,
+    const unsigned N,
+    const unsigned pitch
+) {
+    const unsigned r = blockIdx.y;
+    const unsigned base = blockIdx.x * 2048u + threadIdx.x * 8u;
+    if (base >= N) return;
+
+    const float mx = q2_ordered_to_float(row_max[r]);
+    const float t_hi = mx - Q2_DRAFT_MARGIN_HI;
+    const float t_lo = mx - Q2_DRAFT_MARGIN_LO;
+    const __nv_bfloat16* row_ptr = out + (size_t)r * pitch;
+
+    auto check = [&](unsigned n, float v) {
+        if (v >= t_hi) {
+            const unsigned idx = atomicAdd(&cand_count[2u * r], 1u);
+            if (idx < Q2_DRAFT_B0_CAP) cand_ids[(size_t)r * Q2_CAND_STRIDE + idx] = n;
+        } else if (v >= t_lo) {
+            const unsigned idx = atomicAdd(&cand_count[2u * r + 1u], 1u);
+            if (idx < Q2_DRAFT_B1_CAP) {
+                cand_ids[(size_t)r * Q2_CAND_STRIDE + Q2_BUCKET0_CAP + idx] = n;
+            }
+        }
+    };
+
+    if (base + 8u <= N && ((reinterpret_cast<uintptr_t>(row_ptr + base) & 15u) == 0u)) {
+        const uint4 v = *reinterpret_cast<const uint4*>(row_ptr + base);
+        const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&v);
+        #pragma unroll
+        for (unsigned i = 0u; i < 4u; ++i) {
+            const float2 f = __bfloat1622float2(b[i]);
+            check(base + 2u * i, f.x);
+            check(base + 2u * i + 1u, f.y);
+        }
+    } else {
+        for (unsigned i = 0u; base + i < N && i < 8u; ++i) {
+            check(base + i, __bfloat162float(row_ptr[base + i]));
+        }
+    }
+}
+
+// Draft-only O(1) exact top-64 selector: 16 CTAs with interleaved coalesced uint4 scan
+// each extract their exact top-4 candidates (64 total), zero atomics, never drops argmax.
+// Grid: (16, rows, 1), Block: (256, 1, 1).
+extern "C" __global__ void lm_head_q2_top64_draft(
+    const __nv_bfloat16* __restrict__ out,
+    unsigned* __restrict__ cand_count,
+    unsigned* __restrict__ cand_ids,
+    const unsigned N,
+    const unsigned pitch
+) {
+    const unsigned r = blockIdx.y;
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const __nv_bfloat16* row_ptr = out + (size_t)r * pitch;
+
+    float tv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    unsigned ti[4] = {0u, 0u, 0u, 0u};
+
+    auto push = [&](float v, unsigned idx) {
+        if (v > tv[3]) {
+            int p = 3;
+            while (p > 0 && v > tv[p - 1]) {
+                tv[p] = tv[p - 1];
+                ti[p] = ti[p - 1];
+                --p;
+            }
+            tv[p] = v;
+            ti[p] = idx;
+        }
+    };
+
+    const unsigned stride = gridDim.x * 2048u;
+    for (unsigned base = blockIdx.x * 2048u + tid * 8u; base < N; base += stride) {
+        if (base + 8u <= N) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(row_ptr + base);
+            const __nv_bfloat162* b = reinterpret_cast<const __nv_bfloat162*>(&raw);
+            #pragma unroll
+            for (unsigned i = 0u; i < 4u; ++i) {
+                const float2 f = __bfloat1622float2(b[i]);
+                push(f.x, base + 2u * i);
+                push(f.y, base + 2u * i + 1u);
+            }
+        } else {
+            for (unsigned i = 0u; base + i < N && i < 8u; ++i) {
+                push(__bfloat162float(row_ptr[base + i]), base + i);
+            }
+        }
+    }
+
+    __shared__ float s_val[8];
+    __shared__ unsigned s_id[8];
+    __shared__ unsigned s_tid[8];
+    __shared__ unsigned s_win_tid;
+
+    unsigned ptr = 0u;
+    #pragma unroll
+    for (unsigned k = 0u; k < 4u; ++k) {
+        float mv = (ptr < 4u) ? tv[ptr] : -1e30f;
+        unsigned mi = (ptr < 4u) ? ti[ptr] : 0u;
+        unsigned mt = tid;
+        #pragma unroll
+        for (unsigned off = 16u; off > 0u; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, mv, off);
+            const unsigned oi = __shfl_xor_sync(0xffffffffu, mi, off);
+            const unsigned ot = __shfl_xor_sync(0xffffffffu, mt, off);
+            if (ov > mv || (ov == mv && oi < mi)) {
+                mv = ov;
+                mi = oi;
+                mt = ot;
+            }
+        }
+        if (lane == 0u) {
+            s_val[warp] = mv;
+            s_id[warp] = mi;
+            s_tid[warp] = mt;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            float bv = (lane < 8u) ? s_val[lane] : -1e30f;
+            unsigned bi = (lane < 8u) ? s_id[lane] : 0u;
+            unsigned bt = (lane < 8u) ? s_tid[lane] : 0u;
+            #pragma unroll
+            for (unsigned off = 4u; off > 0u; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const unsigned oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                const unsigned ot = __shfl_xor_sync(0xffffffffu, bt, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                    bt = ot;
+                }
+            }
+            if (lane == 0u) {
+                cand_ids[(size_t)r * Q2_CAND_STRIDE + blockIdx.x * 4u + k] = bi;
+                s_win_tid = bt;
+            }
+        }
+        __syncthreads();
+        if (tid == s_win_tid) ++ptr;
+    }
+
+    if (blockIdx.x == 0u && tid == 0u) {
+        cand_count[2u * r] = gridDim.x * 4u;
+        cand_count[2u * r + 1u] = 0u;
     }
 }
 

@@ -155,17 +155,108 @@ extern "C" __global__ void nano_lanes_hidden_k(
         }
     }
 }
-// Copy winning recurrent+conv snapshot k_snap[l*4 + a] -> active state bank for lane l.
-// Works for both (n=1, K<=7 -> slots 0..7) and (n=2, K<=3 -> slots 0..3, 4..7).
+// Tier-1 in-graph suffix extender: after MTP drafts draft_k tokens (2 or 3), scan this lane's
+// recent 4096-token history in L1/L2 (256 threads/lane, ~3 us) for a 4-gram/3-gram match and
+// append up to (total_k - draft_k) free continuation tokens into ids[NANO_DRAFT_OFF + 8*l + ..].
+// Grid: (lanes, 1, 1), Block: (256, 1, 1).
+constexpr int NANO_HIST_CAP = 4096;
+extern "C" __global__ void nano_lanes_extend_suffix_k(
+    int *ids, const int *p, const int *hist_toks, const int *hist_lens,
+    int draft_k, int total_k
+) {
+    int l = blockIdx.x, tid = threadIdx.x;
+    int slot = p[2 + 4 * l];
+    if (tid == 0) {
+        ids[NANO_DRAFT_OFF + 8 * l + (draft_k - 1)] = ids[l];
+    }
+    __syncthreads();
+
+    int t0 = p[4 + 4 * l];
+    int d0 = ids[NANO_DRAFT_OFF + 8 * l + 0];
+    int d1 = draft_k >= 2 ? ids[NANO_DRAFT_OFF + 8 * l + 1] : 0;
+    int d2 = draft_k >= 3 ? ids[NANO_DRAFT_OFF + 8 * l + 2] : 0;
+
+    const int *h = hist_toks + size_t(slot) * NANO_HIST_CAP;
+    int hlen = hist_lens[slot];
+    if (hlen > NANO_HIST_CAP) hlen = NANO_HIST_CAP;
+
+    int q0 = (draft_k >= 3) ? d2 : d1;
+    int q1 = (draft_k >= 3) ? d1 : d0;
+    int q2 = (draft_k >= 3) ? d0 : t0;
+    int q3 = (draft_k >= 3) ? t0 : ((hlen >= 2) ? h[hlen - 2] : -1);
+
+    unsigned int best = 0u;
+    if (hlen >= 5 && draft_k >= 2) {
+        for (int i = tid + 2; i < hlen - 1; i += 256) {
+            if (h[i] == q0 && h[i - 1] == q1 && h[i - 2] == q2) {
+                unsigned int bonus = (i >= 3 && h[i - 3] == q3) ? (1u << 20) : 0u;
+                unsigned int sc = bonus | (unsigned int)i;
+                if (sc > best) best = sc;
+            }
+        }
+    }
+
+    // Warp-level max reduction then block-level across 8 warps.
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        unsigned int o = __shfl_down_sync(0xffffffffu, best, off);
+        if (o > best) best = o;
+    }
+    __shared__ unsigned int sm_best[8];
+    if ((tid & 31) == 0) sm_best[tid >> 5] = best;
+    __syncthreads();
+    if (tid == 0) {
+        unsigned int win = 0u;
+        for (int w = 0; w < 8; ++w) {
+            if (sm_best[w] > win) win = sm_best[w];
+        }
+        int tail = total_k - draft_k;
+        int bp = (int)(win & 0xFFFFFu);
+        for (int j = 0; j < tail; ++j) {
+            int tok = (win != 0u && bp + 1 + j < hlen) ? h[bp + 1 + j] : 0;
+            ids[NANO_DRAFT_OFF + 8 * l + draft_k + j] = (unsigned(tok) < 262144u) ? tok : 0;
+        }
+    }
+}
+// Pack S = K + 1 verification tokens per lane from pre-populated ids[NANO_DRAFT_OFF + 8*l + 0..K-1]
+// (used by both Tier-0 zero-draft suffix bypass with rewind=0 and Tier-1 hybrid MTP+suffix with
+// rewind=draft_k-1). Moves p[3+4*l] to P and sets p[0] = -(K + 1).
+extern "C" __global__ void nano_lanes_pack_suffix_k(
+    int *ids, int *p, int lanes, int K, int rewind
+) {
+    int l = threadIdx.x;
+    int d[7] = {0, 0, 0, 0, 0, 0, 0};
+    int t0 = 0;
+    if (l < lanes) {
+        t0 = p[4 + 4 * l];
+        for (int j = 0; j < K; ++j) d[j] = ids[NANO_DRAFT_OFF + 8 * l + j];
+    }
+    __syncwarp();
+    if (!l) p[0] = -(K + 1);
+    if (l < lanes) {
+        p[3 + 4 * l] = p[3 + 4 * l] - rewind + 1;
+        int s = K + 1;
+        ids[l * s] = t0;
+        for (int j = 0; j < K; ++j) {
+            ids[l * s + 1 + j] = unsigned(d[j]) < 262144u ? d[j] : 0;
+        }
+    }
+}
+// Copy winning recurrent+conv snapshot k_snap[l*step + a] -> active state bank for lane l.
+// Rows 0 and 1 are written directly into src (a=0) and alt (a=1, host flips parity), so
+// a < 2 commits with ZERO bytes copied! Only a >= 2 copies k_snap[l*step + a] -> src.
 // Grid: (256, lanes, 1), Block: (256, 1, 1). NANO_REC is a multiple of 16 bytes.
 extern "C" __global__ void nano_lanes_commit_snap(
     unsigned char *recurrent, unsigned char *saved, const unsigned char *k_snap,
     const int *ids, const int *p
 ) {
-    int l = blockIdx.y, slot = p[2 + 4 * l], parity = p[5 + 4 * l];
+    int l = blockIdx.y;
     int a = ids[NANO_OUT_OFF + 16 * l];
+    if (a < 2) return;
+    int slot = p[2 + 4 * l], parity = p[5 + 4 * l];
+    int snap_stride = (-p[0]) + 1;
     uint4 *dst = reinterpret_cast<uint4 *>((parity ? saved : recurrent) + size_t(slot) * NANO_REC);
-    const uint4 *src = reinterpret_cast<const uint4 *>(k_snap + size_t(l * 4 + a) * NANO_REC);
+    const uint4 *src = reinterpret_cast<const uint4 *>(k_snap + size_t(l * snap_stride + a) * NANO_REC);
     constexpr size_t VECS = size_t(NANO_REC) / 16u;
     size_t idx = (size_t)blockIdx.x * 256u + threadIdx.x;
     size_t stride = (size_t)gridDim.x * 256u;

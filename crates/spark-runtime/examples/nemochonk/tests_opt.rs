@@ -266,6 +266,7 @@ fn device_w4a8_and_nvfp4_mxfp8() -> Result<()> {
         .arg_ptr(w_bf)
         .arg_ptr(wp)
         .arg_ptr(ws)
+        .arg_ptr(P::NULL)
         .arg_f32(1. / 256.)
         .arg_u32(n)
         .arg_u32(kw)
@@ -434,5 +435,1017 @@ fn device_w4a8_and_nvfp4_mxfp8() -> Result<()> {
     }
     let w4a8_rms = (e2 / r2.max(1e-12)).sqrt();
     assert!(w4a8_rms < 0.04, "w4a8_tile rel_rms={w4a8_rms}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires idle SM121"]
+fn device_tiled_nvfp4_and_split_bf16_and_heavy_moe() -> Result<()> {
+    let g = backend()?;
+    // 1. Chunk-tiled W4A16 NVFP4 GEMV (tc8 & tc16) matches untiled w4a16_gemv_tc8/tc16.
+    let (n, k) = (256u32, 768u32);
+    let w_bf = bf(
+        &g,
+        &(0..(n * k) as usize)
+            .map(|i| ((i * 29 % 197) as f32 - 98.) / 128.)
+            .collect::<Vec<_>>(),
+    )?;
+    let (wp, ws) = (
+        g.alloc((n * k / 2) as usize)?,
+        g.alloc((n * k / 16) as usize)?,
+    );
+    KernelLaunch::new(&g, g.kernel("nano_w4", "nano_quant_nvfp4_mse")?)
+        .grid([n, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(w_bf)
+        .arg_ptr(wp)
+        .arg_ptr(ws)
+        .arg_ptr(P::NULL)
+        .arg_f32(1. / 256.)
+        .arg_u32(n)
+        .arg_u32(k)
+        .launch(g.default_stream())?;
+    let (wt, st) = (
+        g.alloc((n * k / 2) as usize)?,
+        g.alloc((n * k / 16) as usize)?,
+    );
+    let total = (n / 16) * (k / 128) * 32;
+    launch(
+        &g,
+        "nano_w4",
+        "nano_w4a16_tile16",
+        [total.div_ceil(256), 1, 1],
+        256,
+        &[wp, ws, wt, st],
+        &[n, k],
+    )?;
+    for (m, ref_k, tiled_k, block_x) in [
+        (5u32, "w4a16_gemv_tc8", "nano_w4a16_gemv_tc8_tiled", 256u32),
+        (13u32, "w4a16_gemv_tc16", "nano_w4a16_gemv_tc16_tiled", 256u32),
+    ] {
+        let act = bf(
+            &g,
+            &(0..(m * k) as usize)
+                .map(|i| ((i * 17 % 131) as f32 - 65.) / 64.)
+                .collect::<Vec<_>>(),
+        )?;
+        let (y_ref, y_got) = (
+            g.alloc((m * n * 2) as usize)?,
+            g.alloc((m * n * 2) as usize)?,
+        );
+        KernelLaunch::new(&g, g.kernel("w4a16_gemv", ref_k)?)
+            .grid([n / 16, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(act)
+            .arg_ptr(wp)
+            .arg_ptr(ws)
+            .arg_f32(1. / 256.)
+            .arg_ptr(y_ref)
+            .arg_u32(m)
+            .arg_u32(n)
+            .arg_u32(k)
+            .launch(g.default_stream())?;
+        KernelLaunch::new(&g, g.kernel("nano_w4", tiled_k)?)
+            .grid([n / 16, 1, 1])
+            .block([block_x, 1, 1])
+            .arg_ptr(act)
+            .arg_ptr(wt)
+            .arg_ptr(st)
+            .arg_f32(1. / 256.)
+            .arg_ptr(y_got)
+            .arg_u32(m)
+            .arg_u32(n)
+            .arg_u32(k)
+            .launch(g.default_stream())?;
+        let (mut a, mut b) = (
+            vec![0u8; (m * n * 2) as usize],
+            vec![0u8; (m * n * 2) as usize],
+        );
+        g.copy_d2h(y_ref, &mut a)?;
+        g.copy_d2h(y_got, &mut b)?;
+        let (mut e2, mut r2) = (0.0f64, 0.0f64);
+        for (p, q) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
+            let u = half::bf16::from_le_bytes(p.try_into()?).to_f32() as f64;
+            let v = half::bf16::from_le_bytes(q.try_into()?).to_f32() as f64;
+            e2 += (u - v) * (u - v);
+            r2 += u * u;
+        }
+        let rms = (e2 / r2.max(1e-12)).sqrt();
+        assert!(rms < 5e-3, "{tiled_k} mismatch vs {ref_k} at m={m}: rel_rms={rms}");
+    }
+
+    // 2. Split zero-spill nano_bf16_tc8 / tc16 match nano_bf16_tc bit-for-bit.
+    for (m, kname) in [(5u32, "nano_bf16_tc8"), (13u32, "nano_bf16_tc16")] {
+        let act = bf(
+            &g,
+            &(0..(m * k) as usize)
+                .map(|i| ((i * 23 % 113) as f32 - 56.) / 64.)
+                .collect::<Vec<_>>(),
+        )?;
+        let (y_ref, y_got) = (
+            g.alloc((m * n * 2) as usize)?,
+            g.alloc((m * n * 2) as usize)?,
+        );
+        launch(
+            &g,
+            "nano",
+            "nano_bf16_tc",
+            [n / 16, 1, 1],
+            256,
+            &[act, w_bf, y_ref],
+            &[m, n, k],
+        )?;
+        launch(
+            &g,
+            "nano",
+            kname,
+            [n / 16, 1, 1],
+            256,
+            &[act, w_bf, y_got],
+            &[m, n, k],
+        )?;
+        let (mut a, mut b) = (
+            vec![0u8; (m * n * 2) as usize],
+            vec![0u8; (m * n * 2) as usize],
+        );
+        g.copy_d2h(y_ref, &mut a)?;
+        g.copy_d2h(y_got, &mut b)?;
+        assert_eq!(a, b, "{kname} mismatch vs nano_bf16_tc at m={m}");
+    }
+
+    // 3. Split-heavy NT1 + heavy MoE matches nano_expert when mixing cnt <= 8 and cnt > 8 experts.
+    let meta = g.alloc(4 * 4096)?;
+    let slots = 160u32; // M=16: experts 0,1 get 12 hits each (heavy), others <= 6 (nt1).
+    let mut route_ids = Vec::with_capacity(slots as usize);
+    for s in 0..slots {
+        let e = if s < 24 { s % 2 } else { 2 + (s - 24) % 25 };
+        route_ids.push(e);
+    }
+    let bytes: Vec<u8> = route_ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let ids = put(&g, &bytes)?;
+    for (d, en, ek, nt1_k) in [
+        (0u32, 4096usize, 768usize, "nano_moe_tc_w1_nt1"),
+        (1, 768, 4096, "nano_moe_tc_w2_nt1"),
+    ] {
+        let codes = g.alloc(28 * en * ek / 2)?;
+        let sf = g.alloc(28 * en * ek / 32)?;
+        g.memset(codes, 0x92, 28 * en * ek / 2)?;
+        g.memset(sf, 120, 28 * en * ek / 32)?;
+        let input = bf(
+            &g,
+            &(0..(slots as usize) * ek)
+                .map(|i| ((i * 13 % 199) as f32 - 99.) / 256.)
+                .collect::<Vec<_>>(),
+        )?;
+        let len = en * slots as usize * 2;
+        let (out_ref, out_split) = (g.alloc(len)?, g.alloc(len)?);
+        launch(
+            &g,
+            "nano",
+            "nano_expert",
+            [en as u32 / 8, slots, 1],
+            256,
+            &[input, codes, sf, ids, out_ref],
+            &[d],
+        )?;
+        launch(
+            &g,
+            "nano",
+            "nano_moe_plan",
+            [1, 1, 1],
+            512,
+            &[ids, meta],
+            &[slots],
+        )?;
+        g.memset(out_split, 0xff, len)?;
+        launch(
+            &g,
+            "nano",
+            nt1_k,
+            [192, 1, 1],
+            256,
+            &[input, codes, sf, meta, out_split],
+            &[],
+        )?;
+        launch(
+            &g,
+            "nano",
+            "nano_moe_tc_heavy",
+            [192, 1, 1],
+            256,
+            &[input, codes, sf, meta, out_split],
+            &[d],
+        )?;
+        let (mut a, mut b) = (vec![0u8; len], vec![0u8; len]);
+        g.copy_d2h(out_ref, &mut a)?;
+        g.copy_d2h(out_split, &mut b)?;
+        for (i, (x, y)) in a.chunks_exact(2).zip(b.chunks_exact(2)).enumerate() {
+            let (u, v) = (
+                half::bf16::from_le_bytes(x.try_into()?).to_f32(),
+                half::bf16::from_le_bytes(y.try_into()?).to_f32(),
+            );
+            assert!(
+                (u - v).abs() <= 1e-2 + 1e-2 * u.abs(),
+                "split-heavy moe d={d} i={i}: {u} vs {v}"
+            );
+        }
+    }
+
+    // 4. SM121 FP8 E4M3 sparse indexer matches BF16 nano_index_tile64 accurately.
+    let (span, rows) = (2560u32, 64u32);
+    let q_idx = bf(
+        &g,
+        &(0..(rows as usize) * 4 * 128)
+            .map(|i| ((i * 37 % 199) as f32 - 99.) / 128.)
+            .collect::<Vec<_>>(),
+    )?;
+    let g_idx = bf(
+        &g,
+        &(0..(rows as usize) * 4)
+            .map(|i| ((i * 17 % 73) as f32 + 10.) / 64.)
+            .collect::<Vec<_>>(),
+    )?;
+    let cache = bf(
+        &g,
+        &(0..(span as usize) * 640)
+            .map(|i| {
+                if i % 640 >= 512 {
+                    ((i * 29 % 181) as f32 - 90.) / 128.
+                } else {
+                    0.
+                }
+            })
+            .collect::<Vec<_>>(),
+    )?;
+    let pos_dev = put(&g, &(span - rows).to_le_bytes())?;
+    let (sc_bf, sc_fp8) = (
+        g.alloc((rows * span * 4) as usize)?,
+        g.alloc((rows * span * 4) as usize)?,
+    );
+    g.memset(sc_bf, 0, (rows * span * 4) as usize)?;
+    g.memset(sc_fp8, 0, (rows * span * 4) as usize)?;
+    launch(
+        &g,
+        "nano",
+        "nano_index_tile64",
+        [span.div_ceil(64), rows.div_ceil(64), 1],
+        256,
+        &[q_idx, g_idx, cache, sc_bf, pos_dev],
+        &[span, 0, rows],
+    )?;
+    launch(
+        &g,
+        "nano",
+        "nano_index_tile64_fp8",
+        [span.div_ceil(64), rows.div_ceil(64), 1],
+        256,
+        &[q_idx, g_idx, cache, sc_fp8, pos_dev],
+        &[span, 0, rows],
+    )?;
+    let (mut b_bf, mut b_fp8) = (
+        vec![0u8; (rows * span * 4) as usize],
+        vec![0u8; (rows * span * 4) as usize],
+    );
+    g.copy_d2h(sc_bf, &mut b_bf)?;
+    g.copy_d2h(sc_fp8, &mut b_fp8)?;
+    let (mut e2, mut r2) = (0f64, 0f64);
+    for (p, q) in b_bf.chunks_exact(4).zip(b_fp8.chunks_exact(4)) {
+        let (u, v) = (
+            f32::from_le_bytes(p.try_into()?) as f64,
+            f32::from_le_bytes(q.try_into()?) as f64,
+        );
+        e2 += (u - v) * (u - v);
+        r2 += u * u;
+    }
+    let idx_rms = (e2 / r2.max(1e-12)).sqrt();
+    assert!(idx_rms < 0.06, "nano_index_tile64_fp8 rel_rms={idx_rms}");
+    // Also verify exact zero-error match on representable E4M3 values (all 1.0 -> 4 * 128 = 512.0).
+    let q_one = bf(&g, &vec![1.0f32; (rows as usize) * 4 * 128])?;
+    let g_one = bf(&g, &vec![1.0f32; (rows as usize) * 4])?;
+    let c_one = bf(&g, &vec![1.0f32; (span as usize) * 640])?;
+    g.memset(sc_fp8, 0, (rows * span * 4) as usize)?;
+    launch(
+        &g,
+        "nano",
+        "nano_index_tile64_fp8",
+        [span.div_ceil(64), rows.div_ceil(64), 1],
+        256,
+        &[q_one, g_one, c_one, sc_fp8, pos_dev],
+        &[span, 0, rows],
+    )?;
+    g.copy_d2h(sc_fp8, &mut b_fp8)?;
+    let last_row = &b_fp8[((rows - 1) * span * 4) as usize..];
+    for c in 0..span as usize {
+        let v = f32::from_le_bytes(last_row[c * 4..c * 4 + 4].try_into()?);
+        assert!(
+            (v - 512.0).abs() < 1e-2,
+            "nano_index_tile64_fp8 exact ones col={c}: {v}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore]
+fn device_sparse_w2_transpose_and_col_kernels() -> Result<()> {
+    let g = backend()?;
+    const B_E: usize = 16;
+    const N: usize = 768;
+    const K: usize = 4096;
+    // Non-uniform pseudorandom E2M1 codes and E8M0 scales across 16 experts so any
+    // nibble/byte/scale indexing error fails loudly.
+    let w_host: Vec<u8> = (0..B_E * N * (K / 2))
+        .map(|i| {
+            let x = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 56) as u8
+        })
+        .collect();
+    let s_host: Vec<u8> = (0..B_E * N * (K / 32))
+        .map(|i| 119u8 + ((i * 29 + (i >> 7) * 7) % 13) as u8)
+        .collect();
+    let w_row = put(&g, &w_host)?;
+    let s_row = put(&g, &s_host)?;
+    let w_col = g.alloc(w_host.len())?;
+    let s_col = g.alloc(s_host.len())?;
+    launch(
+        &g,
+        "nano",
+        "nano_w2_transpose_w",
+        [64, 6, B_E as u32],
+        256,
+        &[w_row, w_col],
+        &[],
+    )?;
+    launch(
+        &g,
+        "nano",
+        "nano_w2_transpose_s",
+        [4, 12, B_E as u32],
+        256,
+        &[s_row, s_col],
+        &[],
+    )?;
+
+    // 1. Sparse decode (cnt == 1, cnt in 2..=4, cnt > 8) vs nano_expert(down=1)
+    //    on BOTH ~85% ReLU^2 sparse and 100% dense inputs.
+    let m_dec = 12u32;
+    let slots = (m_dec * 10) as usize;
+    let mut route_ids = vec![0i32; slots];
+    for (s, dst) in route_ids.iter_mut().enumerate() {
+        *dst = if s < 12 {
+            0 // cnt = 12 (> 8, tests chunked >4 loop)
+        } else if s < 16 {
+            1 // cnt = 4
+        } else if s < 19 {
+            2 // cnt = 3
+        } else if s < 21 {
+            3 // cnt = 2
+        } else {
+            (4 + ((s - 21) % 12)) as i32
+        };
+    }
+    let ids_bytes: Vec<u8> = route_ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let ids_dev = put(&g, &ids_bytes)?;
+    let meta = g.alloc(1 << 16)?;
+    let out_ref = g.alloc(slots * N * 2)?;
+    let out_sp = g.alloc(slots * N * 2)?;
+
+    for sparse_mode in [true, false] {
+        let x_vals: Vec<f32> = (0..slots * K)
+            .map(|i| {
+                let h = (i as u64).wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+                if sparse_mode && ((h >> 48) % 100) < 85 {
+                    0.0f32
+                } else {
+                    (((h >> 40) % 200) as f32) / 64.0
+                }
+            })
+            .collect();
+        let x_dev = bf(&g, &x_vals)?;
+        g.memset(out_ref, 0, slots * N * 2)?;
+        g.memset(out_sp, 0, slots * N * 2)?;
+        launch(
+            &g,
+            "nano",
+            "nano_expert",
+            [N as u32 / 8, slots as u32, 1],
+            256,
+            &[x_dev, w_row, s_row, ids_dev, out_ref],
+            &[1],
+        )?;
+        launch(
+            &g,
+            "nano",
+            "nano_moe_plan",
+            [1, 1, 1],
+            512,
+            &[ids_dev, meta],
+            &[slots as u32],
+        )?;
+        launch(
+            &g,
+            "nano",
+            "nano_moe_sparse_w2_c1",
+            [192, 1, 1],
+            256,
+            &[x_dev, w_col, s_col, meta, out_sp],
+            &[],
+        )?;
+        launch(
+            &g,
+            "nano",
+            "nano_moe_sparse_w2_multi",
+            [192, 1, 1],
+            256,
+            &[x_dev, w_col, s_col, meta, out_sp],
+            &[],
+        )?;
+        let (mut a, mut b) = (vec![0u8; slots * N * 2], vec![0u8; slots * N * 2]);
+        g.copy_d2h(out_ref, &mut a)?;
+        g.copy_d2h(out_sp, &mut b)?;
+        for (i, (p, q)) in a.chunks_exact(2).zip(b.chunks_exact(2)).enumerate() {
+            let (u, v) = (
+                half::bf16::from_le_bytes(p.try_into()?).to_f32(),
+                half::bf16::from_le_bytes(q.try_into()?).to_f32(),
+            );
+            assert!(
+                (u - v).abs() <= 1e-2 + 1e-2 * u.abs(),
+                "sparse_w2 sparse={sparse_mode} i={i}: {u} vs {v}"
+            );
+        }
+    }
+
+    // 2. Strict prefill nano_grouped_down_col vs nano_grouped(down=1) -> exact match!
+    let x_pre = bf(
+        &g,
+        &(0..slots * K)
+            .map(|i| ((i * 19 % 137) as f32 - 68.) / 128.)
+            .collect::<Vec<_>>(),
+    )?;
+    let g_meta = g.alloc(1 << 16)?;
+    forward::group(&g, ids_dev, g_meta, m_dec, 64)?;
+    let (g_ref, g_col) = (g.alloc(slots * N * 2)?, g.alloc(slots * N * 2)?);
+    g.memset(g_ref, 0, slots * N * 2)?;
+    g.memset(g_col, 0, slots * N * 2)?;
+    forward::grouped(&g, [x_pre, w_row, s_row, g_meta, g_ref], m_dec, 1)?;
+    let tiles = (m_dec * 10).div_ceil(64) + 512;
+    launch(
+        &g,
+        "nano",
+        "nano_grouped_down_col",
+        [6, tiles, 1],
+        256,
+        &[x_pre, w_col, s_col, g_meta, g_col],
+        &[],
+    )?;
+    let (mut ga, mut gb) = (vec![0u8; slots * N * 2], vec![0u8; slots * N * 2]);
+    g.copy_d2h(g_ref, &mut ga)?;
+    g.copy_d2h(g_col, &mut gb)?;
+    assert_eq!(ga, gb, "nano_grouped_down_col must be bit-identical to nano_grouped");
+
+    // 3. Spark prefill nano_w4a8_down_col vs nano_w4a8_down -> exact match!
+    let w4_meta = g.alloc(1 << 16)?;
+    forward::group(&g, ids_dev, w4_meta, m_dec, 128)?;
+    let (xc, xs) = (g.alloc(slots * K)?, g.alloc(slots * (K / 32))?);
+    launch(
+        &g,
+        "nano_w4",
+        "nano_mxfp8_quant_rowmajor",
+        [(slots * (K / 8)).div_ceil(256) as u32, 1, 1],
+        256,
+        &[x_pre, xc, xs],
+        &[slots as u32, K as u32],
+    )?;
+    let (d_ref, d_col) = (g.alloc(slots * N * 2)?, g.alloc(slots * N * 2)?);
+    g.memset(d_ref, 0, slots * N * 2)?;
+    g.memset(d_col, 0, slots * N * 2)?;
+    launch(
+        &g,
+        "nano_w4",
+        "nano_w4a8_down",
+        [6, tiles, 1],
+        128,
+        &[xc, xs, w_row, s_row, w4_meta, d_ref],
+        &[N as u32, K as u32],
+    )?;
+    launch(
+        &g,
+        "nano_w4",
+        "nano_w4a8_down_col",
+        [6, tiles, 1],
+        128,
+        &[xc, xs, w_col, s_col, w4_meta, d_col],
+        &[N as u32, K as u32],
+    )?;
+    let (mut da, mut db) = (vec![0u8; slots * N * 2], vec![0u8; slots * N * 2]);
+    g.copy_d2h(d_ref, &mut da)?;
+    g.copy_d2h(d_col, &mut db)?;
+    assert_eq!(da, db, "nano_w4a8_down_col must be bit-identical to nano_w4a8_down");
+
+    // 4. Shared/dense FFN sparse w2 (MXFP8 col-major and BF16 col-major) for M = 1, 3, 7, 13.
+    const FN: usize = 3072;
+    const FK: usize = 4096;
+    let wf_vals: Vec<f32> = (0..FN * FK)
+        .map(|i| ((i * 23 % 197) as f32 - 98.) / 256.)
+        .collect();
+    let wf_bf = bf(&g, &wf_vals)?;
+    let wf_bf_col = g.alloc(FN * FK * 2)?;
+    launch(
+        &g,
+        "nano",
+        "nano_bf16_transpose_col",
+        [(FK / 32) as u32, (FN / 32) as u32, 1],
+        256,
+        &[wf_bf, wf_bf_col],
+        &[FN as u32, FK as u32],
+    )?;
+    let (wm_q, wm_e) = (g.alloc(FN * FK)?, g.alloc(FN * (FK / 32))?);
+    KernelLaunch::new(&g, g.kernel("mxfp8_gemv", "mxfp8_quantize_bf16")?)
+        .grid([((FN * FK / 32) as u32).div_ceil(256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(wf_bf)
+        .arg_ptr(wm_q)
+        .arg_ptr(wm_e)
+        .arg_u64((FN * FK / 32) as u64)
+        .launch(g.default_stream())?;
+    let (wm_col, em_col) = (g.alloc(FN * FK)?, g.alloc(FN * (FK / 32))?);
+    launch(
+        &g,
+        "nano",
+        "nano_u8_transpose_col",
+        [(FK / 32) as u32, (FN / 32) as u32, 1],
+        256,
+        &[wm_q, wm_col],
+        &[FN as u32, FK as u32],
+    )?;
+    launch(
+        &g,
+        "nano",
+        "nano_u8_transpose_col",
+        [(FK / 1024) as u32, (FN / 32) as u32, 1],
+        256,
+        &[wm_e, em_col],
+        &[FN as u32, (FK / 32) as u32],
+    )?;
+    for (m, mx_k, bf_k, tc_mx, tc_bf) in [
+        (1u32, "nano_mxfp8_sparse_w2_m1", "nano_bf16_sparse_w2_m1", "mxfp8_gemv_tc8", "nano_bf16_tc8"),
+        (3, "nano_mxfp8_sparse_w2_m4", "nano_bf16_sparse_w2_m4", "mxfp8_gemv_tc8", "nano_bf16_tc8"),
+        (7, "nano_mxfp8_sparse_w2_m8", "nano_bf16_sparse_w2_m8", "mxfp8_gemv_tc8", "nano_bf16_tc8"),
+        (13, "nano_mxfp8_sparse_w2_m16", "nano_bf16_sparse_w2_m16", "mxfp8_gemv_tc16", "nano_bf16_tc16"),
+    ] {
+        let xf_vals: Vec<f32> = (0..(m as usize) * FK)
+            .map(|i| {
+                if (i * 31 % 100) < 82 {
+                    0.0
+                } else {
+                    ((i * 17 % 113) as f32) / 64.0
+                }
+            })
+            .collect();
+        let xf = bf(&g, &xf_vals)?;
+        let bytes = (m as usize) * FN * 2;
+        let (y_mx_ref, y_mx_sp, y_bf_ref, y_bf_sp) = (
+            g.alloc(bytes)?,
+            g.alloc(bytes)?,
+            g.alloc(bytes)?,
+            g.alloc(bytes)?,
+        );
+        launch(
+            &g,
+            "mxfp8_gemv",
+            tc_mx,
+            [(FN / 16) as u32, 1, 1],
+            256,
+            &[xf, wm_q, wm_e, y_mx_ref],
+            &[m, FN as u32, FK as u32, FN as u32],
+        )?;
+        launch(
+            &g,
+            "nano",
+            mx_k,
+            [(FN / 32) as u32, 1, 1],
+            256,
+            &[xf, wm_col, em_col, y_mx_sp],
+            &[m, FN as u32, FK as u32],
+        )?;
+        launch(
+            &g,
+            "nano",
+            tc_bf,
+            [(FN / 16) as u32, 1, 1],
+            256,
+            &[xf, wf_bf, y_bf_ref],
+            &[m, FN as u32, FK as u32],
+        )?;
+        launch(
+            &g,
+            "nano",
+            bf_k,
+            [(FN / 32) as u32, 1, 1],
+            256,
+            &[xf, wf_bf_col, y_bf_sp],
+            &[m, FN as u32, FK as u32],
+        )?;
+        let (mut ma, mut mb, mut ba, mut bb) = (
+            vec![0u8; bytes],
+            vec![0u8; bytes],
+            vec![0u8; bytes],
+            vec![0u8; bytes],
+        );
+        g.copy_d2h(y_mx_ref, &mut ma)?;
+        g.copy_d2h(y_mx_sp, &mut mb)?;
+        g.copy_d2h(y_bf_ref, &mut ba)?;
+        g.copy_d2h(y_bf_sp, &mut bb)?;
+        for (i, (p, q)) in ma.chunks_exact(2).zip(mb.chunks_exact(2)).enumerate() {
+            let (u, v) = (
+                half::bf16::from_le_bytes(p.try_into()?).to_f32(),
+                half::bf16::from_le_bytes(q.try_into()?).to_f32(),
+            );
+            assert!(
+                (u - v).abs() <= 1e-2 + 1e-2 * u.abs(),
+                "mxfp8_sparse_w2 m={m} i={i}: {u} vs {v}"
+            );
+        }
+        for (i, (p, q)) in ba.chunks_exact(2).zip(bb.chunks_exact(2)).enumerate() {
+            let (u, v) = (
+                half::bf16::from_le_bytes(p.try_into()?).to_f32(),
+                half::bf16::from_le_bytes(q.try_into()?).to_f32(),
+            );
+            assert!(
+                (u - v).abs() <= 1e-2 + 1e-2 * u.abs(),
+                "bf16_sparse_w2 m={m} i={i}: {u} vs {v}"
+            );
+        }
+    }
+
+    // 5. Small-N BF16 pair (w_beta 72 + w_decay 24) and split nano_router_tc8 match reference.
+    let (sm_m, sm_k) = (6u32, 3072u32);
+    let sm_a = bf(
+        &g,
+        &(0..(sm_m * sm_k) as usize)
+            .map(|i| ((i * 19 % 149) as f32 - 74.) / 128.)
+            .collect::<Vec<_>>(),
+    )?;
+    let sm_w0 = bf(
+        &g,
+        &(0..72 * sm_k as usize)
+            .map(|i| ((i * 13 % 131) as f32 - 65.) / 128.)
+            .collect::<Vec<_>>(),
+    )?;
+    let sm_w1 = bf(
+        &g,
+        &(0..24 * sm_k as usize)
+            .map(|i| ((i * 29 % 127) as f32 - 63.) / 128.)
+            .collect::<Vec<_>>(),
+    )?;
+    let (c0_ref, c0_got) = (g.alloc(sm_m as usize * 72 * 2)?, g.alloc(sm_m as usize * 72 * 2)?);
+    let (c1_ref, c1_got) = (g.alloc(sm_m as usize * 24 * 2)?, g.alloc(sm_m as usize * 24 * 2)?);
+    launch(&g, "nano", "nano_bf16_tc8", [72u32.div_ceil(16), 1, 1], 256, &[sm_a, sm_w0, c0_ref], &[sm_m, 72, sm_k])?;
+    launch(&g, "nano", "nano_bf16_tc8", [24u32.div_ceil(16), 1, 1], 256, &[sm_a, sm_w1, c1_ref], &[sm_m, 24, sm_k])?;
+    KernelLaunch::new(&g, g.kernel("nano", "nano_bf16_small_n_pair")?)
+        .grid([72 + 24, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(sm_a)
+        .arg_u32(sm_m)
+        .arg_u32(sm_k)
+        .arg_ptr(sm_w0)
+        .arg_ptr(c0_got)
+        .arg_u32(72)
+        .arg_ptr(sm_w1)
+        .arg_ptr(c1_got)
+        .arg_u32(24)
+        .launch(g.default_stream())?;
+    for (label, r_buf, g_buf, len) in [
+        ("beta", c0_ref, c0_got, sm_m as usize * 72 * 2),
+        ("decay", c1_ref, c1_got, sm_m as usize * 24 * 2),
+    ] {
+        let (mut ra, mut gb) = (vec![0u8; len], vec![0u8; len]);
+        g.copy_d2h(r_buf, &mut ra)?;
+        g.copy_d2h(g_buf, &mut gb)?;
+        for (i, (p, q)) in ra.chunks_exact(2).zip(gb.chunks_exact(2)).enumerate() {
+            let (u, v) = (
+                half::bf16::from_le_bytes(p.try_into()?).to_f32(),
+                half::bf16::from_le_bytes(q.try_into()?).to_f32(),
+            );
+            assert!((u - v).abs() <= 1e-2 + 1e-2 * u.abs(), "small_n_pair {label} i={i}: {u} vs {v}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires idle SM121"]
+fn device_nvfp4_2term_gemm() -> Result<()> {
+    let g = backend()?;
+    let (n, k) = (256u32, 1536u32);
+    let inner = k / 16;
+    let scale2 = 1.0f32 / 256.0;
+    let w_bf = bf(
+        &g,
+        &(0..(n * k) as usize)
+            .map(|i| ((i * 29 % 197) as f32 - 98.) / 128.)
+            .collect::<Vec<_>>(),
+    )?;
+    let (wp, ws_pair) = (
+        g.alloc((n * k / 2) as usize)?,
+        g.alloc((2 * n * inner) as usize)?,
+    );
+    let ws_lt = ws_pair.offset((n * inner) as usize);
+    KernelLaunch::new(&g, g.kernel("nano_w4", "nano_quant_nvfp4_mse")?)
+        .grid([n, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(w_bf)
+        .arg_ptr(wp)
+        .arg_ptr(ws_pair)
+        .arg_ptr(P::NULL)
+        .arg_f32(scale2)
+        .arg_u32(n)
+        .arg_u32(k)
+        .launch(g.default_stream())?;
+    launch(
+        &g,
+        "mxfp8_act_quant",
+        "mxfp8_lt_scale_tile",
+        [(n * inner).div_ceil(256), 1, 1],
+        256,
+        &[ws_pair, ws_lt],
+        &[n, inner, inner, inner],
+    )?;
+
+    let rel_rms = |a: &[u8], b: &[u8]| -> Result<f64> {
+        let (mut e2, mut r2) = (0.0f64, 0.0f64);
+        for (p, q) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
+            let u = half::bf16::from_le_bytes(p.try_into()?).to_f32() as f64;
+            let v = half::bf16::from_le_bytes(q.try_into()?).to_f32() as f64;
+            e2 += (u - v) * (u - v);
+            r2 += u * u;
+        }
+        Ok((e2 / r2.max(1e-12)).sqrt())
+    };
+
+    for m in [128u32, 73u32] {
+        let m_pad = m.next_multiple_of(128);
+        let x_vals: Vec<f32> = (0..(m * k) as usize)
+            .map(|i| {
+                let s = ((i * 17 % 211) as f32 - 105.) / 12.0;
+                if i % 37 == 0 { s * 3.0 } else { s }
+            })
+            .collect();
+        let x_raw = bf(&g, &x_vals)?;
+        let x_relu = bf(&g, &x_vals)?;
+        launch(
+            &g,
+            "nano",
+            "nano_relu",
+            [(m * k) / 256, 1, 1],
+            256,
+            &[x_relu],
+            &[],
+        )?;
+
+        let (x0, x1) = (
+            g.alloc((m * k / 2) as usize)?,
+            g.alloc((m * k / 2) as usize)?,
+        );
+        let (sf0, sf1) = (
+            g.alloc((m_pad * inner) as usize)?,
+            g.alloc((m_pad * inner) as usize)?,
+        );
+        let (y_ref, y_1t, y_2t) = (
+            g.alloc((m * n * 2) as usize)?,
+            g.alloc((m * n * 2) as usize)?,
+            g.alloc((m * n * 2) as usize)?,
+        );
+
+        for (relu, x_in, x_ref_in, k1, k2) in [
+            (false, x_raw, x_raw, "nano_quant_nvfp4_lt", "nano_quant_nvfp4_2term"),
+            (true, x_raw, x_relu, "nano_relu_quant_nvfp4_lt", "nano_relu_quant_nvfp4_2term"),
+        ] {
+            // Exact W4A16 reference (BF16 activations x NVFP4 weights) in 32-row strips.
+            for base in (0..m as usize).step_by(32) {
+                let rows = (m as usize - base).min(32) as u32;
+                KernelLaunch::new(&g, g.kernel("w4a16_gemv", "w4a16_gemv_tc32")?)
+                    .grid([n / 16, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(x_ref_in.offset(base * k as usize * 2))
+                    .arg_ptr(wp)
+                    .arg_ptr(ws_pair)
+                    .arg_f32(scale2)
+                    .arg_ptr(y_ref.offset(base * n as usize * 2))
+                    .arg_u32(rows)
+                    .arg_u32(n)
+                    .arg_u32(k)
+                    .launch(g.default_stream())?;
+            }
+            // 1-term W4A4.
+            KernelLaunch::new(&g, g.kernel("nano_w4", k1)?)
+                .grid([(m_pad * inner).div_ceil(256), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(x_in)
+                .arg_ptr(x0)
+                .arg_ptr(sf0)
+                .arg_f32(8.0)
+                .arg_u32(m)
+                .arg_u32(k)
+                .launch(g.default_stream())?;
+            spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned(
+                [x0.0, sf0.0],
+                [wp.0, ws_lt.0],
+                y_1t.0,
+                [m, n, k],
+                scale2 / 8.0,
+                g.default_stream(),
+            )?;
+            // 2-term W4A4 (beta=0.0 then beta=1.0).
+            KernelLaunch::new(&g, g.kernel("nano_w4", k2)?)
+                .grid([(m_pad * inner).div_ceil(256), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(x_in)
+                .arg_ptr(x0)
+                .arg_ptr(sf0)
+                .arg_ptr(x1)
+                .arg_ptr(sf1)
+                .arg_f32(8.0)
+                .arg_f32(32.0)
+                .arg_u32(m)
+                .arg_u32(k)
+                .launch(g.default_stream())?;
+            spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned_beta(
+                [x0.0, sf0.0],
+                [wp.0, ws_lt.0],
+                y_2t.0,
+                [m, n, k],
+                scale2 / 8.0,
+                0.0,
+                g.default_stream(),
+            )?;
+            spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned_beta(
+                [x1.0, sf1.0],
+                [wp.0, ws_lt.0],
+                y_2t.0,
+                [m, n, k],
+                scale2 / 32.0,
+                1.0,
+                g.default_stream(),
+            )?;
+
+            let bytes = (m * n * 2) as usize;
+            let (mut b_ref, mut b_1t, mut b_2t) =
+                (vec![0u8; bytes], vec![0u8; bytes], vec![0u8; bytes]);
+            g.copy_d2h(y_ref, &mut b_ref)?;
+            g.copy_d2h(y_1t, &mut b_1t)?;
+            g.copy_d2h(y_2t, &mut b_2t)?;
+            let r1 = rel_rms(&b_ref, &b_1t)?;
+            let r2 = rel_rms(&b_ref, &b_2t)?;
+            eprintln!("nvfp4 2term m={m} relu={relu}: 1-term rel_rms={r1:.5}, 2-term rel_rms={r2:.5}");
+            assert!(
+                r2 < 0.025 && r2 < r1 * 0.20,
+                "2-term W4A4 failed accuracy bar at m={m} relu={relu}: r1={r1:.5} r2={r2:.5}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires idle SM121"]
+fn device_w4a4_routed_and_top64_draft() -> Result<()> {
+    let g = backend()?;
+    // 1. W4A4 routed expert up + down_col vs W4A8 reference (m=16 tokens, 10 experts/tok).
+    let m = 16u32;
+    let slots = m * 10;
+    let tiles = (slots).div_ceil(64) + 512;
+    let route_ids: Vec<u32> = (0..slots).map(|s| s % 4).collect();
+    let ids_dev = put(
+        &g,
+        &route_ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )?;
+    let meta = g.alloc(4 * (516 + 3 * tiles as usize + slots as usize))?;
+    forward::group(&g, ids_dev, meta, m, 128)?;
+
+    let x_bf = bf(
+        &g,
+        &(0..(m as usize) * 768)
+            .map(|i| ((i * 23 % 197) as f32 - 98.) / 32.0)
+            .collect::<Vec<_>>(),
+    )?;
+    let (w1, s1) = (g.alloc(4 * 4096 * 384)?, g.alloc(4 * 4096 * 24)?);
+    let (w2, s2) = (g.alloc(4 * 768 * 2048)?, g.alloc(4 * 768 * 128)?);
+    let (w2_col, s2_col) = (g.alloc(4 * 4096 * 384)?, g.alloc(4 * 128 * 768)?);
+    let w1_h: Vec<u8> = (0..4 * 4096 * 384)
+        .map(|i| (((i * 31) % 15) as u8) | ((((i * 17 + 3) % 15) as u8) << 4))
+        .collect();
+    let s1_h: Vec<u8> = (0..4 * 4096 * 24).map(|i| 119 + (i % 5) as u8).collect();
+    let w2_h: Vec<u8> = (0..4 * 768 * 2048)
+        .map(|i| (((i * 29 + 1) % 15) as u8) | ((((i * 13 + 5) % 15) as u8) << 4))
+        .collect();
+    let s2_h: Vec<u8> = (0..4 * 768 * 128).map(|i| 118 + (i % 5) as u8).collect();
+    g.copy_h2d(&w1_h, w1)?;
+    g.copy_h2d(&s1_h, s1)?;
+    g.copy_h2d(&w2_h, w2)?;
+    g.copy_h2d(&s2_h, s2)?;
+    launch(&g, "nano", "nano_w2_transpose_w", [64, 6, 4], 256, &[w2, w2_col], &[])?;
+    launch(&g, "nano", "nano_w2_transpose_s", [4, 12, 4], 256, &[s2, s2_col], &[])?;
+
+    // W4A8 reference
+    let x8 = g.alloc((m * 768) as usize + (m * 24) as usize)?;
+    let x8_sf = x8.offset((m * 768) as usize);
+    let mid8 = g.alloc((slots * 4096) as usize + (slots * 128) as usize)?;
+    let mid8_sf = mid8.offset((slots * 4096) as usize);
+    let out_w4a8 = g.alloc((slots * 768 * 2) as usize)?;
+    launch(&g, "nano_w4", "nano_mxfp8_quant_rowmajor", [(m * 96).div_ceil(256), 1, 1], 256, &[x_bf, x8, x8_sf], &[m, 768])?;
+    launch(&g, "nano_w4", "nano_w4a8_tile", [4096 / 128, tiles, 1], 256, &[x8, x8_sf, w1, s1, meta, mid8], &[m, 4096, 768, 1])?;
+    launch(&g, "nano_w4", "nano_w4a8_down_col", [768 / 128, tiles, 1], 128, &[mid8, mid8_sf, w2_col, s2_col, meta, out_w4a8], &[768, 4096])?;
+
+    // W4A4 candidate
+    let x4 = g.alloc((m * 384) as usize + (m * 48) as usize)?;
+    let x4_sf = x4.offset((m * 384) as usize);
+    let mid4 = g.alloc((slots * 2048) as usize + (slots * 256) as usize)?;
+    let mid4_sf = mid4.offset((slots * 2048) as usize);
+    let out_w4a4 = g.alloc((slots * 768 * 2) as usize)?;
+    KernelLaunch::new(&g, g.kernel("nano_w4", "nano_quant_nvfp4_rowmajor")?)
+        .grid([(m * 48).div_ceil(256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(x_bf)
+        .arg_ptr(x4)
+        .arg_ptr(x4_sf)
+        .arg_f32(8.0)
+        .arg_u32(m)
+        .arg_u32(768)
+        .launch(g.default_stream())?;
+    launch(&g, "nano_w4", "nano_w4a4_up", [4096 / 128, tiles, 1], 256, &[x4, x4_sf, w1, s1, meta, mid4], &[m, 4096, 768])?;
+    launch(&g, "nano_w4", "nano_w4a4_down_col", [768 / 128, tiles, 1], 128, &[mid4, mid4_sf, w2_col, s2_col, meta, out_w4a4], &[768, 4096])?;
+
+    let (mut b8, mut b4) = (vec![0u8; (slots * 768 * 2) as usize], vec![0u8; (slots * 768 * 2) as usize]);
+    g.copy_d2h(out_w4a8, &mut b8)?;
+    g.copy_d2h(out_w4a4, &mut b4)?;
+    let (mut e2, mut r2) = (0f64, 0f64);
+    for (p, q) in b8.chunks_exact(2).zip(b4.chunks_exact(2)) {
+        let u = half::bf16::from_le_bytes(p.try_into()?).to_f32() as f64;
+        let v = half::bf16::from_le_bytes(q.try_into()?).to_f32() as f64;
+        e2 += (u - v) * (u - v);
+        r2 += u * u;
+    }
+    let rms = (e2 / r2.max(1e-12)).sqrt();
+    eprintln!("w4a4 routed vs w4a8 rel_rms={rms:.5}");
+    assert!(rms < 0.22, "w4a4 routed rel_rms too high: {rms}");
+
+    // 1b. Hybrid W4A8 up (op=3) + W4A4 down_col vs full W4A8 reference.
+    let out_hyb = g.alloc((slots * 768 * 2) as usize)?;
+    launch(&g, "nano_w4", "nano_w4a8_tile", [4096 / 128, tiles, 1], 256, &[x8, x8_sf, w1, s1, meta, mid4], &[m, 4096, 768, 3])?;
+    launch(&g, "nano_w4", "nano_w4a4_down_col", [768 / 128, tiles, 1], 128, &[mid4, mid4_sf, w2_col, s2_col, meta, out_hyb], &[768, 4096])?;
+    let mut bh = vec![0u8; (slots * 768 * 2) as usize];
+    g.copy_d2h(out_hyb, &mut bh)?;
+    let (mut eh2, mut rh2) = (0f64, 0f64);
+    for (p, q) in b8.chunks_exact(2).zip(bh.chunks_exact(2)) {
+        let u = half::bf16::from_le_bytes(p.try_into()?).to_f32() as f64;
+        let v = half::bf16::from_le_bytes(q.try_into()?).to_f32() as f64;
+        eh2 += (u - v) * (u - v);
+        rh2 += u * u;
+    }
+    let hyb_rms = (eh2 / rh2.max(1e-12)).sqrt();
+    eprintln!("w4a8_up+w4a4_down vs w4a8 rel_rms={hyb_rms:.5}");
+    assert!(hyb_rms < 0.06, "w4a8_up+w4a4_down rel_rms too high: {hyb_rms}");
+
+    // 2. O(1) top-64 draft selector guarantees global top-4 survive across 2 rows.
+    let (rows, scan, pitch) = (2u32, 65536u32, VOCAB);
+    let mut logits = vec![-10.0f32; (rows * pitch) as usize];
+    let peaks = [
+        [(13usize, 18.5f32), (1024, 17.0), (50000, 16.5), (65535, 16.0)],
+        [(7usize, 22.0f32), (8, 21.5), (9, 21.0), (10, 20.5)],
+    ];
+    for (r, row_peaks) in peaks.iter().enumerate() {
+        for &(idx, val) in row_peaks {
+            logits[r * pitch as usize + idx] = val;
+        }
+    }
+    let logits_dev = bf(&g, &logits)?;
+    let counts_dev = g.alloc(rows as usize * 8)?;
+    let ids_dev = g.alloc(rows as usize * 2048 * 4)?;
+    launch(
+        &g,
+        "lm_head_q2_exact",
+        "lm_head_q2_top64_draft",
+        [16, rows, 1],
+        256,
+        &[logits_dev, counts_dev, ids_dev],
+        &[scan, pitch],
+    )?;
+    let mut cnt_bytes = vec![0u8; rows as usize * 8];
+    let mut id_bytes = vec![0u8; rows as usize * 2048 * 4];
+    g.copy_d2h(counts_dev, &mut cnt_bytes)?;
+    g.copy_d2h(ids_dev, &mut id_bytes)?;
+    for (r, row_peaks) in peaks.iter().enumerate() {
+        let c0 = u32::from_le_bytes(cnt_bytes[r * 8..r * 8 + 4].try_into()?);
+        let c1 = u32::from_le_bytes(cnt_bytes[r * 8 + 4..r * 8 + 8].try_into()?);
+        assert_eq!((c0, c1), (64, 0));
+        let got: Vec<u32> = id_bytes[r * 2048 * 4..r * 2048 * 4 + 64 * 4]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for &(idx, _) in row_peaks {
+            assert!(got.contains(&(idx as u32)), "row {r} missing peak {idx} in top64: {got:?}");
+        }
+    }
     Ok(())
 }

@@ -5,7 +5,7 @@ impl Engine<'_> {
         let t = |i| self.slot(i);
         let w = |k: &str| self.w.at(&format!("{a}.indexer.{k}"));
         let cache = self.kv.offset(idx * self.cap as usize * 1280);
-        self.qkv(a, m, [4096, 256, 256])?;
+        let _ = self.qkv(a, m, [4096, 256, 256])?;
         for (k, n, i) in [("indexer.wk", 128, 8), ("indexer.weights_proj", 4, 9)] {
             if i == 9 && !indexed {
                 continue;

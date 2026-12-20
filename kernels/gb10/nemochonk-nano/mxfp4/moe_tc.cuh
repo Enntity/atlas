@@ -17,9 +17,32 @@ namespace nano_moe_tc_ns {
 constexpr unsigned NEXP = 512u;
 constexpr unsigned MAX_UNIT_ROWS = 32u;
 constexpr unsigned MAX_UNITS = 544u;    // 512 experts + splits of > 32 hits
-constexpr unsigned UNIT_OFF = 4u;       // meta[0]=U, meta[1]=claim_w1, meta[2]=claim_w2, meta[3]=pad
-constexpr unsigned ORDER_OFF = UNIT_OFF + 3u * MAX_UNITS; // 1636
+constexpr unsigned UNIT_OFF = 9u;       // [0]=U, [1]=w1_nt1, [2]=w2_nt1, [3]=heavy_U, [4]=w1_hvy, [5]=w2_hvy, [6]=multi_U, [7]=sp_c1, [8]=sp_multi
+constexpr unsigned ORDER_OFF = UNIT_OFF + 3u * MAX_UNITS; // 1641
 constexpr unsigned MAX_SLOTS = 1024u;
+
+__device__ __forceinline__ unsigned int ld_cs_u32(const unsigned char* p) {
+    unsigned int v;
+    asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ unsigned short ld_cs_u16(const unsigned char* p) {
+    unsigned short v;
+    asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void e2m1x4_to_float4(unsigned short p, float& w0, float& w1, float& w2, float& w3) {
+    unsigned int h0, h1;
+    unsigned int u = (unsigned int)p;
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %2; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; }"
+        : "=r"(h0), "=r"(h1) : "r"(u));
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    w0 = f0.x; w1 = f0.y; w2 = f1.x; w3 = f1.y;
+}
 
 __device__ __forceinline__ uint2 ld_stream_u2(const unsigned char* p) {
     uint2 v;
@@ -473,10 +496,15 @@ extern "C" __global__ void nano_moe_plan(const int* __restrict__ ids, int* __res
             b += s_bucket[n];
             s_bucket[n] = 0u;
         }
-        meta[0] = (int)b; // total active units U
-        meta[1] = 0;      // atomic work counter for w1
-        meta[2] = 0;      // atomic work counter for w2
-        meta[3] = 0;
+        meta[0] = (int)b;         // total active units U
+        meta[1] = 0;              // atomic work counter for w1 (nt1)
+        meta[2] = 0;              // atomic work counter for w2 (nt1)
+        meta[3] = (int)s_base[8]; // count of heavy units (cnt > 8)
+        meta[4] = 0;              // atomic work counter for heavy w1
+        meta[5] = 0;              // atomic work counter for heavy w2
+        meta[6] = (int)s_base[1]; // count of multi-row units (cnt >= 2)
+        meta[7] = 0;              // atomic work counter for sparse w2 (cnt == 1)
+        meta[8] = 0;              // atomic work counter for sparse w2 (cnt >= 2)
     }
     __syncthreads();
 
@@ -550,13 +578,77 @@ extern "C" __global__ void __launch_bounds__(256) nano_moe_tc(
     }
 }
 
-// Specialized M <= 8 persistent w1 kernel (every active expert has cnt <= 8 -> NT == 1).
+// Heavy-only (cnt > 8) companion to nano_moe_tc_w1_nt1 / w2_nt1 for M = 9..64.
+// Returns immediately when meta[3] == 0 (common case at C=8 where ~99% of active experts have cnt <= 8).
+extern "C" __global__ void __launch_bounds__(256) nano_moe_tc_heavy(
+    const B* __restrict__ x, const unsigned char* __restrict__ w, const unsigned char* __restrict__ s,
+    int* __restrict__ meta, B* __restrict__ out, int down
+) {
+    using namespace nano_moe_tc_ns;
+    const unsigned int heavy = (unsigned int)meta[3];
+    if (heavy == 0u) return;
+
+    __shared__ unsigned int s_pair[256];
+    __shared__ int s_slots[MAX_UNIT_ROWS];
+    __shared__ int s_item;
+    __shared__ union {
+        float w1[2][4][32][4];
+        float w2[8][32][4];
+    } s_red;
+
+    stage_e2m1_pair_lut(s_pair);
+    __syncthreads();
+
+    const unsigned int n_tiles = down ? 48u : 128u;
+    const unsigned int total_items = heavy * n_tiles;
+    int* claim_ptr = meta + (down ? 5 : 4);
+
+    while (true) {
+        if (threadIdx.x == 0u) s_item = atomicAdd(claim_ptr, 1);
+        __syncthreads();
+        const unsigned int item = (unsigned int)s_item;
+        if (item >= total_items) break;
+
+        const unsigned int u = item / n_tiles;
+        const unsigned int ntile = item % n_tiles;
+        const int* desc = meta + UNIT_OFF + 3u * u;
+        const unsigned int expert = (unsigned int)desc[0];
+        const unsigned int off = (unsigned int)desc[1];
+        const unsigned int cnt = (unsigned int)desc[2];
+        if (threadIdx.x < cnt) s_slots[threadIdx.x] = meta[ORDER_OFF + off + threadIdx.x];
+        __syncthreads();
+
+        const unsigned int nt = (cnt + 7u) >> 3;
+        if (down) {
+            const unsigned int n_base = ntile * 16u;
+            switch (nt) {
+                case 2: w2_unit_body<2>(x, w, s, out, s_slots, s_pair, s_red.w2, expert, n_base, cnt); break;
+                case 3: w2_unit_body<3>(x, w, s, out, s_slots, s_pair, s_red.w2, expert, n_base, cnt); break;
+                default: w2_unit_body<4>(x, w, s, out, s_slots, s_pair, s_red.w2, expert, n_base, cnt); break;
+            }
+        } else {
+            const unsigned int n_base = ntile * 32u;
+            switch (nt) {
+                case 2: w1_unit_body<2>(x, w, s, out, s_slots, s_pair, s_red.w1, expert, n_base, cnt); break;
+                case 3: w1_unit_body<3>(x, w, s, out, s_slots, s_pair, s_red.w1, expert, n_base, cnt); break;
+                default: w1_unit_body<4>(x, w, s, out, s_slots, s_pair, s_red.w1, expert, n_base, cnt); break;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Specialized NT=1 persistent w1 kernel for all units with cnt <= 8 (u in [heavy .. U)).
 // Claims 128 channels (2 x 64-ch tiles) per atomic to cut barrier/atomic overhead 4x.
 extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_tc_w1_nt1(
     const B* __restrict__ x, const unsigned char* __restrict__ w, const unsigned char* __restrict__ s,
     int* __restrict__ meta, B* __restrict__ out
 ) {
     using namespace nano_moe_tc_ns;
+    const unsigned int U = (unsigned int)meta[0];
+    const unsigned int heavy = (unsigned int)meta[3];
+    if (heavy >= U) return;
+
     __shared__ unsigned int s_pair[256];
     __shared__ int s_slots[8];
     __shared__ int s_item;
@@ -565,9 +657,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_tc_w1_nt1(
     stage_e2m1_pair_lut(s_pair);
     __syncthreads();
 
-    const unsigned int U = (unsigned int)meta[0];
     constexpr unsigned int ITEMS_PER_EXPERT = 32u; // 4096 / 128
-    const unsigned int total_items = U * ITEMS_PER_EXPERT;
+    const unsigned int total_items = (U - heavy) * ITEMS_PER_EXPERT;
     int* claim_ptr = meta + 1;
 
     while (true) {
@@ -576,7 +667,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_tc_w1_nt1(
         const unsigned int item = (unsigned int)s_item;
         if (item >= total_items) break;
 
-        const unsigned int u = item >> 5;
+        const unsigned int u = heavy + (item >> 5);
         const unsigned int chunk = item & 31u;
         const int* desc = meta + UNIT_OFF + 3u * u;
         const unsigned int expert = (unsigned int)desc[0];
@@ -592,12 +683,16 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_tc_w1_nt1(
     }
 }
 
-// Specialized M <= 8 persistent w2 kernel (NT == 1, 2 warp-groups = 32 ch/tile, 64 ch/claim).
+// Specialized NT=1 persistent w2 kernel for all units with cnt <= 8 (u in [heavy .. U)).
 extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_tc_w2_nt1(
     const B* __restrict__ x, const unsigned char* __restrict__ w, const unsigned char* __restrict__ s,
     int* __restrict__ meta, B* __restrict__ out
 ) {
     using namespace nano_moe_tc_ns;
+    const unsigned int U = (unsigned int)meta[0];
+    const unsigned int heavy = (unsigned int)meta[3];
+    if (heavy >= U) return;
+
     __shared__ unsigned int s_pair[256];
     __shared__ int s_slots[8];
     __shared__ int s_item;
@@ -606,9 +701,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_tc_w2_nt1(
     stage_e2m1_pair_lut(s_pair);
     __syncthreads();
 
-    const unsigned int U = (unsigned int)meta[0];
     constexpr unsigned int ITEMS_PER_EXPERT = 12u; // 768 / 64
-    const unsigned int total_items = U * ITEMS_PER_EXPERT;
+    const unsigned int total_items = (U - heavy) * ITEMS_PER_EXPERT;
     int* claim_ptr = meta + 2;
 
     while (true) {
@@ -617,7 +711,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_tc_w2_nt1(
         const unsigned int item = (unsigned int)s_item;
         if (item >= total_items) break;
 
-        const unsigned int u = item / ITEMS_PER_EXPERT;
+        const unsigned int u = heavy + item / ITEMS_PER_EXPERT;
         const unsigned int chunk = item % ITEMS_PER_EXPERT;
         const int* desc = meta + UNIT_OFF + 3u * u;
         const unsigned int expert = (unsigned int)desc[0];
@@ -630,5 +724,340 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_tc_w2_nt1(
         __syncthreads();
         w2_nt1_tile(x, w, s, out, s_slots, s_pair, s_red, expert, chunk * 64u + 32u, cnt);
         __syncthreads();
+    }
+}
+
+// ── Zero-VRAM in-place w2 column-major transpose + ReLU^2 sparse FC2 decode ──
+// Transposes routed experts.w2 [B, 768, 2048] (row-major [n, k/2]) -> [B, 4096, 384] ([k, n/2])
+// so each active intermediate neuron k occupies 384 contiguous bytes (3 x 128B cache lines).
+// Grid: (64, 6, B), Block: (256, 1, 1).
+extern "C" __global__ void nano_w2_transpose_w(
+    const unsigned char* __restrict__ src,
+    unsigned char* __restrict__ dst
+) {
+    const unsigned int e = blockIdx.z;
+    const unsigned int k0 = blockIdx.x * 64u;
+    const unsigned int n0 = blockIdx.y * 128u;
+    const unsigned int tid = threadIdx.x;
+    __shared__ __align__(4) unsigned char sm[128][36]; // 4-byte aligned, bank-conflict-free
+
+    #pragma unroll
+    for (unsigned int p = 0u; p < 4u; ++p) {
+        const unsigned int idx = p * 256u + tid;
+        const unsigned int nr = idx >> 3;
+        const unsigned int c4 = idx & 7u;
+        *reinterpret_cast<unsigned int*>(&sm[nr][c4 * 4u]) =
+            *reinterpret_cast<const unsigned int*>(
+                src + ((size_t)e * 768u + n0 + nr) * 2048u + (k0 >> 1) + c4 * 4u);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (unsigned int p = 0u; p < 4u; ++p) {
+        const unsigned int idx = p * 256u + tid;
+        const unsigned int kk = idx >> 4;
+        const unsigned int g = idx & 15u;
+        const unsigned int kbyte = kk >> 1;
+        const unsigned int kshift = (kk & 1u) * 4u;
+        unsigned int word = 0u;
+        #pragma unroll
+        for (unsigned int b = 0u; b < 4u; ++b) {
+            const unsigned int lo = (sm[g * 8u + 2u * b][kbyte] >> kshift) & 0xFu;
+            const unsigned int hi = (sm[g * 8u + 2u * b + 1u][kbyte] >> kshift) & 0xFu;
+            word |= (lo | (hi << 4)) << (8u * b);
+        }
+        *reinterpret_cast<unsigned int*>(
+            dst + ((size_t)e * 4096u + k0 + kk) * 384u + (n0 >> 1) + g * 4u) = word;
+    }
+}
+
+// Transposes routed experts.w2 scales [B, 768, 128] ([n, kb]) -> [B, 128, 768] ([kb, n]).
+// Grid: (4, 12, B), Block: (256, 1, 1).
+extern "C" __global__ void nano_w2_transpose_s(
+    const unsigned char* __restrict__ src,
+    unsigned char* __restrict__ dst
+) {
+    const unsigned int e = blockIdx.z;
+    const unsigned int kb0 = blockIdx.x * 32u;
+    const unsigned int n0 = blockIdx.y * 64u;
+    const unsigned int tid = threadIdx.x;
+    __shared__ __align__(4) unsigned char sm[64][36];
+
+    #pragma unroll
+    for (unsigned int p = 0u; p < 2u; ++p) {
+        const unsigned int idx = p * 256u + tid;
+        const unsigned int nr = idx >> 3;
+        const unsigned int c4 = idx & 7u;
+        *reinterpret_cast<unsigned int*>(&sm[nr][c4 * 4u]) =
+            *reinterpret_cast<const unsigned int*>(
+                src + ((size_t)e * 768u + n0 + nr) * 128u + kb0 + c4 * 4u);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (unsigned int p = 0u; p < 2u; ++p) {
+        const unsigned int idx = p * 256u + tid;
+        const unsigned int kk = idx >> 4;
+        const unsigned int g = idx & 15u;
+        const unsigned int word =
+            (unsigned int)sm[g * 4u + 0u][kk]
+            | ((unsigned int)sm[g * 4u + 1u][kk] << 8)
+            | ((unsigned int)sm[g * 4u + 2u][kk] << 16)
+            | ((unsigned int)sm[g * 4u + 3u][kk] << 24);
+        *reinterpret_cast<unsigned int*>(
+            dst + ((size_t)e * 128u + kb0 + kk) * 768u + n0 + g * 4u) = word;
+    }
+}
+
+// Persistent 8-warp split-K ReLU^2 sparse FC2 for single-hit units (cnt == 1, u in [multi .. U)).
+// 256 threads (8 warps splitting K = 4096 into 16 K-blocks/warp), each lane owns 4 contiguous
+// output channels (uint16_t = 64B/warp coalesced weights, uint32_t = 128B/warp coalesced scales),
+// 6 tiles/expert (60 CTAs at M=1 -> saturates all 48 SMs, 4 KB SMEM, 6 blocks/SM occupancy).
+// Grid: (192, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 6) nano_moe_sparse_w2_c1(
+    const B* __restrict__ x,
+    const unsigned char* __restrict__ w_col,
+    const unsigned char* __restrict__ s_col,
+    int* __restrict__ meta,
+    B* __restrict__ out
+) {
+    using namespace nano_moe_tc_ns;
+    const unsigned int U = (unsigned int)meta[0];
+    const unsigned int multi = (unsigned int)meta[6];
+    if (multi >= U) return;
+
+    __shared__ int s_item;
+    __shared__ float s_red[8][32][4];
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    constexpr unsigned int NTILES = 6u; // 768 / 128
+    const unsigned int total_items = (U - multi) * NTILES;
+    int* claim_ptr = meta + 7;
+
+    while (true) {
+        if (tid == 0u) s_item = atomicAdd(claim_ptr, 1);
+        __syncthreads();
+        const unsigned int item = (unsigned int)s_item;
+        if (item >= total_items) break;
+
+        const unsigned int u = multi + item / NTILES;
+        const unsigned int ntile = item % NTILES;
+        const int* desc = meta + UNIT_OFF + 3u * u;
+        const unsigned int expert = (unsigned int)desc[0];
+        const unsigned int slot0 = (unsigned int)meta[ORDER_OFF + desc[1]];
+        const unsigned short* x0_u16 = reinterpret_cast<const unsigned short*>(x + (size_t)slot0 * 4096u);
+
+        const unsigned int n_base = ntile * 128u;
+        const unsigned char* ew = w_col + (size_t)expert * (4096u * 384u) + (size_t)ntile * 64u + 2u * lane;
+        const unsigned char* es = s_col + (size_t)expert * (128u * 768u) + n_base + 4u * lane;
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+
+        for (unsigned int kb = warp; kb < 128u; kb += 8u) {
+            const unsigned int kl = (kb << 5) + lane;
+            const unsigned short bits = __ldg(x0_u16 + kl);
+            unsigned int mask = __ballot_sync(0xffffffffu, (bits & 0x7FFFu) != 0u);
+            if (!mask) continue;
+
+            const float xv_lane = __bfloat162float(__ushort_as_bfloat16(bits));
+            const unsigned int sc32 = ld_cs_u32(es + (size_t)kb * 768u);
+            const unsigned int k_base = kb << 5;
+            unsigned int b = (unsigned int)__ffs((int)mask) - 1u;
+            mask &= mask - 1u;
+            unsigned short w_cur = ld_cs_u16(ew + (size_t)(k_base + b) * 384u);
+            float blk[4] = {0.f, 0.f, 0.f, 0.f};
+
+            while (mask) {
+                const unsigned int bn = (unsigned int)__ffs((int)mask) - 1u;
+                mask &= mask - 1u;
+                const unsigned short w_nxt = ld_cs_u16(ew + (size_t)(k_base + bn) * 384u);
+                const float xk = __shfl_sync(0xffffffffu, xv_lane, (int)b);
+                float w0, w1, w2, w3;
+                e2m1x4_to_float4(w_cur, w0, w1, w2, w3);
+                blk[0] = fmaf(xk, w0, blk[0]); blk[1] = fmaf(xk, w1, blk[1]);
+                blk[2] = fmaf(xk, w2, blk[2]); blk[3] = fmaf(xk, w3, blk[3]);
+                b = bn;
+                w_cur = w_nxt;
+            }
+            {
+                const float xk = __shfl_sync(0xffffffffu, xv_lane, (int)b);
+                float w0, w1, w2, w3;
+                e2m1x4_to_float4(w_cur, w0, w1, w2, w3);
+                blk[0] = fmaf(xk, w0, blk[0]); blk[1] = fmaf(xk, w1, blk[1]);
+                blk[2] = fmaf(xk, w2, blk[2]); blk[3] = fmaf(xk, w3, blk[3]);
+            }
+            acc[0] = fmaf(blk[0], __uint_as_float((sc32 & 0xFFu) << 23), acc[0]);
+            acc[1] = fmaf(blk[1], __uint_as_float(((sc32 >> 8) & 0xFFu) << 23), acc[1]);
+            acc[2] = fmaf(blk[2], __uint_as_float(((sc32 >> 16) & 0xFFu) << 23), acc[2]);
+            acc[3] = fmaf(blk[3], __uint_as_float((sc32 >> 24) << 23), acc[3]);
+        }
+
+        s_red[warp][lane][0] = acc[0];
+        s_red[warp][lane][1] = acc[1];
+        s_red[warp][lane][2] = acc[2];
+        s_red[warp][lane][3] = acc[3];
+        __syncthreads();
+        if (warp == 0u) {
+            float v[4];
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                v[c] = s_red[0][lane][c] + s_red[1][lane][c] + s_red[2][lane][c] + s_red[3][lane][c]
+                     + s_red[4][lane][c] + s_red[5][lane][c] + s_red[6][lane][c] + s_red[7][lane][c];
+            }
+            const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0], v[1]);
+            const __nv_bfloat162 p1 = __floats2bfloat162_rn(v[2], v[3]);
+            *reinterpret_cast<uint2*>(out + (size_t)slot0 * 768u + n_base + 4u * lane) =
+                make_uint2(*reinterpret_cast<const unsigned int*>(&p0),
+                           *reinterpret_cast<const unsigned int*>(&p1));
+        }
+        __syncthreads();
+    }
+}
+
+// Persistent 8-warp split-K ReLU^2 sparse FC2 for multi-hit units (cnt >= 2, u in [0 .. multi)).
+// Processes hits in chunks of up to 4 rows, sharing 1 coalesced 64B weight load & 128B scale load
+// across all rows in the chunk while skipping neurons zero in all rows of the chunk.
+// Grid: (192, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_sparse_w2_multi(
+    const B* __restrict__ x,
+    const unsigned char* __restrict__ w_col,
+    const unsigned char* __restrict__ s_col,
+    int* __restrict__ meta,
+    B* __restrict__ out
+) {
+    using namespace nano_moe_tc_ns;
+    const unsigned int multi = (unsigned int)meta[6];
+    if (multi == 0u) return;
+
+    __shared__ int s_slots[MAX_UNIT_ROWS];
+    __shared__ int s_item;
+    __shared__ float s_red[8][32][4];
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    constexpr unsigned int NTILES = 6u;
+    const unsigned int total_items = multi * NTILES;
+    int* claim_ptr = meta + 8;
+
+    while (true) {
+        if (tid == 0u) s_item = atomicAdd(claim_ptr, 1);
+        __syncthreads();
+        const unsigned int item = (unsigned int)s_item;
+        if (item >= total_items) break;
+
+        const unsigned int u = item / NTILES;
+        const unsigned int ntile = item % NTILES;
+        const int* desc = meta + UNIT_OFF + 3u * u;
+        const unsigned int expert = (unsigned int)desc[0];
+        const unsigned int off = (unsigned int)desc[1];
+        const unsigned int cnt = (unsigned int)desc[2];
+        if (tid < cnt) s_slots[tid] = meta[ORDER_OFF + off + tid];
+        __syncthreads();
+
+        const unsigned int n_base = ntile * 128u;
+        const unsigned char* ew = w_col + (size_t)expert * (4096u * 384u) + (size_t)ntile * 64u + 2u * lane;
+        const unsigned char* es = s_col + (size_t)expert * (128u * 768u) + n_base + 4u * lane;
+
+        for (unsigned int r_off = 0u; r_off < cnt; r_off += 4u) {
+            const unsigned int rc = min(4u, cnt - r_off);
+            const unsigned short* xp[4];
+            #pragma unroll
+            for (unsigned int r = 0u; r < 4u; ++r) {
+                const unsigned int sl = (unsigned int)s_slots[r_off + (r < rc ? r : 0u)];
+                xp[r] = reinterpret_cast<const unsigned short*>(x + (size_t)sl * 4096u);
+            }
+            float acc[4][4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = 0.f;
+
+            for (unsigned int kb = warp; kb < 128u; kb += 8u) {
+                const unsigned int kl = (kb << 5) + lane;
+                float xv[4];
+                unsigned int any_nz = 0u;
+                #pragma unroll
+                for (unsigned int r = 0u; r < 4u; ++r) {
+                    if (r < rc) {
+                        const unsigned short bits = __ldg(xp[r] + kl);
+                        any_nz |= (bits & 0x7FFFu);
+                        xv[r] = __bfloat162float(__ushort_as_bfloat16(bits));
+                    } else {
+                        xv[r] = 0.f;
+                    }
+                }
+                unsigned int mask = __ballot_sync(0xffffffffu, any_nz != 0u);
+                if (!mask) continue;
+
+                const unsigned int sc32 = ld_cs_u32(es + (size_t)kb * 768u);
+                const float sc0 = __uint_as_float((sc32 & 0xFFu) << 23);
+                const float sc1 = __uint_as_float(((sc32 >> 8) & 0xFFu) << 23);
+                const float sc2 = __uint_as_float(((sc32 >> 16) & 0xFFu) << 23);
+                const float sc3 = __uint_as_float((sc32 >> 24) << 23);
+                const unsigned int k_base = kb << 5;
+                unsigned int b = (unsigned int)__ffs((int)mask) - 1u;
+                mask &= mask - 1u;
+                unsigned short w_cur = ld_cs_u16(ew + (size_t)(k_base + b) * 384u);
+
+                while (mask) {
+                    const unsigned int bn = (unsigned int)__ffs((int)mask) - 1u;
+                    mask &= mask - 1u;
+                    const unsigned short w_nxt = ld_cs_u16(ew + (size_t)(k_base + bn) * 384u);
+                    float w0, w1, w2, w3;
+                    e2m1x4_to_float4(w_cur, w0, w1, w2, w3);
+                    w0 *= sc0; w1 *= sc1; w2 *= sc2; w3 *= sc3;
+                    #pragma unroll
+                    for (unsigned int r = 0u; r < 4u; ++r) {
+                        const float xk = __shfl_sync(0xffffffffu, xv[r], (int)b);
+                        acc[r][0] = fmaf(xk, w0, acc[r][0]);
+                        acc[r][1] = fmaf(xk, w1, acc[r][1]);
+                        acc[r][2] = fmaf(xk, w2, acc[r][2]);
+                        acc[r][3] = fmaf(xk, w3, acc[r][3]);
+                    }
+                    b = bn;
+                    w_cur = w_nxt;
+                }
+                {
+                    float w0, w1, w2, w3;
+                    e2m1x4_to_float4(w_cur, w0, w1, w2, w3);
+                    w0 *= sc0; w1 *= sc1; w2 *= sc2; w3 *= sc3;
+                    #pragma unroll
+                    for (unsigned int r = 0u; r < 4u; ++r) {
+                        const float xk = __shfl_sync(0xffffffffu, xv[r], (int)b);
+                        acc[r][0] = fmaf(xk, w0, acc[r][0]);
+                        acc[r][1] = fmaf(xk, w1, acc[r][1]);
+                        acc[r][2] = fmaf(xk, w2, acc[r][2]);
+                        acc[r][3] = fmaf(xk, w3, acc[r][3]);
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (unsigned int r = 0u; r < 4u; ++r) {
+                if (r < rc) {
+                    if (r > 0u) __syncthreads();
+                    s_red[warp][lane][0] = acc[r][0];
+                    s_red[warp][lane][1] = acc[r][1];
+                    s_red[warp][lane][2] = acc[r][2];
+                    s_red[warp][lane][3] = acc[r][3];
+                    __syncthreads();
+                    if (warp == 0u) {
+                        float v[4];
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            v[c] = s_red[0][lane][c] + s_red[1][lane][c] + s_red[2][lane][c] + s_red[3][lane][c]
+                                 + s_red[4][lane][c] + s_red[5][lane][c] + s_red[6][lane][c] + s_red[7][lane][c];
+                        }
+                        const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0], v[1]);
+                        const __nv_bfloat162 p1 = __floats2bfloat162_rn(v[2], v[3]);
+                        const unsigned int sl = (unsigned int)s_slots[r_off + r];
+                        *reinterpret_cast<uint2*>(out + (size_t)sl * 768u + n_base + 4u * lane) =
+                            make_uint2(*reinterpret_cast<const unsigned int*>(&p0),
+                                       *reinterpret_cast<const unsigned int*>(&p1));
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
 }
