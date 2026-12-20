@@ -84,6 +84,7 @@ top_n_sigma = 0.0
 presence_penalty = 0.0
 
 [behavior]
+use_sampling_presets_for_core = true
 spec_think = true
 thinking_default = false
 thinking_in_tools = true

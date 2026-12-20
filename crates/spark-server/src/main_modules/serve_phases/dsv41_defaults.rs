@@ -305,4 +305,30 @@ mod tests {
             DEFAULT_REQUEST_TIMEOUT_SECS
         );
     }
+
+    #[test]
+    fn dsv41_model_toml_sampling_and_guardrails_are_active() {
+        let Some(ptx) = atlas_kernels::ptx_for_exact_target("deepseek-v4.1-flash", "nvfp4") else {
+            return;
+        };
+        assert!(ptx.behavior.use_sampling_presets_for_core);
+        assert_eq!(ptx.behavior.max_thinking_budget, 131_072);
+        assert!(ptx.behavior.cap_thinking_at_max_tokens);
+        assert!(ptx.behavior.enable_think_loop_watchdog);
+        assert_eq!(ptx.behavior.think_loop_min_repeats, 5);
+        assert!(!ptx.behavior.enable_loop_watchdog);
+        assert!(!ptx.behavior.enable_stream_loop_guards);
+        for (cat, expected_top_p) in [
+            (ptx.sampling.thinking_text, 1.0_f32),
+            (ptx.sampling.thinking_coding, 1.0_f32),
+            (ptx.sampling.tools, 1.0_f32),
+            (ptx.sampling.non_thinking, 0.95_f32),
+        ] {
+            assert_eq!(cat.temperature, 1.0);
+            assert_eq!(cat.top_p, expected_top_p);
+            assert_eq!(cat.top_k, 0);
+            assert_eq!(cat.min_p, Some(0.0));
+            assert_eq!(cat.top_n_sigma, Some(0.0));
+        }
+    }
 }
