@@ -113,7 +113,10 @@ impl Engine<'_> {
             w.transpose_w2_inplace(gpu, &blocks, draft)?;
             w.build_sparse_bf16_w2(gpu, &blocks)?;
         }
-        let cert_mode = screen && w.nv4.is_empty();
+        // Use the 0-ULP certified INT8 LM head in Spark mode too (unless NANO_CERT_HEAD=0);
+        // the uncertified 2-bit screen can drop exact argmax tokens and trigger greedy loops.
+        let cert_mode = screen
+            && (w.nv4.is_empty() || std::env::var("NANO_CERT_HEAD").as_deref() != Ok("0"));
         let cap = if dynamic {
             pages::rounded(cap as usize) as u32
         } else {
