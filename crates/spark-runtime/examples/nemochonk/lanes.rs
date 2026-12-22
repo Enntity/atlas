@@ -60,7 +60,291 @@ fn mtp_batch_k(n: usize, strict: bool) -> usize {
     }
 }
 
+fn df2_batch_k(n: usize) -> usize {
+    if n == 2 {
+        std::env::var("NANO_DF2_BATCH_C2_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(3)
+            .clamp(1, 7)
+    } else if n <= 4 {
+        std::env::var("NANO_DF2_BATCH_C4_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(3)
+            .clamp(1, 7)
+    } else {
+        std::env::var("NANO_DF2_BATCH_C8_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 7)
+    }
+}
+
 impl Engine<'_> {
+    fn verify_df2_lanes_k(&self, indexed: bool, k: u32) -> Result<()> {
+        let g = self.gpu;
+        let n = self.parallel;
+        let s = k + 1;
+        let stage = |name, blocks, y, threads, p: &[P], args: &[u32]| {
+            launch(g, "nano", name, [blocks, y, 1], threads, p, args)
+        };
+        stage(
+            "nano_lanes_input",
+            n,
+            1,
+            256,
+            &[self.slot(2), self.slot(25), self.token(), self.pos()],
+            &[],
+        )?;
+        self.prime(n)?;
+        stage(
+            "nano_lanes_pack_suffix_k",
+            1,
+            1,
+            32,
+            &[self.token(), self.pos()],
+            &[n, k, 0],
+        )?;
+        self.trunk(n * s, indexed)?;
+        self.score(0, n * s, true, VOCAB, false)?;
+        self.verify_lanes_commit_and_prime(n, k)
+    }
+    fn verify_df2_tree(&self, indexed: bool, s: u32, sample: bool) -> Result<()> {
+        let g = self.gpu;
+        let df2 = self
+            .dflash2
+            .as_ref()
+            .context("verify_df2_tree without dflash2")?;
+        let stage = |name, blocks, y, threads, p: &[P], args: &[u32]| {
+            launch(g, "nano", name, [blocks, y, 1], threads, p, args)
+        };
+        // Prime MTP layer-0 KV at position P-1 so MTP stays 100% synced for instant multi-lane handoff.
+        stage(
+            "nano_lanes_input",
+            1,
+            1,
+            256,
+            &[self.slot(2), self.slot(25), self.token(), self.pos()],
+            &[],
+        )?;
+        self.prime(1)?;
+        stage(
+            "nano_tree_pack",
+            1,
+            1,
+            32,
+            &[self.token(), self.pos(), self.tree_meta],
+            &[s],
+        )?;
+        self.trunk(s, indexed)?;
+        if sample {
+            self.score_df2_tree_sample(s, self.tree_meta, df2.spec_buf, self.win_path)?;
+        } else {
+            self.score(0, s, true, VOCAB, false)?;
+            stage(
+                "nano_tree_pick_greedy",
+                1,
+                1,
+                32,
+                &[self.token(), self.pos(), self.tree_meta, self.win_path],
+                &[s],
+            )?;
+        }
+        stage(
+            "nano_tree_commit_snap",
+            256,
+            1,
+            256,
+            &[
+                self.recurrent,
+                self.saved,
+                self.k_snap,
+                self.win_path,
+                self.token(),
+                self.pos(),
+            ],
+            &[],
+        )?;
+        stage(
+            "nano_tree_commit_kv",
+            8,
+            16,
+            256,
+            &[self.kv, self.tree_kv, self.pos(), self.win_path, self.token()],
+            &[self.cap],
+        )?;
+        launch(
+            g,
+            "dflash2_nano",
+            "df2_gather_taps",
+            [16, 5, 1],
+            256,
+            &[df2.tap_buf, self.win_path, self.token()],
+            &[],
+        )?;
+        stage(
+            "nano_tree_prep_prime",
+            1,
+            1,
+            256,
+            &[
+                self.slot(2),
+                self.slot(25),
+                self.slot(19),
+                self.token(),
+                self.pos(),
+                self.win_path,
+            ],
+            &[s],
+        )?;
+        g.copy_d2d_async(
+            self.slot(19),
+            self.slot(2),
+            (s - 1) as usize * 6144,
+            g.default_stream(),
+        )?;
+        self.prime(s - 1)
+    }
+
+    fn verify_df2_sample_k(&self, indexed: bool, k: u32) -> Result<()> {
+        let g = self.gpu;
+        let s = k + 1;
+        let spec_buf = self
+            .dflash2
+            .as_ref()
+            .context("verify_df2_sample_k without dflash2")?
+            .spec_buf;
+        let stage = |name, blocks, y, threads, p: &[P], args: &[u32]| {
+            launch(g, "nano", name, [blocks, y, 1], threads, p, args)
+        };
+        stage(
+            "nano_lanes_input",
+            1,
+            1,
+            256,
+            &[self.slot(2), self.slot(25), self.token(), self.pos()],
+            &[],
+        )?;
+        self.prime(1)?;
+        stage(
+            "nano_lanes_pack_df2",
+            1,
+            1,
+            32,
+            &[self.token(), self.pos()],
+            &[k],
+        )?;
+        self.trunk(s, indexed)?;
+        self.score_df2_spec_sample(k, spec_buf)?;
+        stage(
+            "nano_lanes_commit_snap",
+            256,
+            1,
+            256,
+            &[
+                self.recurrent,
+                self.saved,
+                self.k_snap,
+                self.token(),
+                self.pos(),
+            ],
+            &[],
+        )?;
+        stage(
+            "nano_df2_prep_prime",
+            1,
+            1,
+            256,
+            &[
+                self.slot(2),
+                self.slot(25),
+                self.slot(19),
+                self.token(),
+                self.pos(),
+            ],
+            &[k],
+        )?;
+        g.copy_d2d_async(
+            self.slot(19),
+            self.slot(2),
+            k as usize * 6144,
+            g.default_stream(),
+        )?;
+        self.prime(k)
+    }
+
+    fn verify_df2_k(&self, indexed: bool, k: u32) -> Result<()> {
+        let g = self.gpu;
+        let s = k + 1;
+        let stage = |name, blocks, y, threads, p: &[P], args: &[u32]| {
+            launch(g, "nano", name, [blocks, y, 1], threads, p, args)
+        };
+        stage(
+            "nano_lanes_input",
+            1,
+            1,
+            256,
+            &[self.slot(2), self.slot(25), self.token(), self.pos()],
+            &[],
+        )?;
+        self.prime(1)?;
+        stage(
+            "nano_lanes_pack_df2",
+            1,
+            1,
+            32,
+            &[self.token(), self.pos()],
+            &[k],
+        )?;
+        self.trunk(s, indexed)?;
+        self.score(0, s, true, VOCAB, false)?;
+        stage(
+            "nano_lanes_pick_df2",
+            1,
+            1,
+            32,
+            &[self.token(), self.pos()],
+            &[k],
+        )?;
+        stage(
+            "nano_lanes_commit_snap",
+            256,
+            1,
+            256,
+            &[
+                self.recurrent,
+                self.saved,
+                self.k_snap,
+                self.token(),
+                self.pos(),
+            ],
+            &[],
+        )?;
+        stage(
+            "nano_df2_prep_prime",
+            1,
+            1,
+            256,
+            &[
+                self.slot(2),
+                self.slot(25),
+                self.slot(19),
+                self.token(),
+                self.pos(),
+            ],
+            &[k],
+        )?;
+        g.copy_d2d_async(
+            self.slot(19),
+            self.slot(2),
+            k as usize * 6144,
+            g.default_stream(),
+        )?;
+        self.prime(k)
+    }
+
     fn verify_lanes_commit_and_prime(&self, n: u32, k: u32) -> Result<()> {
         let g = self.gpu;
         let stage = |name, blocks, y, threads, p: &[P], args: &[u32]| {
@@ -323,6 +607,7 @@ pub(super) struct Lane {
     pub(super) suffix: SuffixCache,
     pub(super) suffix_cooldown: u8,
     pub(super) hist_synced: usize,
+    pub(super) df2_ema: f32,
 }
 
 impl Lane {
@@ -344,6 +629,7 @@ impl Lane {
             suffix,
             suffix_cooldown: 0,
             hist_synced: 0,
+            df2_ema: 2.0,
         }
     }
 
@@ -408,23 +694,50 @@ impl Session<'_> {
             11..=16 => u32::from(mode - 8), // Tier-0 suffix bypass: K = mode - 9, step = K + 1
             20 | 21 => 8,                   // Tier-1 hybrid MTP-(2|3) + GPU suffix -> K = 7
             22 => 4,                        // Tier-1 batched hybrid MTP-2 + 1 GPU suffix -> K = 3
+            31..=45 => u32::from(mode - 29), // DFlash2 greedy: K = mode - 30, step = K + 1
+            51..=65 => u32::from(mode - 49), // DFlash2 stochastic: K = mode - 50, step = K + 1
+            71..=85 => u32::from(mode - 69), // Tree-DFlash2 greedy: S = mode - 69 (2..=16)
+            91..=105 => u32::from(mode - 89), // Tree-DFlash2 stochastic: S = mode - 89 (2..=16)
+            111..=117 => u32::from(mode - 109), // Batched multi-lane DFlash2 greedy: K = mode - 110, step = K + 1
             1 => 2,
             _ => 1,
         };
+        let is_tree = (71..=85).contains(&mode) || (91..=105).contains(&mode);
+        let is_df2 = (31..=45).contains(&mode)
+            || (51..=65).contains(&mode)
+            || is_tree
+            || (111..=117).contains(&mode)
+            || (mode == 2 && self.engine.dflash2.is_some() && n <= dflash2::DF2_BATCH_MAX);
         let run_step = |e: &Engine<'_>| match mode {
             3..=8 => e.verify_lanes_k(indexed, u32::from(mode - 1)),
             11..=16 => e.verify_lanes_suffix_k(indexed, u32::from(mode - 9)),
             20 => e.verify_lanes_hybrid_k(indexed, 2, 7),
             21 => e.verify_lanes_hybrid_k(indexed, 3, 7),
             22 => e.verify_lanes_hybrid_k(indexed, 2, 3),
+            31..=45 => e.verify_df2_k(indexed, u32::from(mode - 30)),
+            51..=65 => e.verify_df2_sample_k(indexed, u32::from(mode - 50)),
+            71..=85 => e.verify_df2_tree(indexed, u32::from(mode - 69), false),
+            91..=105 => e.verify_df2_tree(indexed, u32::from(mode - 89), true),
+            111..=117 => e.verify_df2_lanes_k(indexed, u32::from(mode - 110)),
             1 => e.verify_lanes(indexed),
             2 => e.verify_lanes_direct(indexed, true),
             _ => e.verify_lanes_direct(indexed, false),
         };
-        if g.debug_sync_kernels() {
+        let prof_all = std::env::var("NANO_PROFILE").as_deref() == Ok("2");
+        if g.debug_sync_kernels() || prof_all {
             self.engine.parallel = n as u32;
             self.engine.mtp_step = step;
-            let res = run_step(&self.engine);
+            self.engine.tree_mode = is_tree;
+            if is_df2 {
+                self.engine.capture_taps = true;
+                self.engine.capture_tap_off = 0;
+                self.engine.capture_tap_cnt = step * n as u32;
+            }
+            let res = profile::run(step * n as u32, stream, || run_step(&self.engine));
+            self.engine.tree_mode = false;
+            self.engine.capture_taps = false;
+            self.engine.capture_tap_off = 0;
+            self.engine.capture_tap_cnt = 0;
             self.engine.parallel = 0;
             self.engine.mtp_step = 1;
             return res;
@@ -435,6 +748,12 @@ impl Session<'_> {
         }
         self.engine.parallel = n as u32;
         self.engine.mtp_step = step;
+        self.engine.tree_mode = is_tree;
+        if is_df2 {
+            self.engine.capture_taps = true;
+            self.engine.capture_tap_off = 0;
+            self.engine.capture_tap_cnt = step * n as u32;
+        }
         let capture = (|| -> Result<GraphHandle> {
             g.begin_capture(stream)?;
             run_step(&self.engine)?;
@@ -443,6 +762,10 @@ impl Session<'_> {
         if capture.is_err() {
             g.abort_capture_if_active(stream);
         }
+        self.engine.tree_mode = false;
+        self.engine.capture_taps = false;
+        self.engine.capture_tap_off = 0;
+        self.engine.capture_tap_cnt = 0;
         self.engine.parallel = 0;
         self.engine.mtp_step = 1;
         let handle = capture?;
@@ -503,8 +826,155 @@ impl Session<'_> {
             }
         }
 
+        let df2_prof = std::env::var("NANO_DF2_PROFILE").as_deref() == Ok("1");
+        let t_df2_propose = if df2_prof { Some(Instant::now()) } else { None };
+        let mut is_df2 = false;
+        let mut is_df2_batch = false;
+        let mut is_df2_sample = false;
+        let mut is_df2_tree = false;
+        let mut df2_tree_s = 0usize;
+        let mut df2_batch_k_used = 0usize;
+        let mut df2_drafts: Vec<u32> = Vec::new();
+        if single
+            && min_headroom >= 1
+            && let Some(df2) = &self.engine.dflash2
+        {
+            let slot = live[0].0;
+            let l = &live[0].3;
+            let sample_ok = l.req.sample.is_none() || !self.engine.cert_q.is_null();
+            if sample_ok && slot < df2.lane_ctx_len.len() && df2.lane_ctx_len[slot] == l.position()
+            {
+                let anchor = *l.ids.last().unwrap();
+                if df2.tree_rows >= 4 {
+                    let base_s = if df2.adapt_tree {
+                        if l.df2_ema >= 2.5 {
+                            8usize
+                        } else {
+                            6usize
+                        }
+                    } else {
+                        df2.tree_rows
+                    };
+                    let want_s = base_s.min(max_rows).min(min_headroom + 1).min(16);
+                    let max_d = min_headroom.min(want_s - 1).min(15);
+                    if want_s >= 2 && max_d >= 1 {
+                        let s = df2.propose_tree(
+                            g,
+                            self.engine.w.at("tok_embeddings.weight"),
+                            self.engine.cert_q,
+                            self.engine.cert_scale,
+                            self.engine.w.at("output.weight"),
+                            self.engine.cert_q4,
+                            slot,
+                            anchor,
+                            want_s,
+                            max_d,
+                            l.req.sample.map(|sp| sp[0]),
+                            self.engine.tree_meta,
+                        )?;
+                        df2_tree_s = s;
+                        is_df2 = true;
+                        is_df2_tree = true;
+                        is_df2_sample = l.req.sample.is_some();
+                    }
+                } else {
+                    let want_k = df2
+                        .df2_k
+                        .min(min_headroom)
+                        .min(max_rows.saturating_sub(1))
+                        .min(15);
+                    if want_k >= 1 {
+                        if let Some(sp) = l.req.sample {
+                            df2_drafts = df2.propose_stochastic(
+                                g,
+                                self.engine.w.at("tok_embeddings.weight"),
+                                self.engine.cert_q,
+                                self.engine.cert_scale,
+                                self.engine.w.at("output.weight"),
+                                self.engine.cert_q4,
+                                slot,
+                                anchor,
+                                want_k,
+                                sp,
+                            )?;
+                            is_df2 = true;
+                            is_df2_sample = true;
+                        } else {
+                            let chain = df2.propose_chain(
+                                g,
+                                self.engine.w.at("tok_embeddings.weight"),
+                                self.engine.cert_q,
+                                self.engine.cert_scale,
+                                self.engine.w.at("output.weight"),
+                                self.engine.cert_q4,
+                                slot,
+                                anchor,
+                                l.req.eos,
+                            )?;
+                            df2_drafts = chain[..want_k].to_vec();
+                            is_df2 = true;
+                        }
+                    }
+                }
+            }
+        } else if !single
+            && !any_sample
+            && min_headroom >= 1
+            && let Some(df2) = &self.engine.dflash2
+            && n <= df2.batch_max_lanes
+        {
+            let all_ready = live.iter().all(|(slot, _, _, l)| {
+                *slot < df2.lane_ctx_len.len() && df2.lane_ctx_len[*slot] == l.position()
+            });
+            if all_ready {
+                let want_k = df2_batch_k(n)
+                    .min(min_headroom)
+                    .min((max_rows / n).saturating_sub(1))
+                    .min((32 / n).saturating_sub(1))
+                    .min(df2.batch_blk.saturating_sub(1))
+                    .min(7);
+                if want_k >= 1 {
+                    let lane_pairs: Vec<(usize, u32)> = live
+                        .iter()
+                        .map(|(slot, _, _, l)| (*slot, *l.ids.last().unwrap()))
+                        .collect();
+                    df2.propose_batch_greedy(
+                        g,
+                        self.engine.w.at("tok_embeddings.weight"),
+                        self.engine.cert_q,
+                        self.engine.cert_scale,
+                        self.engine.w.at("output.weight"),
+                        self.engine.cert_q4,
+                        &lane_pairs,
+                        want_k,
+                        self.engine.token(),
+                    )?;
+                    df2_batch_k_used = want_k;
+                    is_df2_batch = true;
+                }
+            }
+        }
+
         let mut is_hybrid = false;
-        let (target_k, mode): (usize, u8) = if any_sample || n > self.mtp_max_lanes || max_k == 0 {
+        let (target_k, mode): (usize, u8) = if is_df2_batch {
+            (df2_batch_k_used, (110 + df2_batch_k_used) as u8)
+        } else if is_df2_tree {
+            let k = df2_tree_s - 1;
+            let m = if is_df2_sample {
+                (89 + df2_tree_s) as u8
+            } else {
+                (69 + df2_tree_s) as u8
+            };
+            (k, m)
+        } else if is_df2 {
+            let k = df2_drafts.len();
+            let m = if is_df2_sample {
+                (50 + k) as u8
+            } else {
+                (30 + k) as u8
+            };
+            (k, m)
+        } else if any_sample || n > self.mtp_max_lanes || max_k == 0 {
             (0, if any_sample { 2 } else { 0 })
         } else if suffix_bypass_k >= 2 {
             (suffix_bypass_k, (suffix_bypass_k + 9) as u8)
@@ -546,12 +1016,24 @@ impl Session<'_> {
             (k, k as u8)
         };
 
-        if any_sample {
+        if is_df2_sample {
+            let [temp, min_p] = live[0].3.req.sample.unwrap();
+            let mut pbuf = Vec::with_capacity((target_k + 1) * 16);
+            for _ in 0..=target_k {
+                pbuf.extend_from_slice(&temp.to_le_bytes());
+                pbuf.extend_from_slice(&min_p.to_le_bytes());
+                pbuf.extend_from_slice(&0u64.to_le_bytes());
+            }
+            g.copy_h2d(&pbuf, self.engine.sample_params)?;
+        } else if any_sample {
             let specs: Vec<_> = live.iter().map(|(_, _, _, l)| l.req.sample).collect();
             let params = sampling::pack_params(&specs)?;
             g.copy_h2d(&params, self.engine.sample_params)?;
         }
-        if suffix_bypass_k >= 2 {
+        if is_df2 && !is_df2_tree {
+            let dbytes: Vec<u8> = df2_drafts.iter().flat_map(|v| v.to_le_bytes()).collect();
+            g.copy_h2d(&dbytes, self.engine.token().offset(DRAFT_OFF_BYTES))?;
+        } else if !is_df2 && !is_df2_batch && suffix_bypass_k >= 2 {
             let mut dwords = vec![0u32; n * 8];
             for (li, prop) in suffix_drafts.iter().enumerate() {
                 for j in 0..suffix_bypass_k {
@@ -583,12 +1065,147 @@ impl Session<'_> {
         }
         let bytes: Vec<_> = cmd.into_iter().flat_map(u32::to_le_bytes).collect();
         g.copy_h2d(&bytes, self.engine.pos())?;
+        let propose_ms = t_df2_propose.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+        let t_df2_verify = if df2_prof && (is_df2 || is_df2_batch) {
+            Some(Instant::now())
+        } else {
+            None
+        };
         self.lane_graph(n, indexed, mode)?;
 
+        if is_df2_batch {
+            let mut results = [0u8; 8 * 64];
+            g.copy_d2h(
+                self.engine.token().offset(OUT_OFF_BYTES),
+                &mut results[..n * 64],
+            )?;
+            let verify_ms = t_df2_verify.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+            let mut ingest_items = Vec::with_capacity(n);
+            let mut tot_acc = 0usize;
+            for (li, ((slot, tag, start, l), row)) in live
+                .iter_mut()
+                .zip(results.chunks_exact(64))
+                .enumerate()
+            {
+                let read = |i: usize| u32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap());
+                let accepted = read(0) as usize;
+                ensure!(accepted <= target_k, "invalid batched DFlash2 accept count");
+                tot_acc += accepted;
+                let begin = l.ids.len();
+                l.drafted += target_k;
+                let y0 = read(1);
+                ensure!(y0 < VOCAB, "invalid batched DFlash2 logits");
+                l.push_token(y0);
+                for j in 1..=accepted {
+                    if !l.active() {
+                        break;
+                    }
+                    let yj = read(1 + j);
+                    ensure!(yj < VOCAB, "invalid batched DFlash2 logits");
+                    l.accepted += 1;
+                    l.push_token(yj);
+                }
+                if accepted == 1 {
+                    l.parity ^= 1;
+                }
+                l.end = start.elapsed().as_secs_f64();
+                if l.req.stream {
+                    emit(*tag, &l.ids[begin..]);
+                }
+                ingest_items.push((*slot, li * (target_k + 1), accepted + 1));
+            }
+            let t_ing = if df2_prof { Some(Instant::now()) } else { None };
+            if let Some(df2) = &mut self.engine.dflash2 {
+                df2.ingest_taps_batch(g, &ingest_items)?;
+            }
+            if let Some(t0) = t_ing {
+                g.synchronize(g.default_stream())?;
+                eprintln!(
+                    "DF2_BATCH_PROF n={} k={} mean_acc={:.2} propose_ms={:.2} verify_ms={:.2} ingest_ms={:.2}",
+                    n,
+                    target_k,
+                    tot_acc as f64 / n as f64,
+                    propose_ms.unwrap_or(0.0),
+                    verify_ms.unwrap_or(0.0),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            return Ok(());
+        }
+
+        if is_df2 {
+            let mut row = [0u8; 17 * 4];
+            g.copy_d2h(self.engine.token().offset(OUT_OFF_BYTES), &mut row)?;
+            let verify_ms = t_df2_verify.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+            let read = |i: usize| u32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap());
+            let accepted = read(0) as usize;
+            ensure!(accepted <= target_k, "invalid DFlash2 accept count");
+            let (slot, tag, start, ref mut l) = live[0];
+            let begin = l.ids.len();
+            l.drafted += target_k;
+            l.df2_ema = 0.70 * l.df2_ema + 0.30 * (accepted as f32);
+            let y0 = read(1);
+            ensure!(y0 < VOCAB, "invalid DFlash2 logits");
+            l.push_token(y0);
+            for j in 1..=accepted {
+                if !l.active() {
+                    break;
+                }
+                let yj = read(1 + j);
+                ensure!(yj < VOCAB, "invalid DFlash2 logits");
+                l.accepted += 1;
+                l.push_token(yj);
+            }
+            if !is_df2_tree && accepted == 1 {
+                l.parity ^= 1;
+            }
+            l.end = start.elapsed().as_secs_f64();
+            if l.req.stream {
+                emit(tag, &l.ids[begin..]);
+            }
+            let t_ing = if df2_prof { Some(Instant::now()) } else { None };
+            if let Some(df2) = &mut self.engine.dflash2 {
+                let src_off = if is_df2_tree { 16 } else { 0 };
+                df2.ingest_taps(g, slot, src_off, accepted + 1)?;
+            }
+            if let Some(t0) = t_ing {
+                g.synchronize(g.default_stream())?;
+                let ing_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let mut cbytes = vec![0u8; (target_k + 1) * 8];
+                g.copy_d2h(self.engine.slot(22), &mut cbytes)?;
+                let mut ov = 0usize;
+                let mut max_c = 0u32;
+                for ch in cbytes.chunks_exact(8) {
+                    let c0 = u32::from_le_bytes(ch[0..4].try_into().unwrap());
+                    let c1 = u32::from_le_bytes(ch[4..8].try_into().unwrap());
+                    if c1 == u32::MAX {
+                        ov += 1;
+                    } else {
+                        max_c = max_c.max(c0 + c1);
+                    }
+                }
+                eprintln!(
+                    "DF2_PROF k={} samp={} acc={} propose_ms={:.2} verify_ms={:.2} ingest_ms={:.2} cert_ov={}/{} max_cand={}",
+                    target_k,
+                    is_df2_sample,
+                    accepted,
+                    propose_ms.unwrap_or(0.0),
+                    verify_ms.unwrap_or(0.0),
+                    ing_ms,
+                    ov,
+                    target_k + 1,
+                    max_c
+                );
+            }
+            return Ok(());
+        }
         if target_k == 0 {
             let mut results = [0u8; 32 * 4];
             g.copy_d2h(self.engine.token(), &mut results[..n * 4])?;
-            for ((_, tag, start, l), row) in live.iter_mut().zip(results.chunks_exact(4)) {
+            let mut sync_items = Vec::new();
+            for (li, ((slot, tag, start, l), row)) in
+                live.iter_mut().zip(results.chunks_exact(4)).enumerate()
+            {
                 let first = u32::from_le_bytes(row.try_into()?);
                 ensure!(first < VOCAB, "invalid batch logits");
                 let begin = l.ids.len();
@@ -596,6 +1213,23 @@ impl Session<'_> {
                 l.end = start.elapsed().as_secs_f64();
                 if l.req.stream {
                     emit(*tag, &l.ids[begin..]);
+                }
+                if mode == 2 && n <= dflash2::DF2_BATCH_MAX {
+                    sync_items.push((*slot, li, l.position()));
+                }
+            }
+            if !sync_items.is_empty()
+                && let Some(df2) = &mut self.engine.dflash2
+            {
+                let ingest: Vec<(usize, usize, usize)> = sync_items
+                    .into_iter()
+                    .filter(|&(slot, _, pos)| {
+                        slot < df2.lane_ctx_len.len() && df2.lane_ctx_len[slot] + 1 == pos
+                    })
+                    .map(|(slot, li, _)| (slot, li, 1))
+                    .collect();
+                if !ingest.is_empty() {
+                    df2.ingest_taps_batch(g, &ingest)?;
                 }
             }
             return Ok(());

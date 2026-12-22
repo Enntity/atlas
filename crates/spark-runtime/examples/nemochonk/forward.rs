@@ -19,6 +19,7 @@ pub const CONV: usize = 16896 * 3 * 2;
 pub const REC: usize = (STATE + CONV) * 32;
 const Q2: &str = "lm_head_q2_exact";
 const CERT: &str = "lm_head_cert_int8";
+const CERT_Q4: &str = "lm_head_cert_q4";
 const SLOT: usize = 8 * 40960 * 2;
 pub struct Engine<'a> {
     pub gpu: &'a dyn GpuBackend,
@@ -48,12 +49,22 @@ pub struct Engine<'a> {
     pub cert_q: P,
     pub cert_scale: P,
     pub cert_err: P,
+    pub cert_q4: bool,
     pub nv_scratch: P,
     pub segs_dev: P,
     pub sample_params: P,
     pub seg_count: u32,
     pub seg_max_len: u32,
     pub seg_meta: Vec<[usize; 4]>,
+    pub dflash2: Option<dflash2::DFlash2>,
+    pub capture_taps: bool,
+    pub capture_tap_off: u32,
+    pub capture_tap_cnt: u32,
+    pub capture_tap_spans: Vec<(u32, u32, u32)>,
+    pub tree_mode: bool,
+    pub tree_meta: P,
+    pub tree_kv: P,
+    pub win_path: P,
 }
 impl Engine<'_> {
     pub(super) fn wide(&self, m: u32) -> bool {
@@ -81,6 +92,7 @@ impl Engine<'_> {
         gpu: &'a dyn GpuBackend,
         mut w: Weights,
         blocks: Vec<Block>,
+        model_dir: &Path,
         cap: u32,
         screen: bool,
         draft: bool,
@@ -113,10 +125,21 @@ impl Engine<'_> {
             w.transpose_w2_inplace(gpu, &blocks, draft)?;
             w.build_sparse_bf16_w2(gpu, &blocks)?;
         }
-        // Use the 0-ULP certified INT8 LM head in Spark mode too (unless NANO_CERT_HEAD=0);
-        // the uncertified 2-bit screen can drop exact argmax tokens and trigger greedy loops.
+        let has_df2_env = std::env::var("NANO_DFLASH2")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+        // Use 0-ULP certified LM head in Spark mode too (unless NANO_CERT_HEAD=0).
+        // When DFlash2 multi-row verify is active, default to INT8 (0.0% overflow on greedy &
+        // T=1.0/min_p=0.005, saving 3-11.5 ms/rd over Q4's overflow fallback); without DFlash2,
+        // default to block-64 affine Q4 (433 MiB). Explicit NANO_CERT_Q4=0|1 always overrides.
         let cert_mode = screen
             && (w.nv4.is_empty() || std::env::var("NANO_CERT_HEAD").as_deref() != Ok("0"));
+        let cert_q4 = cert_mode
+            && match std::env::var("NANO_CERT_Q4").as_deref() {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => !has_df2_env,
+            };
         let cap = if dynamic {
             pages::rounded(cap as usize) as u32
         } else {
@@ -165,8 +188,27 @@ impl Engine<'_> {
             }
         }
         let [codes, scales, cert_q, cert_scale, cert_err] =
-            head::init_sidecars(gpu, w.at("output.weight"), screen, draft, cert_mode)?;
-        let snap_slots = if capacity > 1 { 32 } else { 8 };
+            head::init_sidecars(gpu, w.at("output.weight"), screen, draft, cert_mode, cert_q4)?;
+        let dflash2 = match std::env::var("NANO_DFLASH2") {
+            Ok(dir) if !dir.trim().is_empty() => Some(dflash2::DFlash2::load(
+                gpu,
+                Path::new(dir.trim()),
+                model_dir,
+                w.at("output.weight"),
+                banks,
+            )?),
+            _ => None,
+        };
+        let (tree_meta, tree_kv, win_path) = if dflash2.is_some() {
+            (
+                gpu.alloc(2048)?,
+                gpu.alloc(8 * 16 * 640 * 2)?,
+                gpu.alloc(128)?,
+            )
+        } else {
+            (P::NULL, P::NULL, P::NULL)
+        };
+        let snap_slots = if capacity > 1 || dflash2.is_some() { 32 } else { 8 };
         let k_snap = if draft {
             gpu.alloc(snap_slots * REC)?
         } else {
@@ -216,12 +258,22 @@ impl Engine<'_> {
             cert_q,
             cert_scale,
             cert_err,
+            cert_q4,
             nv_scratch,
             segs_dev,
             sample_params,
             seg_count: 0,
             seg_max_len: 0,
             seg_meta: Vec::new(),
+            dflash2,
+            capture_taps: false,
+            capture_tap_off: 0,
+            capture_tap_cnt: 0,
+            capture_tap_spans: Vec::new(),
+            tree_mode: false,
+            tree_meta,
+            tree_kv,
+            win_path,
         })
     }
     fn op(
@@ -396,7 +448,7 @@ impl Engine<'_> {
         };
         let (mut g, mut s) = (0, 0);
         let mut layer = 0;
-        for b in &self.blocks {
+        for (bi, b) in self.blocks.iter().enumerate() {
             let a = format!("layers.{}", b.idx);
             let f = format!("layers.{}", b.ffn_key());
             let moe = b.ffn == Some(b'E');
@@ -505,6 +557,66 @@ impl Engine<'_> {
                 }
                 self.probe(&format!("{f}.ffn"), t(4), m as usize * 3072)?;
                 pending = write(&f, "ffn", if moe { t(18) } else { P::NULL })?;
+            }
+            if self.capture_taps
+                && (self.capture_tap_cnt > 0 || !self.capture_tap_spans.is_empty())
+                && let Some(df2) = &self.dflash2
+                && let Some(tap_idx) = dflash2::DF2_TAPS.iter().position(|&id| id == bi)
+            {
+                if let Some([extra, wr, keep]) = pending.take() {
+                    self.op(
+                        "nano_write",
+                        12 * m,
+                        1,
+                        1,
+                        256,
+                        &[t(1), t(4), extra, wr, keep],
+                        &[],
+                    )?;
+                }
+                let (read_logit, norm_w) = if matches!(df2.tap_mode, 3 | 5 | 6)
+                    && bi + 1 < self.blocks.len()
+                {
+                    let na = format!("layers.{}", self.blocks[bi + 1].idx);
+                    (
+                        w(&format!("{na}.attention_connection.reader.read_logit")),
+                        w(&format!("{na}.attention_norm.weight")),
+                    )
+                } else {
+                    (w("wide_residual_readout.read_logit"), w("norm.weight"))
+                };
+                if !self.capture_tap_spans.is_empty() {
+                    let tap_row_bytes = 5 * 3072 * 2;
+                    for &(src_off, dst_off, cnt) in &self.capture_tap_spans {
+                        if cnt == 0 {
+                            continue;
+                        }
+                        launch(
+                            self.gpu,
+                            "dflash2_nano",
+                            "df2_tap_readout",
+                            [cnt, 1, 1],
+                            256,
+                            &[
+                                t(1),
+                                read_logit,
+                                norm_w,
+                                df2.tap_buf.offset(dst_off as usize * tap_row_bytes),
+                            ],
+                            &[tap_idx as u32, df2.tap_mode, src_off],
+                        )?;
+                    }
+                } else {
+                    launch(
+                        self.gpu,
+                        "dflash2_nano",
+                        "df2_tap_readout",
+                        [self.capture_tap_cnt, 1, 1],
+                        256,
+                        &[t(1), read_logit, norm_w, df2.tap_buf],
+                        &[tap_idx as u32, df2.tap_mode, self.capture_tap_off],
+                    )?;
+                }
             }
         }
         transition(

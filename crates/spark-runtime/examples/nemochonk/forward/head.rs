@@ -9,29 +9,47 @@ pub(super) fn init_sidecars(
     screen: bool,
     draft: bool,
     cert_mode: bool,
+    cert_q4: bool,
 ) -> Result<[P; 5]> {
     if cert_mode {
-        let cq = gpu.alloc(VOCAB as usize * 3072)?;
-        let cs = gpu.alloc(VOCAB as usize * 4)?;
-        let ce = gpu.alloc(VOCAB as usize * 4)?;
-        launch(
-            gpu,
-            CERT,
-            "lm_head_cert_row_stats",
-            [VOCAB, 1, 1],
-            256,
-            &[w, cs, ce],
-            &[VOCAB, 3072],
-        )?;
-        launch(
-            gpu,
-            CERT,
-            "lm_head_cert_pack",
-            [VOCAB / 16, 96, 1],
-            32,
-            &[w, cs, cq],
-            &[VOCAB, 3072],
-        )?;
+        let (cq, cs, ce) = if cert_q4 {
+            let cq = gpu.alloc(VOCAB as usize * 3072 / 2)?;
+            let cs = gpu.alloc(VOCAB as usize * (3072 / 64) * 4)?;
+            let ce = gpu.alloc(VOCAB as usize * 4)?;
+            launch(
+                gpu,
+                CERT_Q4,
+                "lm_head_cert_q4_pack",
+                [VOCAB / 16, 1, 1],
+                256,
+                &[w, cq, cs, ce],
+                &[VOCAB, 3072],
+            )?;
+            (cq, cs, ce)
+        } else {
+            let cq = gpu.alloc(VOCAB as usize * 3072)?;
+            let cs = gpu.alloc(VOCAB as usize * 4)?;
+            let ce = gpu.alloc(VOCAB as usize * 4)?;
+            launch(
+                gpu,
+                CERT,
+                "lm_head_cert_row_stats",
+                [VOCAB, 1, 1],
+                256,
+                &[w, cs, ce],
+                &[VOCAB, 3072],
+            )?;
+            launch(
+                gpu,
+                CERT,
+                "lm_head_cert_pack",
+                [VOCAB / 16, 96, 1],
+                32,
+                &[w, cs, cq],
+                &[VOCAB, 3072],
+            )?;
+            (cq, cs, ce)
+        };
         let (codes, scales) = if draft {
             let c = gpu.alloc(VOCAB as usize * 3072 / 4)?;
             let s = gpu.alloc(VOCAB as usize * 3072 / 8)?;
@@ -193,71 +211,162 @@ impl Engine<'_> {
         count: P,
         ids: P,
         rows: u32,
+        sample_params: P,
     ) -> Result<()> {
         let x_norms = meta;
         let exact_top = meta.offset(256);
         let row_best = meta.offset(512);
-        launch(
-            self.gpu,
-            CERT,
-            "lm_head_cert_init",
-            [rows, 1, 1],
-            256,
-            &[x, x_norms, row_best, count],
-            &[3072],
-        )?;
-        for base in (0..rows).step_by(32) {
-            let batch = (rows - base).min(32);
-            let kname = if batch <= 8 {
-                "lm_head_cert_screen_8"
-            } else if batch <= 16 {
-                "lm_head_cert_screen_16"
-            } else {
-                "lm_head_cert_screen_32"
-            };
+        if self.cert_q4 {
+            launch(
+                self.gpu,
+                CERT_Q4,
+                "lm_head_cert_q4_init",
+                [rows, 1, 1],
+                256,
+                &[x, x_norms, row_best, count],
+                &[3072],
+            )?;
+            for base in (0..rows).step_by(32) {
+                let batch = (rows - base).min(32);
+                let kname = if batch <= 8 {
+                    "lm_head_cert_q4_screen_8"
+                } else if batch <= 16 {
+                    "lm_head_cert_q4_screen_16"
+                } else {
+                    "lm_head_cert_q4_screen_32"
+                };
+                launch(
+                    self.gpu,
+                    CERT_Q4,
+                    kname,
+                    [VOCAB / 128, 1, 1],
+                    256,
+                    &[
+                        x.offset(base as usize * 6144),
+                        self.cert_q,
+                        self.cert_scale,
+                        out.offset(base as usize * VOCAB as usize * 4),
+                        row_best.offset(base as usize * 8),
+                    ],
+                    &[batch, VOCAB, 3072],
+                )?;
+            }
             launch(
                 self.gpu,
                 CERT,
+                "lm_head_cert_exact_top",
+                [rows, 1, 1],
+                64,
+                &[x, w, row_best, exact_top],
+                &[3072],
+            )?;
+            launch(
+                self.gpu,
+                CERT_Q4,
+                "lm_head_cert_q4_filter_stoch",
+                [VOCAB / 2048, rows, 1],
+                256,
+                &[
+                    out,
+                    x_norms,
+                    self.cert_err,
+                    exact_top,
+                    row_best,
+                    sample_params,
+                    count,
+                    ids,
+                ],
+                &[VOCAB],
+            )?;
+        } else {
+            launch(
+                self.gpu,
+                CERT,
+                "lm_head_cert_init",
+                [rows, 1, 1],
+                256,
+                &[x, x_norms, row_best, count],
+                &[3072],
+            )?;
+            for base in (0..rows).step_by(32) {
+                let batch = (rows - base).min(32);
+                let kname = if batch <= 8 {
+                    "lm_head_cert_screen_8"
+                } else if batch <= 16 {
+                    "lm_head_cert_screen_16"
+                } else {
+                    "lm_head_cert_screen_32"
+                };
+                launch(
+                    self.gpu,
+                    CERT,
+                    kname,
+                    [VOCAB / 128, 1, 1],
+                    256,
+                    &[
+                        x.offset(base as usize * 6144),
+                        self.cert_q,
+                        self.cert_scale,
+                        out.offset(base as usize * VOCAB as usize * 4),
+                        row_best.offset(base as usize * 8),
+                    ],
+                    &[batch, VOCAB, 3072],
+                )?;
+            }
+            launch(
+                self.gpu,
+                CERT,
+                "lm_head_cert_exact_top",
+                [rows, 1, 1],
+                64,
+                &[x, w, row_best, exact_top],
+                &[3072],
+            )?;
+            launch(
+                self.gpu,
+                CERT_Q4,
+                "lm_head_cert_q4_filter_stoch",
+                [VOCAB / 2048, rows, 1],
+                256,
+                &[
+                    out,
+                    x_norms,
+                    self.cert_err,
+                    exact_top,
+                    row_best,
+                    sample_params,
+                    count,
+                    ids,
+                ],
+                &[VOCAB],
+            )?;
+        }
+        profile::mark("cert_overflow")?;
+        for base in (0..rows).step_by(32) {
+            let batch = (rows - base).min(32);
+            let kname = if batch <= 8 {
+                "lm_head_cert_q4_overflow_8"
+            } else if batch <= 16 {
+                "lm_head_cert_q4_overflow_16"
+            } else {
+                "lm_head_cert_q4_overflow_32"
+            };
+            launch(
+                self.gpu,
+                CERT_Q4,
                 kname,
                 [VOCAB / 128, 1, 1],
                 256,
                 &[
                     x.offset(base as usize * 6144),
-                    self.cert_q,
-                    self.cert_scale,
+                    w,
                     out.offset(base as usize * VOCAB as usize * 4),
-                    row_best.offset(base as usize * 8),
+                    count.offset(base as usize * 8),
                 ],
                 &[batch, VOCAB, 3072],
             )?;
         }
-        launch(
-            self.gpu,
-            CERT,
-            "lm_head_cert_exact_top",
-            [rows, 1, 1],
-            64,
-            &[x, w, row_best, exact_top],
-            &[3072],
-        )?;
-        launch(
-            self.gpu,
-            CERT,
-            "lm_head_cert_filter",
-            [VOCAB / 2048, rows, 1],
-            256,
-            &[out, x_norms, self.cert_err, exact_top, row_best, count, ids],
-            &[VOCAB],
-        )?;
-        launch(
-            self.gpu,
-            CERT,
-            "lm_head_cert_overflow_fallback",
-            [256, rows, 1],
-            256,
-            &[x, w, out, count],
-            &[VOCAB, 3072],
-        )?;
+        profile::mark("cert_refine")?;
         self.op(
             "nano_refine",
             512,
@@ -287,7 +396,7 @@ impl Engine<'_> {
             self.slot(23),
         );
         if screen && !self.cert_q.is_null() {
-            self.run_cert_screen(x, w, out, refined, max, count, ids, rows)?;
+            self.run_cert_screen(x, w, out, refined, max, count, ids, rows, P::NULL)?;
         } else if screen {
             ensure!(!self.codes.is_null(), "screening disabled at load");
             self.run_q2_screen(x, w, out, refined, max, count, ids, rows, scan, false)?;
@@ -334,7 +443,35 @@ impl Engine<'_> {
     pub(crate) fn score_sample(&self, start: u32, rows: u32) -> Result<()> {
         let x = self.slot(2).offset(start as usize * 6144);
         let w = self.w.at("output.weight");
-        let out = self.slot(13);
+        let (out, refined, max, count, ids) = (
+            self.slot(13),
+            self.slot(17),
+            self.slot(21),
+            self.slot(22),
+            self.slot(23),
+        );
+        if !self.cert_q.is_null() {
+            self.run_cert_screen(
+                x,
+                w,
+                out,
+                refined,
+                max,
+                count,
+                ids,
+                rows,
+                self.sample_params,
+            )?;
+            return launch(
+                self.gpu,
+                CERT_Q4,
+                "lm_head_cert_q4_sample",
+                [rows, 1, 1],
+                512,
+                &[out, refined, count, ids, self.sample_params, self.token()],
+                &[VOCAB],
+            );
+        }
         if rows == 2 {
             self.op("nano_head_pair", VOCAB / 4, 1, 1, 256, &[x, w, out], &[])?;
         } else if rows > 2 {
@@ -366,6 +503,108 @@ impl Engine<'_> {
             512,
             &[out, self.sample_params, self.token()],
             &[],
+        )
+    }
+
+    /// Exact lossless speculative rejection sampling for DFlash2 (K in 1..15, rows = K + 1).
+    /// Writes [accepted, y0..yK] into token()[OUT_OFF..] and sets pos()[0] = -K for commit_snap.
+    pub(crate) fn score_df2_spec_sample(&self, k: u32, spec_buf: P) -> Result<()> {
+        let rows = k + 1;
+        let x = self.slot(2);
+        let w = self.w.at("output.weight");
+        let (out, refined, max, count, ids) = (
+            self.slot(13),
+            self.slot(17),
+            self.slot(21),
+            self.slot(22),
+            self.slot(23),
+        );
+        ensure!(
+            !self.cert_q.is_null(),
+            "score_df2_spec_sample requires certified LM head"
+        );
+        self.run_cert_screen(
+            x,
+            w,
+            out,
+            refined,
+            max,
+            count,
+            ids,
+            rows,
+            self.sample_params,
+        )?;
+        launch(
+            self.gpu,
+            CERT_Q4,
+            "lm_head_cert_q4_spec_sample",
+            [1, 1, 1],
+            512,
+            &[
+                out,
+                refined,
+                count,
+                ids,
+                spec_buf,
+                self.sample_params,
+                self.token(),
+                self.pos(),
+            ],
+            &[k, VOCAB],
+        )
+    }
+
+    /// Exact 0.000000-KL multi-branch lossless Tree-DFlash2 stochastic sampling.
+    pub(crate) fn score_df2_tree_sample(
+        &self,
+        s: u32,
+        tree_meta: P,
+        spec_buf: P,
+        win_path: P,
+    ) -> Result<()> {
+        let x = self.slot(2);
+        let w = self.w.at("output.weight");
+        let (out, refined, max, count, ids) = (
+            self.slot(13),
+            self.slot(17),
+            self.slot(21),
+            self.slot(22),
+            self.slot(23),
+        );
+        ensure!(
+            !self.cert_q.is_null(),
+            "score_df2_tree_sample requires certified LM head"
+        );
+        self.run_cert_screen(
+            x,
+            w,
+            out,
+            refined,
+            max,
+            count,
+            ids,
+            s,
+            self.sample_params,
+        )?;
+        launch(
+            self.gpu,
+            CERT_Q4,
+            "lm_head_cert_q4_tree_sample",
+            [1, 1, 1],
+            512,
+            &[
+                out,
+                refined,
+                count,
+                ids,
+                tree_meta,
+                spec_buf,
+                self.sample_params,
+                self.token(),
+                win_path,
+                self.pos(),
+            ],
+            &[s, VOCAB],
         )
     }
 }

@@ -40,7 +40,8 @@ pub fn mark(label: &'static str) -> Result<()> {
     })
 }
 pub fn run(rows: u32, stream: u64, execute: impl FnOnce() -> Result<()>) -> Result<()> {
-    if rows <= 8 || std::env::var("NANO_PROFILE").as_deref() != Ok("1") {
+    let mode = std::env::var("NANO_PROFILE").unwrap_or_default();
+    if mode != "2" && (rows <= 8 || mode != "1") {
         return execute();
     }
     TRACE.set(Some(Trace {

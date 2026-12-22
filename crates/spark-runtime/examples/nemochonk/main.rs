@@ -14,6 +14,7 @@ use std::{
     path::Path,
     time::Instant,
 };
+mod dflash2;
 mod forward;
 mod lanes;
 mod logprobs;
@@ -364,6 +365,10 @@ fn backend() -> Result<AtlasCudaBackend> {
         "quantize_nvfp4",
         "lm_head_q2_exact",
         "lm_head_cert_int8",
+        "lm_head_cert_q4",
+        "dflash2_nano",
+        "dflash2_conv",
+        "dflash2_candidate_selector_k32",
         "vision_encoder",
         "rms_norm_vanilla",
     ];
@@ -434,7 +439,16 @@ fn main() -> Result<()> {
         draft,
         &opts,
     )?;
-    let engine = Engine::new(&gpu, w, blocks, cap, screen, draft, [opts.width, lanes])?;
+    let engine = Engine::new(
+        &gpu,
+        w,
+        blocks,
+        Path::new(&args[1]),
+        cap,
+        screen,
+        draft,
+        [opts.width, lanes],
+    )?;
     let mtp_max_lanes = std::env::var("NANO_MTP_MAX_LANES")
         .ok()
         .map(|v| v.parse::<usize>())
@@ -491,7 +505,7 @@ fn main() -> Result<()> {
     }
     println!(
         "{}",
-        json!({"ready":true,"lanes":lanes,"mode":args[3],"head_profile":profile,"tile":opts.width,"tiled_mx":opts.tiled,"short_graphs":true,"w8a8":opts.fp8,"nvfp4":opts.nv4,"context":cap,"load_s":start.elapsed().as_secs_f64(),
+        json!({"ready":true,"lanes":lanes,"mode":args[3],"head_profile":profile,"tile":opts.width,"tiled_mx":opts.tiled,"short_graphs":true,"w8a8":opts.fp8,"nvfp4":opts.nv4,"dflash2":session.engine.dflash2.is_some(),"context":cap,"load_s":start.elapsed().as_secs_f64(),
     "session_slots":session.engine.banks,"kv_pool_tokens":session.engine.pool.as_ref().map(|p|p.limit),"free_bytes":gpu.free_memory()?,"start_bytes":free})
     );
     driver.serve(&mut session)

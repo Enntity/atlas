@@ -262,3 +262,172 @@ extern "C" __global__ void nano_lanes_commit_snap(
     size_t stride = (size_t)gridDim.x * 256u;
     for (; idx < VECS; idx += stride) dst[idx] = src[idx];
 }
+
+// DFlash2 single-lane pack for K in 1..15 (S = K + 1 <= 16 verification tokens).
+// Drafted tokens live at ids[NANO_DRAFT_OFF .. NANO_DRAFT_OFF + K - 1].
+// Moves p[3] from P - 1 to P and sets p[0] = -(K + 1).
+extern "C" __global__ void nano_lanes_pack_df2(int *ids, int *p, int K) {
+    if (threadIdx.x != 0) return;
+    int t0 = p[4];
+    int d[15];
+    for (int j = 0; j < K; ++j) d[j] = ids[NANO_DRAFT_OFF + j];
+    p[0] = -(K + 1);
+    p[3] = p[3] + 1;
+    ids[0] = t0;
+    for (int j = 0; j < K; ++j) {
+        ids[1 + j] = unsigned(d[j]) < 262144u ? d[j] : 0;
+    }
+}
+
+// DFlash2 single-lane pick for K in 1..15: compare y[0..K] against d[0..K-1],
+// publish [a, y0..y15] at ids[NANO_OUT_OFF .. NANO_OUT_OFF + 16], and set p[0] = -K
+// so nano_lanes_commit_snap reads snap_stride = K + 1 identically.
+extern "C" __global__ void nano_lanes_pick_df2(int *ids, int *p, int K) {
+    if (threadIdx.x != 0) return;
+    int s = K + 1;
+    int y[16];
+    int d[15];
+    for (int j = 0; j < s; ++j) y[j] = ids[j];
+    for (int j = 0; j < K; ++j) d[j] = ids[NANO_DRAFT_OFF + j];
+    int a = 0;
+    while (a < K && y[a] == d[a]) ++a;
+    p[0] = -K;
+    int *out = ids + NANO_OUT_OFF;
+    out[0] = a;
+    for (int j = 0; j < s; ++j) out[1 + j] = y[j];
+}
+
+// Tree-DFlash2 pack: loads S <= 16 DFS pre-order tree tokens from tree_meta[288..288+S]
+// (row 0 uses p[4] = committed anchor), sets p[0] = -S and advances p[3] from P-1 to P.
+extern "C" __global__ void nano_tree_pack(int *ids, int *p, const int *tree_meta, int S) {
+    if (threadIdx.x != 0) return;
+    int t0 = p[4];
+    const int *tree_toks = tree_meta + 288;
+    p[0] = -S;
+    p[3] = p[3] + 1;
+    ids[0] = t0;
+    for (int r = 1; r < S; ++r) {
+        int tok = tree_toks[r];
+        ids[r] = unsigned(tok) < 262144u ? tok : 0;
+    }
+}
+
+// Tree-DFlash2 greedy tree walk: walks from root 0 along children matching target argmax y[cur],
+// publishing [a, y0..ya] at ids[NANO_OUT_OFF..] and winning tree row indices in win_path[0..=a].
+extern "C" __global__ void nano_tree_pick_greedy(
+    int *ids, int *p, const int *tree_meta, int *win_path, int S
+) {
+    if (threadIdx.x != 0) return;
+    const int *tree_parent = tree_meta;
+    const int *tree_toks = tree_meta + 288;
+    int y[16];
+    for (int r = 0; r < S; ++r) y[r] = ids[r];
+    int *out = ids + NANO_OUT_OFF;
+    int cur = 0;
+    int a = 0;
+    win_path[0] = 0;
+    out[1] = y[0];
+    while (a < S - 1) {
+        int want = y[cur];
+        int next = -1;
+        for (int c = cur + 1; c < S; ++c) {
+            if (tree_parent[c] == cur && tree_toks[c] == want) {
+                next = c;
+                break;
+            }
+        }
+        if (next < 0) break;
+        ++a;
+        win_path[a] = next;
+        out[1 + a] = y[next];
+        cur = next;
+    }
+    out[0] = a;
+    p[0] = -(S - 1);
+}
+
+// Tree-DFlash2 recurrent state commit: row 0 already wrote a==0 into src; for a >= 1,
+// copies k_snap[win_path[a]] directly into src (parity remains unchanged!).
+extern "C" __global__ void nano_tree_commit_snap(
+    unsigned char *recurrent, unsigned char *saved, const unsigned char *k_snap,
+    const int *win_path, const int *ids, const int *p
+) {
+    int a = ids[NANO_OUT_OFF];
+    if (a < 1) return;
+    int leaf = win_path[a];
+    int slot = p[2], parity = p[5];
+    uint4 *dst = reinterpret_cast<uint4 *>((parity ? saved : recurrent) + size_t(slot) * NANO_REC);
+    const uint4 *src = reinterpret_cast<const uint4 *>(k_snap + size_t(leaf) * NANO_REC);
+    constexpr size_t VECS = size_t(NANO_REC) / 16u;
+    size_t idx = (size_t)blockIdx.x * 256u + threadIdx.x;
+    size_t stride = (size_t)gridDim.x * 256u;
+    for (; idx < VECS; idx += stride) dst[idx] = src[idx];
+}
+
+// Tree-DFlash2 KV cache commit: copies the (a + 1) winning tree KV rows from scratch tree_kv
+// [8, 16, 640] BF16 into the lane's main KV bank at positions base_pos .. base_pos + a.
+// Grid: (8, 16, 1), Block: (256, 1, 1).
+extern "C" __global__ void nano_tree_commit_kv(
+    B *kv, const B *tree_kv, const int *p, const int *win_path, const int *ids, int cap
+) {
+    int layer = blockIdx.x;
+    int t = blockIdx.y;
+    int a = ids[NANO_OUT_OFF];
+    if (t > a) return;
+    int slot = p[2], bank_stride = p[1], base_pos = p[3];
+    int src_r = win_path[t];
+    const B *src = tree_kv + (size_t(layer) * 16u + src_r) * 640u;
+    B *dst = kv + (size_t(slot) * bank_stride + size_t(layer) * cap + size_t(base_pos + t)) * 640u;
+    for (int i = threadIdx.x; i < 640; i += 256) dst[i] = src[i];
+}
+
+// Keep MTP layer-0 KV + prev hidden state 100% synced after Tree-DFlash2 so multi-lane
+// requests (e.g. Staggered C4) can immediately resume MTP with zero df2_dirty fallback!
+// Saves prev[slot] = x[win_path[a]], packs prime[0..S-1] = x[win_path[min(r, a)]],
+// packs ids[0..S-1] = out[1 + min(r, a)], and sets p[0] = -(S - 1) (p[3] is already P).
+// Grid: (1, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void nano_tree_prep_prime(
+    const B *x, B *prev, B *prime, int *ids, int *p, const int *win_path, int S
+) {
+    int slot = p[2], t = threadIdx.x;
+    int a = ids[NANO_OUT_OFF];
+    int k = S - 1;
+    int leaf = win_path[a];
+    for (int j = t; j < D; j += 256) {
+        prev[slot * D + j] = x[leaf * D + j];
+        for (int r = 0; r < k; ++r) {
+            int src_r = win_path[r < a ? r : a];
+            prime[r * D + j] = x[src_r * D + j];
+        }
+    }
+    if (t == 0) {
+        p[0] = -k;
+        for (int r = 0; r < k; ++r) {
+            int tok = ids[NANO_OUT_OFF + 1 + (r < a ? r : a)];
+            ids[r] = unsigned(tok) < 262144u ? tok : 0;
+        }
+    }
+}
+
+// Linear DFlash2 equivalent of nano_tree_prep_prime: preserves MTP KV + prev[slot] = x[a].
+// Grid: (1, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void nano_df2_prep_prime(
+    const B *x, B *prev, B *prime, int *ids, int *p, int K
+) {
+    int slot = p[2], t = threadIdx.x;
+    int a = ids[NANO_OUT_OFF];
+    for (int j = t; j < D; j += 256) {
+        prev[slot * D + j] = x[a * D + j];
+        for (int r = 0; r < K; ++r) {
+            int src_r = r < a ? r : a;
+            prime[r * D + j] = x[src_r * D + j];
+        }
+    }
+    if (t == 0) {
+        p[0] = -K;
+        for (int r = 0; r < K; ++r) {
+            int tok = ids[NANO_OUT_OFF + 1 + (r < a ? r : a)];
+            ids[r] = unsigned(tok) < 262144u ? tok : 0;
+        }
+    }
+}
