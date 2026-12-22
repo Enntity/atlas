@@ -3,6 +3,31 @@
 //! Only selection is approximate in screened mode. Refine in FP32 to avoid BF16 ties.
 use super::*;
 
+fn init_cert_i8(gpu: &dyn GpuBackend, w: P) -> Result<[P; 3]> {
+    let cq = gpu.alloc(VOCAB as usize * 3072)?;
+    let cs = gpu.alloc(VOCAB as usize * 4)?;
+    let ce = gpu.alloc(VOCAB as usize * 4)?;
+    launch(
+        gpu,
+        CERT,
+        "lm_head_cert_row_stats",
+        [VOCAB, 1, 1],
+        256,
+        &[w, cs, ce],
+        &[VOCAB, 3072],
+    )?;
+    launch(
+        gpu,
+        CERT,
+        "lm_head_cert_pack",
+        [VOCAB / 16, 96, 1],
+        32,
+        &[w, cs, cq],
+        &[VOCAB, 3072],
+    )?;
+    Ok([cq, cs, ce])
+}
+
 pub(super) fn init_sidecars(
     gpu: &dyn GpuBackend,
     w: P,
@@ -10,7 +35,8 @@ pub(super) fn init_sidecars(
     draft: bool,
     cert_mode: bool,
     cert_q4: bool,
-) -> Result<[P; 5]> {
+    cert_dual: bool,
+) -> Result<[P; 8]> {
     if cert_mode {
         let (cq, cs, ce) = if cert_q4 {
             let cq = gpu.alloc(VOCAB as usize * 3072 / 2)?;
@@ -27,28 +53,13 @@ pub(super) fn init_sidecars(
             )?;
             (cq, cs, ce)
         } else {
-            let cq = gpu.alloc(VOCAB as usize * 3072)?;
-            let cs = gpu.alloc(VOCAB as usize * 4)?;
-            let ce = gpu.alloc(VOCAB as usize * 4)?;
-            launch(
-                gpu,
-                CERT,
-                "lm_head_cert_row_stats",
-                [VOCAB, 1, 1],
-                256,
-                &[w, cs, ce],
-                &[VOCAB, 3072],
-            )?;
-            launch(
-                gpu,
-                CERT,
-                "lm_head_cert_pack",
-                [VOCAB / 16, 96, 1],
-                32,
-                &[w, cs, cq],
-                &[VOCAB, 3072],
-            )?;
+            let [cq, cs, ce] = init_cert_i8(gpu, w)?;
             (cq, cs, ce)
+        };
+        let [i8q, i8s, i8e] = if cert_q4 && cert_dual {
+            init_cert_i8(gpu, w)?
+        } else {
+            [P::NULL; 3]
         };
         let (codes, scales) = if draft {
             let c = gpu.alloc(VOCAB as usize * 3072 / 4)?;
@@ -66,7 +77,7 @@ pub(super) fn init_sidecars(
         } else {
             (P::NULL, P::NULL)
         };
-        Ok([codes, scales, cq, cs, ce])
+        Ok([codes, scales, cq, cs, ce, i8q, i8s, i8e])
     } else if screen {
         let codes = gpu.alloc(VOCAB as usize * 3072 / 4)?;
         let scales = gpu.alloc(VOCAB as usize * 3072 / 8)?;
@@ -79,9 +90,18 @@ pub(super) fn init_sidecars(
             &[w, codes, scales],
             &[VOCAB, 3072],
         )?;
-        Ok([codes, scales, P::NULL, P::NULL, P::NULL])
+        Ok([
+            codes,
+            scales,
+            P::NULL,
+            P::NULL,
+            P::NULL,
+            P::NULL,
+            P::NULL,
+            P::NULL,
+        ])
     } else {
-        Ok([P::NULL; 5])
+        Ok([P::NULL; 8])
     }
 }
 
@@ -110,6 +130,36 @@ impl Engine<'_> {
             1024,
             &[out, refined, count, ids, self.token()],
             &[0],
+        )
+    }
+    pub(crate) fn score_draft_topk(
+        &self,
+        start: u32,
+        rows: u32,
+        scan: u32,
+        top_ids: P,
+        top_probs: P,
+    ) -> Result<()> {
+        let x = self.slot(2).offset(start as usize * 6144);
+        let w = self.w.at("output.weight");
+        let (out, refined, max, count, ids) = (
+            self.slot(13),
+            self.slot(17),
+            self.slot(21),
+            self.slot(22),
+            self.slot(23),
+        );
+        ensure!(!self.codes.is_null(), "draft Q2 screening unavailable");
+        let top64 = std::env::var("NANO_DRAFT_TOP64").as_deref() != Ok("0");
+        self.run_q2_screen(x, w, out, refined, max, count, ids, rows, scan, top64)?;
+        self.op(
+            "nano_best_draft_topk",
+            rows,
+            1,
+            1,
+            256,
+            &[refined, count, ids, self.token(), top_ids, top_probs],
+            &[],
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -216,7 +266,9 @@ impl Engine<'_> {
         let x_norms = meta;
         let exact_top = meta.offset(256);
         let row_best = meta.offset(512);
-        if self.cert_q4 {
+        let use_i8 = !self.cert_q4
+            || ((!sample_params.is_null() || self.tree_mode) && !self.cert_i8_q.is_null());
+        if !use_i8 {
             launch(
                 self.gpu,
                 CERT_Q4,
@@ -279,6 +331,11 @@ impl Engine<'_> {
                 &[VOCAB],
             )?;
         } else {
+            let (cq, cs, ce) = if !self.cert_q4 {
+                (self.cert_q, self.cert_scale, self.cert_err)
+            } else {
+                (self.cert_i8_q, self.cert_i8_scale, self.cert_i8_err)
+            };
             launch(
                 self.gpu,
                 CERT,
@@ -305,8 +362,8 @@ impl Engine<'_> {
                     256,
                     &[
                         x.offset(base as usize * 6144),
-                        self.cert_q,
-                        self.cert_scale,
+                        cq,
+                        cs,
                         out.offset(base as usize * VOCAB as usize * 4),
                         row_best.offset(base as usize * 8),
                     ],
@@ -331,7 +388,7 @@ impl Engine<'_> {
                 &[
                     out,
                     x_norms,
-                    self.cert_err,
+                    ce,
                     exact_top,
                     row_best,
                     sample_params,

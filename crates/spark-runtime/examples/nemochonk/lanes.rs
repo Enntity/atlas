@@ -28,6 +28,50 @@ fn mtp_adaptive() -> bool {
     }
 }
 
+fn mtp_tree_enabled(strict: bool) -> bool {
+    match std::env::var("NANO_MTP_TREE").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => strict || mtp_tree_spec_override().is_some(),
+    }
+}
+
+fn mtp_tree_spec_override() -> Option<(usize, usize, usize)> {
+    let raw = std::env::var("NANO_MTP_TREE_SPEC").ok()?;
+    let parts: Vec<usize> = raw
+        .split(',')
+        .filter_map(|p| p.trim().parse::<usize>().ok())
+        .collect();
+    if parts.len() == 3 {
+        let (b, d, s) = (parts[0], parts[1], parts[2]);
+        if (1..=2).contains(&b) && (1..=7).contains(&d) && (3..=16).contains(&s) {
+            return Some((b, d, s));
+        }
+    }
+    None
+}
+
+fn df2_greedy_enabled() -> bool {
+    std::env::var("NANO_DF2_GREEDY").as_deref() == Ok("1")
+}
+
+const MTP_TREE_TAG: u16 = 0x1000;
+
+fn mtp_tree_mode(beam_w: usize, depth: usize, s: usize) -> u16 {
+    MTP_TREE_TAG | ((beam_w as u16) << 8) | ((depth as u16) << 4) | ((s - 1) as u16)
+}
+
+fn decode_mtp_tree_mode(mode: u16) -> Option<(u32, u32, u32)> {
+    if (mode & 0xF000) == MTP_TREE_TAG {
+        let b = u32::from((mode >> 8) & 0xF);
+        let d = u32::from((mode >> 4) & 0xF);
+        let s = u32::from(mode & 0xF) + 1;
+        Some((b, d, s))
+    } else {
+        None
+    }
+}
+
 fn suffix_enabled() -> bool {
     std::env::var("NANO_SUFFIX").as_deref() == Ok("1")
 }
@@ -206,6 +250,132 @@ impl Engine<'_> {
             g.default_stream(),
         )?;
         self.prime(s - 1)
+    }
+
+    /// In-graph Dynamic Beam Tree-MTP (single-lane greedy, B in 1..=2, D in 1..=7, S in 3..=16).
+    fn verify_mtp_tree(&mut self, indexed: bool, beam_w: u32, depth: u32, s: u32) -> Result<()> {
+        let g = self.gpu;
+        let top_ids = self.mtp_tree_buf.offset(384 * 4);
+        let top_probs = self.mtp_tree_buf.offset(448 * 4);
+        let stage = |name, blocks, y, threads, p: &[P], args: &[u32]| {
+            launch(g, "nano", name, [blocks, y, 1], threads, p, args)
+        };
+        // Step 0: m=1 normal MTP write into permanent mtp_kv[P-1].
+        self.tree_mode = false;
+        self.tree_kv_off = 0;
+        stage(
+            "nano_lanes_input",
+            1,
+            1,
+            256,
+            &[self.slot(2), self.slot(25), self.token(), self.pos()],
+            &[],
+        )?;
+        self.draft_step_topk(indexed, 196608, 1, top_ids, top_probs)?;
+        let next_beam = if depth > 1 { beam_w } else { 0 };
+        stage(
+            "nano_mtp_tree_step_init",
+            1,
+            1,
+            256,
+            &[
+                self.slot(2),
+                self.token(),
+                self.pos(),
+                self.mtp_tree_buf,
+                self.tree_meta,
+            ],
+            &[next_beam],
+        )?;
+        for step_idx in 1..depth {
+            self.tree_mode = true;
+            self.tree_kv_off = (step_idx - 1) * beam_w;
+            self.draft_step_topk(indexed, 65536, beam_w, top_ids, top_probs)?;
+            let expand_next = u32::from(step_idx + 1 < depth);
+            stage(
+                "nano_mtp_tree_step_advance",
+                1,
+                1,
+                256,
+                &[
+                    self.slot(2),
+                    self.token(),
+                    self.pos(),
+                    self.mtp_tree_buf,
+                    self.tree_meta,
+                ],
+                &[beam_w, step_idx, expand_next],
+            )?;
+        }
+        let advance_p = u32::from(depth == 1);
+        stage(
+            "nano_mtp_tree_build_final",
+            1,
+            1,
+            32,
+            &[self.token(), self.pos(), self.mtp_tree_buf, self.tree_meta],
+            &[s, advance_p],
+        )?;
+        self.tree_mode = true;
+        self.tree_kv_off = 0;
+        self.trunk(s, indexed)?;
+        self.score(0, s, true, VOCAB, false)?;
+        stage(
+            "nano_tree_pick_greedy",
+            1,
+            1,
+            32,
+            &[self.token(), self.pos(), self.tree_meta, self.win_path],
+            &[s],
+        )?;
+        stage(
+            "nano_tree_commit_snap",
+            256,
+            1,
+            256,
+            &[
+                self.recurrent,
+                self.saved,
+                self.k_snap,
+                self.win_path,
+                self.token(),
+                self.pos(),
+            ],
+            &[],
+        )?;
+        stage(
+            "nano_tree_commit_kv",
+            8,
+            16,
+            256,
+            &[self.kv, self.tree_kv, self.pos(), self.win_path, self.token()],
+            &[self.cap],
+        )?;
+        let prime_k = depth.min(s - 1);
+        stage(
+            "nano_tree_prep_prime",
+            1,
+            1,
+            256,
+            &[
+                self.slot(2),
+                self.slot(25),
+                self.slot(19),
+                self.token(),
+                self.pos(),
+                self.win_path,
+            ],
+            &[prime_k + 1],
+        )?;
+        g.copy_d2d_async(
+            self.slot(19),
+            self.slot(2),
+            prime_k as usize * 6144,
+            g.default_stream(),
+        )?;
+        self.tree_mode = false;
+        self.tree_kv_off = 0;
+        self.prime(prime_k)
     }
 
     fn verify_df2_sample_k(&self, indexed: bool, k: u32) -> Result<()> {
@@ -686,55 +856,67 @@ impl Lane {
 }
 
 impl Session<'_> {
-    fn lane_graph(&mut self, n: usize, indexed: bool, mode: u8) -> Result<()> {
+    fn lane_graph(&mut self, n: usize, indexed: bool, mode: u16) -> Result<()> {
         let g = self.engine.gpu;
         let stream = g.default_stream();
-        let step = match mode {
-            3..=8 => u32::from(mode),
-            11..=16 => u32::from(mode - 8), // Tier-0 suffix bypass: K = mode - 9, step = K + 1
-            20 | 21 => 8,                   // Tier-1 hybrid MTP-(2|3) + GPU suffix -> K = 7
-            22 => 4,                        // Tier-1 batched hybrid MTP-2 + 1 GPU suffix -> K = 3
-            31..=45 => u32::from(mode - 29), // DFlash2 greedy: K = mode - 30, step = K + 1
-            51..=65 => u32::from(mode - 49), // DFlash2 stochastic: K = mode - 50, step = K + 1
-            71..=85 => u32::from(mode - 69), // Tree-DFlash2 greedy: S = mode - 69 (2..=16)
-            91..=105 => u32::from(mode - 89), // Tree-DFlash2 stochastic: S = mode - 89 (2..=16)
-            111..=117 => u32::from(mode - 109), // Batched multi-lane DFlash2 greedy: K = mode - 110, step = K + 1
-            1 => 2,
-            _ => 1,
+        let mtp_tree = decode_mtp_tree_mode(mode);
+        let step = if let Some((_, _, s)) = mtp_tree {
+            s
+        } else {
+            match mode {
+                3..=8 => u32::from(mode),
+                11..=16 => u32::from(mode - 8), // Tier-0 suffix bypass: K = mode - 9, step = K + 1
+                20 | 21 => 8,                   // Tier-1 hybrid MTP-(2|3) + GPU suffix -> K = 7
+                22 => 4,                        // Tier-1 batched hybrid MTP-2 + 1 GPU suffix -> K = 3
+                31..=45 => u32::from(mode - 29), // DFlash2 greedy: K = mode - 30, step = K + 1
+                51..=65 => u32::from(mode - 49), // DFlash2 stochastic: K = mode - 50, step = K + 1
+                71..=85 => u32::from(mode - 69), // Tree-DFlash2 greedy: S = mode - 69 (2..=16)
+                91..=105 => u32::from(mode - 89), // Tree-DFlash2 stochastic: S = mode - 89 (2..=16)
+                111..=117 => u32::from(mode - 109), // Batched multi-lane DFlash2 greedy: K = mode - 110, step = K + 1
+                1 => 2,
+                _ => 1,
+            }
         };
-        let is_tree = (71..=85).contains(&mode) || (91..=105).contains(&mode);
+        let is_df2_tree = (71..=85).contains(&mode) || (91..=105).contains(&mode);
         let is_df2 = (31..=45).contains(&mode)
             || (51..=65).contains(&mode)
-            || is_tree
+            || is_df2_tree
             || (111..=117).contains(&mode)
             || (mode == 2 && self.engine.dflash2.is_some() && n <= dflash2::DF2_BATCH_MAX);
-        let run_step = |e: &Engine<'_>| match mode {
-            3..=8 => e.verify_lanes_k(indexed, u32::from(mode - 1)),
-            11..=16 => e.verify_lanes_suffix_k(indexed, u32::from(mode - 9)),
-            20 => e.verify_lanes_hybrid_k(indexed, 2, 7),
-            21 => e.verify_lanes_hybrid_k(indexed, 3, 7),
-            22 => e.verify_lanes_hybrid_k(indexed, 2, 3),
-            31..=45 => e.verify_df2_k(indexed, u32::from(mode - 30)),
-            51..=65 => e.verify_df2_sample_k(indexed, u32::from(mode - 50)),
-            71..=85 => e.verify_df2_tree(indexed, u32::from(mode - 69), false),
-            91..=105 => e.verify_df2_tree(indexed, u32::from(mode - 89), true),
-            111..=117 => e.verify_df2_lanes_k(indexed, u32::from(mode - 110)),
-            1 => e.verify_lanes(indexed),
-            2 => e.verify_lanes_direct(indexed, true),
-            _ => e.verify_lanes_direct(indexed, false),
+        let run_step = |e: &mut Engine<'_>| {
+            if let Some((b, d, s)) = mtp_tree {
+                return e.verify_mtp_tree(indexed, b, d, s);
+            }
+            match mode {
+                3..=8 => e.verify_lanes_k(indexed, u32::from(mode - 1)),
+                11..=16 => e.verify_lanes_suffix_k(indexed, u32::from(mode - 9)),
+                20 => e.verify_lanes_hybrid_k(indexed, 2, 7),
+                21 => e.verify_lanes_hybrid_k(indexed, 3, 7),
+                22 => e.verify_lanes_hybrid_k(indexed, 2, 3),
+                31..=45 => e.verify_df2_k(indexed, u32::from(mode - 30)),
+                51..=65 => e.verify_df2_sample_k(indexed, u32::from(mode - 50)),
+                71..=85 => e.verify_df2_tree(indexed, u32::from(mode - 69), false),
+                91..=105 => e.verify_df2_tree(indexed, u32::from(mode - 89), true),
+                111..=117 => e.verify_df2_lanes_k(indexed, u32::from(mode - 110)),
+                1 => e.verify_lanes(indexed),
+                2 => e.verify_lanes_direct(indexed, true),
+                _ => e.verify_lanes_direct(indexed, false),
+            }
         };
         let prof_all = std::env::var("NANO_PROFILE").as_deref() == Ok("2");
         if g.debug_sync_kernels() || prof_all {
             self.engine.parallel = n as u32;
             self.engine.mtp_step = step;
-            self.engine.tree_mode = is_tree;
+            self.engine.tree_mode = is_df2_tree;
+            self.engine.tree_kv_off = 0;
             if is_df2 {
                 self.engine.capture_taps = true;
                 self.engine.capture_tap_off = 0;
                 self.engine.capture_tap_cnt = step * n as u32;
             }
-            let res = profile::run(step * n as u32, stream, || run_step(&self.engine));
+            let res = profile::run(step * n as u32, stream, || run_step(&mut self.engine));
             self.engine.tree_mode = false;
+            self.engine.tree_kv_off = 0;
             self.engine.capture_taps = false;
             self.engine.capture_tap_off = 0;
             self.engine.capture_tap_cnt = 0;
@@ -748,7 +930,8 @@ impl Session<'_> {
         }
         self.engine.parallel = n as u32;
         self.engine.mtp_step = step;
-        self.engine.tree_mode = is_tree;
+        self.engine.tree_mode = is_df2_tree;
+        self.engine.tree_kv_off = 0;
         if is_df2 {
             self.engine.capture_taps = true;
             self.engine.capture_tap_off = 0;
@@ -756,13 +939,14 @@ impl Session<'_> {
         }
         let capture = (|| -> Result<GraphHandle> {
             g.begin_capture(stream)?;
-            run_step(&self.engine)?;
+            run_step(&mut self.engine)?;
             g.end_capture(stream)
         })();
         if capture.is_err() {
             g.abort_capture_if_active(stream);
         }
         self.engine.tree_mode = false;
+        self.engine.tree_kv_off = 0;
         self.engine.capture_taps = false;
         self.engine.capture_tap_off = 0;
         self.engine.capture_tap_cnt = 0;
@@ -837,6 +1021,7 @@ impl Session<'_> {
         let mut df2_drafts: Vec<u32> = Vec::new();
         if single
             && min_headroom >= 1
+            && (live[0].3.req.sample.is_some() || df2_greedy_enabled())
             && let Some(df2) = &self.engine.dflash2
         {
             let slot = live[0].0;
@@ -956,28 +1141,55 @@ impl Session<'_> {
         }
 
         let mut is_hybrid = false;
-        let (target_k, mode): (usize, u8) = if is_df2_batch {
-            (df2_batch_k_used, (110 + df2_batch_k_used) as u8)
+        let mut is_mtp_tree = false;
+        let mut mtp_tree_depth = 0usize;
+        let (target_k, mode): (usize, u16) = if is_df2_batch {
+            (df2_batch_k_used, (110 + df2_batch_k_used) as u16)
         } else if is_df2_tree {
             let k = df2_tree_s - 1;
             let m = if is_df2_sample {
-                (89 + df2_tree_s) as u8
+                (89 + df2_tree_s) as u16
             } else {
-                (69 + df2_tree_s) as u8
+                (69 + df2_tree_s) as u16
             };
             (k, m)
         } else if is_df2 {
             let k = df2_drafts.len();
             let m = if is_df2_sample {
-                (50 + k) as u8
+                (50 + k) as u16
             } else {
-                (30 + k) as u8
+                (30 + k) as u16
             };
             (k, m)
         } else if any_sample || n > self.mtp_max_lanes || max_k == 0 {
             (0, if any_sample { 2 } else { 0 })
         } else if suffix_bypass_k >= 2 {
-            (suffix_bypass_k, (suffix_bypass_k + 9) as u8)
+            (suffix_bypass_k, (suffix_bypass_k + 9) as u16)
+        } else if single
+            && mtp_tree_enabled(self.engine.w.nv4.is_empty())
+            && !self.engine.mtp_tree_buf.is_null()
+            && min_headroom >= 2
+            && max_rows >= 3
+        {
+            let (b, d, s) = if let Some(spec) = mtp_tree_spec_override() {
+                spec
+            } else if live[0].3.df2_ema >= 2.65 || live[0].3.streak >= 2 {
+                (1, 7, 8)
+            } else {
+                (2, 3, 8)
+            };
+            let max_s = max_rows.min(min_headroom + 1).min(16);
+            let d = d.min(max_k).clamp(1, 7);
+            let max_cands = 1 + 4 + (d - 1) * b * 4;
+            let s = s.min(max_s).min(max_cands);
+            if s >= 3 {
+                is_mtp_tree = true;
+                mtp_tree_depth = d;
+                (s - 1, mtp_tree_mode(b, d, s))
+            } else {
+                let k = 1.min(min_headroom);
+                (k, k as u16)
+            }
         } else if single {
             let want = if adapt {
                 live[0].3.mtp_k.clamp(1, max_k)
@@ -994,7 +1206,7 @@ impl Session<'_> {
                     .min(7)
                     .min(max_rows.saturating_sub(1))
                     .min(min_headroom);
-                let m = if k >= 2 { (k + 1) as u8 } else { k as u8 };
+                let m = if k >= 2 { (k + 1) as u16 } else { k as u16 };
                 (k, m)
             }
         } else if n <= 8 {
@@ -1008,12 +1220,12 @@ impl Session<'_> {
                 is_hybrid = true;
                 (3, 22)
             } else {
-                let m = if bk >= 2 { (bk + 1) as u8 } else { bk as u8 };
+                let m = if bk >= 2 { (bk + 1) as u16 } else { bk as u16 };
                 (bk, m)
             }
         } else {
             let k = 1.min(min_headroom);
-            (k, k as u8)
+            (k, k as u16)
         };
 
         if is_df2_sample {
@@ -1066,12 +1278,57 @@ impl Session<'_> {
         let bytes: Vec<_> = cmd.into_iter().flat_map(u32::to_le_bytes).collect();
         g.copy_h2d(&bytes, self.engine.pos())?;
         let propose_ms = t_df2_propose.map(|t| t.elapsed().as_secs_f64() * 1000.0);
-        let t_df2_verify = if df2_prof && (is_df2 || is_df2_batch) {
+        let t_df2_verify = if df2_prof && (is_df2 || is_df2_batch || is_mtp_tree) {
             Some(Instant::now())
         } else {
             None
         };
         self.lane_graph(n, indexed, mode)?;
+
+        if is_mtp_tree {
+            let mut row = [0u8; 17 * 4];
+            g.copy_d2h(self.engine.token().offset(OUT_OFF_BYTES), &mut row)?;
+            let verify_ms = t_df2_verify.map(|t| t.elapsed().as_secs_f64() * 1000.0);
+            let read = |i: usize| u32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap());
+            let accepted = read(0) as usize;
+            ensure!(
+                accepted <= mtp_tree_depth && accepted <= target_k,
+                "invalid Tree-MTP accept count"
+            );
+            let (_, tag, start, ref mut l) = live[0];
+            let begin = l.ids.len();
+            l.drafted += mtp_tree_depth;
+            l.df2_ema = 0.65 * l.df2_ema + 0.35 * (accepted as f32);
+            if accepted >= 3 {
+                l.streak = l.streak.saturating_add(1);
+            } else {
+                l.streak = 0;
+            }
+            let y0 = read(1);
+            ensure!(y0 < VOCAB, "invalid Tree-MTP logits");
+            l.push_token(y0);
+            for j in 1..=accepted {
+                if !l.active() {
+                    break;
+                }
+                let yj = read(1 + j);
+                ensure!(yj < VOCAB, "invalid Tree-MTP logits");
+                l.accepted += 1;
+                l.push_token(yj);
+            }
+            l.end = start.elapsed().as_secs_f64();
+            if l.req.stream {
+                emit(tag, &l.ids[begin..]);
+            }
+            if let Some(ms) = verify_ms {
+                let (b, d, s) = decode_mtp_tree_mode(mode).unwrap_or((0, 0, 0));
+                eprintln!(
+                    "MTP_TREE_PROF b={} d={} s={} acc={} ema={:.2} round_ms={:.2}",
+                    b, d, s, accepted, l.df2_ema, ms
+                );
+            }
+            return Ok(());
+        }
 
         if is_df2_batch {
             let mut results = [0u8; 8 * 64];

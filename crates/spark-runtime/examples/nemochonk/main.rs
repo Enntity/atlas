@@ -169,7 +169,7 @@ struct Session<'a> {
     prefix: Vec<u32>,
     salt: Option<String>,
     graphs: [Option<GraphHandle>; GRAPH_COUNT],
-    lane_graphs: std::collections::HashMap<(usize, bool, u8), GraphHandle>,
+    lane_graphs: std::collections::HashMap<(usize, bool, u16), GraphHandle>,
     mtp_max_lanes: usize,
 }
 impl Session<'_> {

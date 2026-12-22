@@ -776,6 +776,110 @@ extern "C" __global__ void nano_best_draft(const float *screen,
         token[row]=isfinite(best[0])?ids[0]:-1;
     }
 }
+// Extract top-4 distinct (token_id, softmax_prob) pairs from exact draft-refined FP32 scores.
+// Also writes rank-0 token into token[row] identically to nano_best_batch.
+// Grid: (rows, 1, 1), Block: (256, 1, 1). Handles both top-64 and general <=2048 refined lists.
+extern "C" __global__ void nano_best_draft_topk(
+    const float *screen, const unsigned *counts, const unsigned *candidates,
+    int *token, int *top_ids, float *top_probs
+) {
+    __shared__ float s_val[8];
+    __shared__ int s_id[8];
+    __shared__ float s_gmax;
+    __shared__ float s_inv_sum;
+    __shared__ int s_picked_id[4];
+    __shared__ float s_picked_v[4];
+
+    int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const float *row_screen = screen + (size_t)row * 2048;
+    const unsigned *row_cnt = counts + (size_t)row * 2;
+    const unsigned *row_cand = candidates + (size_t)row * 2048;
+    int a = (row_cnt[1] == 0xFFFFFFFFu) ? 0 : (int)min(512u, row_cnt[0]);
+    int b = (row_cnt[1] == 0xFFFFFFFFu) ? 0 : (int)min(1536u, row_cnt[1]);
+    int n = a + b;
+
+    // Pass 1: maximum finite refined logit.
+    float lmax = -INFINITY;
+    for (int i = tid; i < n; i += 256) {
+        float z = row_screen[i];
+        if (isfinite(z) && z > lmax) lmax = z;
+    }
+    for (int k = 16; k > 0; k >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, k));
+    if (lane == 0) s_val[warp] = lmax;
+    __syncthreads();
+    if (warp == 0) {
+        float m = lane < 8 ? s_val[lane] : -INFINITY;
+        for (int k = 4; k > 0; k >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, k));
+        if (lane == 0) s_gmax = m;
+    }
+    __syncthreads();
+    float gmax = s_gmax;
+
+    // Pass 2: sum of exp(z - gmax) across all refined candidates.
+    float lsum = 0.0f;
+    if (isfinite(gmax)) {
+        for (int i = tid; i < n; i += 256) {
+            float z = row_screen[i];
+            if (isfinite(z)) lsum += expf(z - gmax);
+        }
+    }
+    lsum = sum256(lsum);
+    if (tid == 0) s_inv_sum = (lsum > 0.0f && isfinite(lsum)) ? (1.0f / lsum) : 0.0f;
+    __syncthreads();
+
+    // Pass 3: extract top-4 distinct candidates.
+    for (int r = 0; r < 4; ++r) {
+        float bv = -INFINITY;
+        int bi = 0;
+        for (int i = tid; i < n; i += 256) {
+            int id = (int)row_cand[i < a ? i : (512 + i - a)];
+            bool dup = false;
+            for (int p = 0; p < r; ++p) {
+                if (id == s_picked_id[p]) dup = true;
+            }
+            if (dup) continue;
+            float z = row_screen[i];
+            if (isfinite(z) && (z > bv || (z == bv && id < bi))) {
+                bv = z;
+                bi = id;
+            }
+        }
+        for (int k = 16; k > 0; k >>= 1) {
+            float oz = __shfl_xor_sync(0xffffffffu, bv, k);
+            int oi = __shfl_xor_sync(0xffffffffu, bi, k);
+            if (oz > bv || (oz == bv && oi < bi)) { bv = oz; bi = oi; }
+        }
+        if (lane == 0) { s_val[warp] = bv; s_id[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            float mv = lane < 8 ? s_val[lane] : -INFINITY;
+            int mi = lane < 8 ? s_id[lane] : 0;
+            for (int k = 4; k > 0; k >>= 1) {
+                float oz = __shfl_xor_sync(0xffffffffu, mv, k);
+                int oi = __shfl_xor_sync(0xffffffffu, mi, k);
+                if (oz > mv || (oz == mv && oi < mi)) { mv = oz; mi = oi; }
+            }
+            if (lane == 0) {
+                s_picked_id[r] = isfinite(mv) ? mi : -1;
+                s_picked_v[r] = mv;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float inv_sum = s_inv_sum;
+        for (int r = 0; r < 4; ++r) {
+            int pid = s_picked_id[r];
+            float pv = s_picked_v[r];
+            int safe_id = (pid >= 0 && pid < 262144) ? pid : 0;
+            float prob = (pid >= 0 && isfinite(pv) && isfinite(gmax)) ? (expf(pv - gmax) * inv_sum) : 0.0f;
+            top_ids[row * 4 + r] = safe_id;
+            top_probs[row * 4 + r] = prob;
+        }
+        token[row] = (s_picked_id[0] >= 0) ? s_picked_id[0] : -1;
+    }
+}
 // Apply checkpoint E8M0 weight scales on upload for the W8A16 fast path.
 extern "C" __global__ void nano_pack(const B *x,const float *s,unsigned char *w,unsigned char *e,int n){
     int i=blockIdx.x*256+threadIdx.x;
