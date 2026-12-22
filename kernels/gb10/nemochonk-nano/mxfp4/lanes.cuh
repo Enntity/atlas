@@ -431,3 +431,271 @@ extern "C" __global__ void nano_df2_prep_prime(
         }
     }
 }
+
+// ============================================================================
+// In-Graph Dynamic Tree-MTP (Beam width B in {1, 2}, depth D in 1..=7, S <= 16)
+// Unified mtp_buf layout (1024 x 32-bit words = 4096 B):
+//   [0..64)    int32_t cand_tok[64]
+//   [64..128)  int32_t cand_par[64]
+//   [128..192) int32_t cand_dep[64]
+//   [192..256) float   cand_prob[64]
+//   [256..320) int32_t cand_kv[64]
+//   [320..336) int32_t beam_node[16]
+//   [336..352) int32_t beam_kv[16]
+//   [352]      int32_t n_cands
+//   [384..448) int32_t tmp_top_ids[64]
+//   [448..512) float   tmp_top_probs[64]
+// ============================================================================
+
+// Called after Step 0 (m = 1, pos = P - 1). Records root + top-4 depth-1 candidates.
+// If beam_w > 0, prepares Step 1 (m = beam_w at base_pos = P, tree_kv[8][0..beam_w]).
+// Grid: (1, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void nano_mtp_tree_step_init(
+    B *x, int *ids, int *p, int *mtp_buf, int *tree_meta, int beam_w
+) {
+    int tid = threadIdx.x;
+    if (tid == 0) {
+        int *cand_tok = mtp_buf;
+        int *cand_par = mtp_buf + 64;
+        int *cand_dep = mtp_buf + 128;
+        float *cand_prob = reinterpret_cast<float *>(mtp_buf + 192);
+        int *cand_kv = mtp_buf + 256;
+        int *beam_node = mtp_buf + 320;
+        int *beam_kv = mtp_buf + 336;
+        const int *tmp_ids = mtp_buf + 384;
+        const float *tmp_probs = reinterpret_cast<const float *>(mtp_buf + 448);
+
+        cand_tok[0] = p[4];
+        cand_par[0] = -1;
+        cand_dep[0] = 0;
+        cand_prob[0] = 1.0f;
+        cand_kv[0] = -1;
+        for (int j = 0; j < 4; ++j) {
+            cand_tok[1 + j] = tmp_ids[j];
+            cand_par[1 + j] = 0;
+            cand_dep[1 + j] = 1;
+            cand_prob[1 + j] = tmp_probs[j];
+            cand_kv[1 + j] = -1;
+        }
+        mtp_buf[352] = 5;
+
+        if (beam_w > 0) {
+            for (int b = 0; b < beam_w; ++b) {
+                int c = 1 + b;
+                beam_node[b] = c;
+                beam_kv[b] = b;
+                cand_kv[c] = b;
+                int tok = cand_tok[c];
+                ids[b] = unsigned(tok) < 262144u ? tok : 0;
+                tree_meta[16 + b] = 0;
+                tree_meta[32 + b * 16 + 0] = b;
+            }
+            p[0] = -beam_w;
+            p[3] = p[3] + 1;
+        }
+    }
+    __syncthreads();
+    if (beam_w == 2) {
+        for (int j = tid; j < D; j += 256) {
+            x[D + j] = x[j];
+        }
+    }
+}
+
+// Called after Step step_idx (step_idx >= 1, m = beam_w). Appends beam_w * 4 new candidates.
+// If expand_next != 0, dynamically picks top-beam_w highest-cumulative-probability new nodes
+// to expand in Step step_idx + 1, updates tree_meta ancestor chains, and gathers hidden states.
+// Grid: (1, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void nano_mtp_tree_step_advance(
+    B *x, int *ids, int *p, int *mtp_buf, int *tree_meta,
+    int beam_w, int step_idx, int expand_next
+) {
+    int tid = threadIdx.x;
+    __shared__ int s_src_b[2];
+    if (tid == 0) {
+        int *cand_tok = mtp_buf;
+        int *cand_par = mtp_buf + 64;
+        int *cand_dep = mtp_buf + 128;
+        float *cand_prob = reinterpret_cast<float *>(mtp_buf + 192);
+        int *cand_kv = mtp_buf + 256;
+        int *beam_node = mtp_buf + 320;
+        int *beam_kv = mtp_buf + 336;
+        const int *tmp_ids = mtp_buf + 384;
+        const float *tmp_probs = reinterpret_cast<const float *>(mtp_buf + 448);
+
+        int base_n = mtp_buf[352];
+        for (int b = 0; b < beam_w; ++b) {
+            int pnode = beam_node[b];
+            float pprob = cand_prob[pnode];
+            int pdep = cand_dep[pnode];
+            for (int j = 0; j < 4; ++j) {
+                int c = base_n + b * 4 + j;
+                if (c < 64) {
+                    cand_tok[c] = tmp_ids[b * 4 + j];
+                    cand_par[c] = pnode;
+                    cand_dep[c] = pdep + 1;
+                    // Mild 0.88x per-step discount calibrates self-rolled MTP confidence
+                    // against true target-acceptance decay at deeper tree levels.
+                    cand_prob[c] = pprob * tmp_probs[b * 4 + j] * 0.88f;
+                    cand_kv[c] = -1;
+                }
+            }
+        }
+        int new_n = base_n + beam_w * 4;
+        if (new_n > 64) new_n = 64;
+        mtp_buf[352] = new_n;
+
+        if (expand_next != 0) {
+            int pick[2] = {base_n, base_n};
+            for (int b = 0; b < beam_w; ++b) {
+                float best_p = -1.0f;
+                int best_c = base_n;
+                for (int c = base_n; c < new_n; ++c) {
+                    if (b == 1 && c == pick[0]) continue;
+                    float cp = cand_prob[c];
+                    if (cp > best_p) {
+                        best_p = cp;
+                        best_c = c;
+                    }
+                }
+                pick[b] = best_c;
+            }
+            for (int b = 0; b < beam_w; ++b) {
+                int c = pick[b];
+                s_src_b[b] = (c - base_n) / 4;
+                int new_kv = step_idx * beam_w + b;
+                beam_node[b] = c;
+                beam_kv[b] = new_kv;
+                cand_kv[c] = new_kv;
+                int tok = cand_tok[c];
+                ids[b] = unsigned(tok) < 262144u ? tok : 0;
+
+                int rel_d = cand_dep[c] - 1;
+                tree_meta[16 + b] = rel_d;
+                int *anc = tree_meta + 32 + b * 16;
+                int cur = c;
+                while (cur > 0) {
+                    int idx_in_anc = cand_dep[cur] - 1;
+                    if (idx_in_anc >= 0 && idx_in_anc < 16) {
+                        anc[idx_in_anc] = cand_kv[cur];
+                    }
+                    cur = cand_par[cur];
+                }
+            }
+            p[0] = -beam_w;
+        }
+    }
+    __syncthreads();
+    if (expand_next != 0 && beam_w == 2) {
+        int sb0 = s_src_b[0];
+        int sb1 = s_src_b[1];
+        for (int j = tid; j < D; j += 256) {
+            B v0 = x[sb0 * D + j];
+            B v1 = x[sb1 * D + j];
+            x[j] = v0;
+            x[D + j] = v1;
+        }
+    }
+}
+
+// Prefix-closed greedy top-S probability tree selection + DFS pre-order packing into tree_meta
+// (320 i32), ids[0..S], p[0] = -S, and optional p[3] += advance_p.
+// Grid: (1, 1, 1), Block: (32, 1, 1).
+extern "C" __global__ void nano_mtp_tree_build_final(
+    int *ids, int *p, const int *mtp_buf, int *tree_meta, int S, int advance_p
+) {
+    if (threadIdx.x != 0) return;
+    const int *cand_tok = mtp_buf;
+    const int *cand_par = mtp_buf + 64;
+    const int *cand_dep = mtp_buf + 128;
+    const float *cand_prob = reinterpret_cast<const float *>(mtp_buf + 192);
+    int n_cands = mtp_buf[352];
+    if (n_cands > 64) n_cands = 64;
+
+    bool chosen[64];
+    for (int i = 0; i < 64; ++i) chosen[i] = false;
+    chosen[0] = true;
+
+    for (int step = 1; step < S; ++step) {
+        float best_p = -1.0f;
+        int best_c = -1;
+        for (int c = 1; c < n_cands; ++c) {
+            if (chosen[c]) continue;
+            int par = cand_par[c];
+            if (par < 0 || !chosen[par]) continue;
+            float cp = cand_prob[c];
+            if (cp > best_p) {
+                best_p = cp;
+                best_c = c;
+            }
+        }
+        if (best_c < 0) break;
+        chosen[best_c] = true;
+    }
+
+    // DFS pre-order traversal: push children in ascending probability order so the highest-prob
+    // spine child is popped first and stays contiguous in rows 0, 1, 2, ... for nano_gdp_tree.
+    int stack[16];
+    int sp = 0;
+    int order[16];
+    int cand_to_row[64];
+    for (int i = 0; i < 64; ++i) cand_to_row[i] = -1;
+    int out_cnt = 0;
+    stack[sp++] = 0;
+    while (sp > 0 && out_cnt < S) {
+        int u = stack[--sp];
+        int row = out_cnt++;
+        order[row] = u;
+        cand_to_row[u] = row;
+
+        int kids[16];
+        int nk = 0;
+        for (int c = 1; c < n_cands && nk < 16; ++c) {
+            if (chosen[c] && cand_par[c] == u) {
+                kids[nk++] = c;
+            }
+        }
+        // Insertion sort kids by ascending probability so highest-prob child sits on top of stack.
+        for (int i = 1; i < nk; ++i) {
+            int key = kids[i];
+            float kp = cand_prob[key];
+            int j = i - 1;
+            while (j >= 0 && cand_prob[kids[j]] > kp) {
+                kids[j + 1] = kids[j];
+                --j;
+            }
+            kids[j + 1] = key;
+        }
+        for (int i = 0; i < nk && sp < 16; ++i) {
+            stack[sp++] = kids[i];
+        }
+    }
+
+    int *tree_parent = tree_meta;
+    int *tree_depth = tree_meta + 16;
+    int *tree_anc = tree_meta + 32;
+    int *tree_toks = tree_meta + 288;
+    for (int r = 0; r < out_cnt; ++r) {
+        int u = order[r];
+        int par_r = (u == 0) ? -1 : cand_to_row[cand_par[u]];
+        int dep = cand_dep[u];
+        int tok = cand_tok[u];
+        tree_parent[r] = par_r;
+        tree_depth[r] = dep;
+        tree_toks[r] = tok;
+        ids[r] = unsigned(tok) < 262144u ? tok : 0;
+
+        int *anc = tree_anc + r * 16;
+        for (int k = 0; k < 16; ++k) anc[k] = 0;
+        int cur = r;
+        int k = dep;
+        while (cur >= 0 && k >= 0) {
+            anc[k--] = cur;
+            cur = tree_parent[cur];
+        }
+    }
+    p[0] = -out_cnt;
+    if (advance_p != 0) {
+        p[3] = p[3] + 1;
+    }
+}

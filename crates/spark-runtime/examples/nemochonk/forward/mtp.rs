@@ -81,8 +81,27 @@ impl Engine<'_> {
         self.draft_step(indexed, 196608)
     }
     pub fn draft_step(&self, indexed: bool, default_vocab: u32) -> Result<()> {
-        let t = |i| self.slot(i);
         let rows = self.parallel.max(1);
+        self.draft_step_impl(indexed, default_vocab, rows, None)
+    }
+    pub fn draft_step_topk(
+        &self,
+        indexed: bool,
+        default_vocab: u32,
+        rows: u32,
+        top_ids: P,
+        top_probs: P,
+    ) -> Result<()> {
+        self.draft_step_impl(indexed, default_vocab, rows, Some((top_ids, top_probs)))
+    }
+    fn draft_step_impl(
+        &self,
+        indexed: bool,
+        default_vocab: u32,
+        rows: u32,
+        topk: Option<(P, P)>,
+    ) -> Result<()> {
+        let t = |i| self.slot(i);
         self.mtp_input(rows)?;
         self.sparse(A, rows, 8, indexed)?;
         self.op(
@@ -168,7 +187,11 @@ impl Engine<'_> {
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| matches!(v, 32768 | 65536 | 131072 | 196608 | 262144))
             .unwrap_or(base_vocab);
-        self.score_draft(0, rows, draft_vocab)
+        if let Some((top_ids, top_probs)) = topk {
+            self.score_draft_topk(0, rows, draft_vocab, top_ids, top_probs)
+        } else {
+            self.score_draft(0, rows, draft_vocab)
+        }
     }
     pub fn verify_pair(&self, screen: bool, indexed: bool) -> Result<()> {
         let g = self.gpu;

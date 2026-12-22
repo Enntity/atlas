@@ -1107,3 +1107,235 @@ fn device_df2_batch_kernels_match_single() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires idle SM121"]
+fn device_mtp_tree_topk_and_beam_build() -> Result<()> {
+    let g = backend()?;
+
+    // 1. Verify nano_best_draft_topk on 2 rows (row 0: 64 candidates with a duplicate token ID;
+    //    row 1: tie-break by smaller token ID + exact softmax prob normalization).
+    let rows = 2usize;
+    let mut screen = vec![0.0f32; rows * 2048];
+    let mut cands = vec![0u32; rows * 2048];
+    let counts = [64u32, 0u32, 6u32, 0u32];
+    for i in 0..64usize {
+        cands[i] = (1000 + i) as u32;
+        screen[i] = -5.0 + (i as f32) * 0.01;
+    }
+    // Inject known top-4 on row 0, plus a duplicate of token 5000 with lower logit.
+    cands[5] = 5000;
+    screen[5] = 10.0;
+    cands[12] = 5000;
+    screen[12] = 9.5; // duplicate must be skipped
+    cands[20] = 5001;
+    screen[20] = 9.0;
+    cands[33] = 5002;
+    screen[33] = 8.0;
+    cands[41] = 5003;
+    screen[41] = 7.0;
+
+    // Row 1: exact tie at 4.0 between tokens 300 and 200 -> 200 must win!
+    let r1_ids = [400u32, 300, 200, 500, 100, 600];
+    let r1_vals = [1.0f32, 4.0, 4.0, 2.0, 3.0, 0.0];
+    cands[2048..2054].copy_from_slice(&r1_ids);
+    screen[2048..2054].copy_from_slice(&r1_vals);
+
+    let scr_dev = put(
+        &g,
+        &screen.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )?;
+    let cnt_dev = put(
+        &g,
+        &counts.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )?;
+    let cid_dev = put(
+        &g,
+        &cands.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )?;
+    let tok_dev = g.alloc(512 * 4)?;
+    let top_ids_dev = g.alloc(64 * 4)?;
+    let top_probs_dev = g.alloc(64 * 4)?;
+
+    launch(
+        &g,
+        "nano",
+        "nano_best_draft_topk",
+        [rows as u32, 1, 1],
+        256,
+        &[scr_dev, cnt_dev, cid_dev, tok_dev, top_ids_dev, top_probs_dev],
+        &[],
+    )?;
+
+    let mut raw_ids = vec![0u8; 8 * 4];
+    let mut raw_probs = vec![0u8; 8 * 4];
+    let mut raw_toks = vec![0u8; 2 * 4];
+    g.copy_d2h(top_ids_dev, &mut raw_ids)?;
+    g.copy_d2h(top_probs_dev, &mut raw_probs)?;
+    g.copy_d2h(tok_dev, &mut raw_toks)?;
+    let r_u32 = |buf: &[u8], i: usize| u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
+    let r_f32 = |buf: &[u8], i: usize| f32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
+
+    assert_eq!(r_u32(&raw_toks, 0), 5000);
+    assert_eq!(
+        [r_u32(&raw_ids, 0), r_u32(&raw_ids, 1), r_u32(&raw_ids, 2), r_u32(&raw_ids, 3)],
+        [5000, 5001, 5002, 5003]
+    );
+    assert!(r_f32(&raw_probs, 0) > r_f32(&raw_probs, 1));
+    assert!(r_f32(&raw_probs, 1) > r_f32(&raw_probs, 2));
+    assert_eq!(r_u32(&raw_toks, 1), 200);
+    assert_eq!(
+        [r_u32(&raw_ids, 4), r_u32(&raw_ids, 5), r_u32(&raw_ids, 6), r_u32(&raw_ids, 7)],
+        [200, 300, 100, 500]
+    );
+    let r1_sum: f32 = r1_vals.iter().map(|&v| (v - 4.0).exp()).sum();
+    assert!((r_f32(&raw_probs, 4) - 1.0 / r1_sum).abs() < 1e-5);
+
+    // 2. Verify 3-step B=2, D=3, S=8 beam tree build including in-place hidden gather when both
+    //    depth-2 winners come from beam 1!
+    let x_init: Vec<f32> = (0..2 * 3072)
+        .map(|i| if i < 3072 { 1.5 } else { -2.5 })
+        .collect();
+    let x_dev = bf(&g, &x_init)?;
+    let mtp_buf = g.alloc(4096)?;
+    let tree_meta = g.alloc(2048)?;
+    let pos_dev = put(
+        &g,
+        &[u32::MAX, 9 * 64, 0, 19, 777, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    let tmp_ids_ptr = mtp_buf.offset(384 * 4);
+    let tmp_probs_ptr = mtp_buf.offset(448 * 4);
+
+    // Step 0 top-4: [10 (0.50), 20 (0.45), 30 (0.04), 40 (0.01)]
+    g.copy_h2d(
+        &[10u32, 20, 30, 40].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        tmp_ids_ptr,
+    )?;
+    g.copy_h2d(
+        &[0.50f32, 0.45, 0.04, 0.01].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        tmp_probs_ptr,
+    )?;
+    launch(
+        &g,
+        "nano",
+        "nano_mtp_tree_step_init",
+        [1, 1, 1],
+        256,
+        &[x_dev, tok_dev, pos_dev, mtp_buf, tree_meta],
+        &[2],
+    )?;
+
+    // Check slot(2)[1] received copy of slot(2)[0] (= 1.5), and ids[0..2] = [10, 20], p[3] = 20.
+    let mut xb = vec![0u8; 2 * 3072 * 2];
+    g.copy_d2h(x_dev, &mut xb)?;
+    assert_eq!(half::bf16::from_le_bytes([xb[3072 * 2], xb[3072 * 2 + 1]]).to_f32(), 1.5);
+
+    // Overwrite x_dev with distinct hidden states for beam 0 (3.0) and beam 1 (-4.0).
+    let x_step1: Vec<f32> = (0..2 * 3072)
+        .map(|i| if i < 3072 { 3.0 } else { -4.0 })
+        .collect();
+    let x_step1_dev = bf(&g, &x_step1)?;
+    g.copy_d2d_async(x_step1_dev, x_dev, 2 * 3072 * 2, g.default_stream())?;
+
+    // Step 1 top-4 for beam 0 (tok 10, p=0.50) and beam 1 (tok 20, p=0.45):
+    // Make BOTH top depth-2 nodes come from beam 1 (p=0.45*0.55=0.2475 and 0.45*0.40=0.1800)
+    // vs beam 0's best (0.50*0.30=0.1500) to stress in-place gather sb0=1, sb1=1!
+    g.copy_h2d(
+        &[101u32, 102, 103, 104, 201, 202, 203, 204]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+        tmp_ids_ptr,
+    )?;
+    g.copy_h2d(
+        &[0.30f32, 0.25, 0.25, 0.20, 0.55, 0.40, 0.03, 0.02]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+        tmp_probs_ptr,
+    )?;
+    launch(
+        &g,
+        "nano",
+        "nano_mtp_tree_step_advance",
+        [1, 1, 1],
+        256,
+        &[x_dev, tok_dev, pos_dev, mtp_buf, tree_meta],
+        &[2, 1, 1],
+    )?;
+
+    // Verify both beam 0 and beam 1 now hold beam 1's hidden state (-4.0), and ids = [201, 202].
+    g.copy_d2h(x_dev, &mut xb)?;
+    assert_eq!(half::bf16::from_le_bytes([xb[0], xb[1]]).to_f32(), -4.0);
+    assert_eq!(half::bf16::from_le_bytes([xb[3072 * 2], xb[3072 * 2 + 1]]).to_f32(), -4.0);
+    g.copy_d2h(tok_dev, &mut raw_toks)?;
+    assert_eq!([r_u32(&raw_toks, 0), r_u32(&raw_toks, 1)], [201, 202]);
+
+    // Step 2 top-4 for [201 (p=0.2475), 202 (p=0.1800)]:
+    g.copy_h2d(
+        &[2011u32, 2012, 2013, 2014, 2021, 2022, 2023, 2024]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+        tmp_ids_ptr,
+    )?;
+    g.copy_h2d(
+        &[0.80f32, 0.10, 0.05, 0.05, 0.90, 0.05, 0.03, 0.02]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+        tmp_probs_ptr,
+    )?;
+    launch(
+        &g,
+        "nano",
+        "nano_mtp_tree_step_advance",
+        [1, 1, 1],
+        256,
+        &[x_dev, tok_dev, pos_dev, mtp_buf, tree_meta],
+        &[2, 2, 0],
+    )?;
+
+    // Build final S=8 tree. Top-7 non-root cumulative probabilities are:
+    //   10 (0.50), 20 (0.45), 201 (0.2475), 2011 (0.198), 202 (0.180), 2021 (0.162), 101 (0.150)!
+    launch(
+        &g,
+        "nano",
+        "nano_mtp_tree_build_final",
+        [1, 1, 1],
+        32,
+        &[tok_dev, pos_dev, mtp_buf, tree_meta],
+        &[8, 0],
+    )?;
+
+    let mut tm = vec![0u8; 320 * 4];
+    let mut pb = vec![0u8; 6 * 4];
+    g.copy_d2h(tree_meta, &mut tm)?;
+    g.copy_d2h(pos_dev, &mut pb)?;
+    let r_i32 = |buf: &[u8], i: usize| i32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
+
+    assert_eq!(r_i32(&pb, 0), -8);
+    assert_eq!(r_i32(&pb, 3), 20);
+    let mut toks: Vec<i32> = (0..8).map(|r| r_i32(&tm, 288 + r)).collect();
+    assert_eq!(toks[0], 777);
+    // Check DFS pre-order + ancestor table invariant for every row.
+    for r in 0..8usize {
+        let par = r_i32(&tm, r);
+        let dep = r_i32(&tm, 16 + r);
+        if r == 0 {
+            assert_eq!(par, -1);
+            assert_eq!(dep, 0);
+        } else {
+            assert!(par >= 0 && (par as usize) < r, "non-DFS parent {par} at row {r}");
+            assert_eq!(dep, r_i32(&tm, 16 + par as usize) + 1);
+        }
+        assert_eq!(r_i32(&tm, 32 + r * 16), 0);
+        assert_eq!(r_i32(&tm, 32 + r * 16 + dep as usize), r as i32);
+    }
+    toks.sort_unstable();
+    assert_eq!(toks, vec![10, 20, 101, 201, 202, 777, 2011, 2021]);
+    Ok(())
+}

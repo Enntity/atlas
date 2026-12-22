@@ -23,13 +23,14 @@ impl Engine<'_> {
         )?;
         if self.tree_mode {
             let tkv = self.tree_kv.offset(idx * 16 * 1280);
+            let tkv_dst = tkv.offset(self.tree_kv_off as usize * 1280);
             self.op(
                 "nano_cache_tree",
                 m,
                 1,
                 1,
                 256,
-                &[t(6), t(7), t(8), tkv],
+                &[t(6), t(7), t(8), tkv_dst],
                 &[],
             )?;
             if indexed {

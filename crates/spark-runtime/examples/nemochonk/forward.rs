@@ -50,6 +50,9 @@ pub struct Engine<'a> {
     pub cert_scale: P,
     pub cert_err: P,
     pub cert_q4: bool,
+    pub cert_i8_q: P,
+    pub cert_i8_scale: P,
+    pub cert_i8_err: P,
     pub nv_scratch: P,
     pub segs_dev: P,
     pub sample_params: P,
@@ -62,9 +65,11 @@ pub struct Engine<'a> {
     pub capture_tap_cnt: u32,
     pub capture_tap_spans: Vec<(u32, u32, u32)>,
     pub tree_mode: bool,
+    pub tree_kv_off: u32,
     pub tree_meta: P,
     pub tree_kv: P,
     pub win_path: P,
+    pub mtp_tree_buf: P,
 }
 impl Engine<'_> {
     pub(super) fn wide(&self, m: u32) -> bool {
@@ -129,17 +134,16 @@ impl Engine<'_> {
             .ok()
             .is_some_and(|s| !s.trim().is_empty());
         // Use 0-ULP certified LM head in Spark mode too (unless NANO_CERT_HEAD=0).
-        // When DFlash2 multi-row verify is active, default to INT8 (0.0% overflow on greedy &
-        // T=1.0/min_p=0.005, saving 3-11.5 ms/rd over Q4's overflow fallback); without DFlash2,
-        // default to block-64 affine Q4 (433 MiB). Explicit NANO_CERT_Q4=0|1 always overrides.
+        // Default greedy verification to block-64 affine Q4 (433 MiB, -1.36 ms/rd faster across
+        // C1/C2/C4/C8) and also build a companion INT8 sidecar (805 MiB) for sampled verification
+        // (0.0% overflow at T=1.0, min_p=0.005). Explicit NANO_CERT_Q4=0|1 always overrides.
         let cert_mode = screen
             && (w.nv4.is_empty() || std::env::var("NANO_CERT_HEAD").as_deref() != Ok("0"));
-        let cert_q4 = cert_mode
-            && match std::env::var("NANO_CERT_Q4").as_deref() {
-                Ok("1") => true,
-                Ok("0") => false,
-                _ => !has_df2_env,
-            };
+        let cert_q4 = cert_mode && std::env::var("NANO_CERT_Q4").as_deref() != Ok("0");
+        let cert_dual = cert_mode
+            && cert_q4
+            && std::env::var("NANO_CERT_DUAL").as_deref() != Ok("0")
+            && (has_df2_env || capacity > 1);
         let cap = if dynamic {
             pages::rounded(cap as usize) as u32
         } else {
@@ -187,8 +191,16 @@ impl Engine<'_> {
                 let _ = spark_runtime::cublaslt::nvfp4_gemm_pinned_prepare(n, k, ref_m, stream);
             }
         }
-        let [codes, scales, cert_q, cert_scale, cert_err] =
-            head::init_sidecars(gpu, w.at("output.weight"), screen, draft, cert_mode, cert_q4)?;
+        let [codes, scales, cert_q, cert_scale, cert_err, cert_i8_q, cert_i8_scale, cert_i8_err] =
+            head::init_sidecars(
+                gpu,
+                w.at("output.weight"),
+                screen,
+                draft,
+                cert_mode,
+                cert_q4,
+                cert_dual,
+            )?;
         let dflash2 = match std::env::var("NANO_DFLASH2") {
             Ok(dir) if !dir.trim().is_empty() => Some(dflash2::DFlash2::load(
                 gpu,
@@ -199,16 +211,23 @@ impl Engine<'_> {
             )?),
             _ => None,
         };
-        let (tree_meta, tree_kv, win_path) = if dflash2.is_some() {
+        let (tree_meta, tree_kv, win_path, mtp_tree_buf) = if draft || dflash2.is_some() {
             (
                 gpu.alloc(2048)?,
-                gpu.alloc(8 * 16 * 640 * 2)?,
+                gpu.alloc(9 * 16 * 640 * 2)?,
                 gpu.alloc(128)?,
+                gpu.alloc(4096)?,
             )
         } else {
-            (P::NULL, P::NULL, P::NULL)
+            (P::NULL, P::NULL, P::NULL, P::NULL)
         };
-        let snap_slots = if capacity > 1 || dflash2.is_some() { 32 } else { 8 };
+        let snap_slots = if capacity > 1 || dflash2.is_some() {
+            32
+        } else if draft {
+            16
+        } else {
+            8
+        };
         let k_snap = if draft {
             gpu.alloc(snap_slots * REC)?
         } else {
@@ -259,6 +278,9 @@ impl Engine<'_> {
             cert_scale,
             cert_err,
             cert_q4,
+            cert_i8_q,
+            cert_i8_scale,
+            cert_i8_err,
             nv_scratch,
             segs_dev,
             sample_params,
@@ -271,9 +293,11 @@ impl Engine<'_> {
             capture_tap_cnt: 0,
             capture_tap_spans: Vec::new(),
             tree_mode: false,
+            tree_kv_off: 0,
             tree_meta,
             tree_kv,
             win_path,
+            mtp_tree_buf,
         })
     }
     fn op(
