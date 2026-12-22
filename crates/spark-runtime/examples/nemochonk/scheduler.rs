@@ -177,6 +177,13 @@ impl Scheduler {
             } else {
                 g.memset_async(state, 0, REC, g.default_stream())?;
             }
+            if let Some(df2) = &mut s.engine.dflash2 {
+                if pos == 0 {
+                    df2.reset_lane(i);
+                } else {
+                    df2.restore_prefix(i, pos, cached > 0);
+                }
+            }
             slot.key = Some(key);
             slot.job = Some(Work {
                 tag: a.tag,
@@ -197,6 +204,7 @@ impl Scheduler {
         toks: &[u32],
         pos_cmd: &[u32],
         segs: &[[usize; 4]],
+        seg_ends: &[usize],
         prime_toks: Option<&[u32]>,
         score: u8,
     ) -> Result<()> {
@@ -218,15 +226,91 @@ impl Scheduler {
         g.copy_h2d(&spos_bytes, s.engine.segs_dev.offset(64 * 16))?;
         let indexed = segs.iter().any(|&[_, pos, _, len]| pos + len > 2048);
         let max_len = segs.iter().map(|s| s[3]).max().unwrap_or(0) as u32;
+        // Plan per-segment DFlash2 tap capture: skip tokens more than DF2_MAX_CTX before
+        // prompt end, and share DF2_TAP_CAP across all segments finishing near their ends.
+        let mut df2_plan: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+        s.engine.capture_tap_spans.clear();
+        if s.engine.dflash2.is_some() {
+            let mut wants = Vec::with_capacity(segs.len());
+            for (&[_, pos_start, _, len], &req_len) in segs.iter().zip(seg_ends) {
+                let rem_after = req_len.saturating_sub(pos_start + len);
+                let want = if rem_after >= dflash2::DF2_MAX_CTX {
+                    0
+                } else {
+                    (dflash2::DF2_MAX_CTX - rem_after).min(len)
+                };
+                wants.push(want);
+            }
+            let total_want: usize = wants.iter().sum();
+            let active_cnt = wants.iter().filter(|&&w| w > 0).count();
+            let cap_each = if total_want > dflash2::DF2_TAP_CAP && active_cnt > 0 {
+                dflash2::DF2_TAP_CAP / active_cnt
+            } else {
+                dflash2::DF2_TAP_CAP
+            };
+            let mut dst_off = 0usize;
+            for (&[slot, pos_start, tok0, len], want) in segs.iter().zip(wants) {
+                let take = want.min(cap_each);
+                if take > 0 {
+                    let src_off = tok0 + (len - take);
+                    s.engine
+                        .capture_tap_spans
+                        .push((src_off as u32, dst_off as u32, take as u32));
+                }
+                df2_plan.push((slot, pos_start, len, dst_off, take));
+                dst_off += take;
+            }
+            if !s.engine.capture_tap_spans.is_empty() {
+                s.engine.capture_taps = true;
+            }
+        }
         s.engine.seg_count = segs.len() as u32;
         s.engine.seg_max_len = max_len;
         s.engine.seg_meta.clear();
         s.engine.seg_meta.extend_from_slice(segs);
         let res = profile::run(m, g.default_stream(), || s.engine.trunk(m, indexed));
+        s.engine.capture_taps = false;
+        s.engine.capture_tap_off = 0;
+        s.engine.capture_tap_cnt = 0;
+        s.engine.capture_tap_spans.clear();
         s.engine.seg_count = 0;
         s.engine.seg_max_len = 0;
         s.engine.seg_meta.clear();
         res?;
+        if !df2_plan.is_empty()
+            && let Some(df2) = &mut s.engine.dflash2
+        {
+            let total_take: usize = df2_plan.iter().map(|&(_, _, _, _, t)| t).sum();
+            let mut batch_small = total_take > 0
+                && total_take <= 64
+                && df2_plan.iter().filter(|&&(_, _, _, _, t)| t > 0).count() > 1;
+            if batch_small {
+                let mut items = Vec::new();
+                for &(slot, pos_start, len, dst_off, take) in &df2_plan {
+                    if take == 0 {
+                        df2.set_lane_window(slot, pos_start + len);
+                    } else {
+                        if take < len || df2.lane_ctx_len[slot] != pos_start {
+                            df2.set_lane_window(slot, pos_start + len - take);
+                        }
+                        items.push((slot, dst_off, take));
+                    }
+                }
+                df2.ingest_taps_batch(g, &items)?;
+            } else {
+                for &(slot, pos_start, len, dst_off, take) in &df2_plan {
+                    if take == 0 {
+                        df2.set_lane_window(slot, pos_start + len);
+                    } else {
+                        if take < len || df2.lane_ctx_len[slot] != pos_start {
+                            df2.set_lane_window(slot, pos_start + len - take);
+                        }
+                        df2.ingest_taps(g, slot, dst_off, take)?;
+                    }
+                }
+            }
+            let _ = &mut batch_small;
+        }
         if let Some(pt) = prime_toks {
             s.upload(pt)?;
             s.engine.prime(m)?;
@@ -278,6 +362,7 @@ impl Scheduler {
             let mut pos_cmd = Vec::with_capacity(2 + 2 * total_m);
             pos_cmd.extend([(-100i32) as u32, bank as u32]);
             let mut segs = Vec::with_capacity(active.len());
+            let mut seg_ends = Vec::with_capacity(active.len());
             for (&(i, p, _, _), &len) in active.iter().zip(&take) {
                 if len == 0 {
                     continue;
@@ -290,8 +375,9 @@ impl Scheduler {
                     pos_cmd.extend([i as u32, (p + r) as u32]);
                 }
                 segs.push([i, p, tok0, len]);
+                seg_ends.push(ids.len());
             }
-            Self::run_packed(s, &toks, &pos_cmd, &segs, Some(&prime), 0)?;
+            Self::run_packed(s, &toks, &pos_cmd, &segs, &seg_ends, Some(&prime), 0)?;
             let g = s.engine.gpu;
             let stream = g.default_stream();
             for (&(i, _, _, stop), &len) in active.iter().zip(&take) {
@@ -327,11 +413,13 @@ impl Scheduler {
             let mut pos_cmd = Vec::with_capacity(2 + 2 * ready.len());
             pos_cmd.extend([(-100i32) as u32, bank as u32]);
             let mut segs = Vec::with_capacity(ready.len());
+            let mut seg_ends = Vec::with_capacity(ready.len());
             for (k, &(i, end)) in ready.iter().enumerate() {
                 let ids = &self.slots[i].job.as_ref().unwrap().lane.req.ids;
                 toks.push(ids[end]);
                 pos_cmd.extend([i as u32, end as u32]);
                 segs.push([i, end, k, 1]);
+                seg_ends.push(ids.len());
             }
             let specs: Vec<_> = ready
                 .iter()
@@ -347,6 +435,7 @@ impl Scheduler {
                 &toks,
                 &pos_cmd,
                 &segs,
+                &seg_ends,
                 None,
                 if any_sample { 2 } else { 1 },
             )?;

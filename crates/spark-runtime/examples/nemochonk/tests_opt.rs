@@ -793,15 +793,19 @@ fn device_sparse_w2_transpose_and_col_kernels() -> Result<()> {
     let mut route_ids = vec![0i32; slots];
     for (s, dst) in route_ids.iter_mut().enumerate() {
         *dst = if s < 12 {
-            0 // cnt = 12 (> 8, tests chunked >4 loop)
-        } else if s < 16 {
-            1 // cnt = 4
+            0 // cnt = 12 (> 8, tests >8 loop)
         } else if s < 19 {
-            2 // cnt = 3
-        } else if s < 21 {
-            3 // cnt = 2
+            1 // cnt = 7 (tests single-pass 5..8 branch)
+        } else if s < 23 {
+            2 // cnt = 4
+        } else if s < 26 {
+            3 // cnt = 3
+        } else if s < 28 {
+            4 // cnt = 2
+        } else if s == 28 {
+            5 // cnt = 1
         } else {
-            (4 + ((s - 21) % 12)) as i32
+            (6 + ((s - 29) % 10)) as i32
         };
     }
     let ids_bytes: Vec<u8> = route_ids.iter().flat_map(|v| v.to_le_bytes()).collect();

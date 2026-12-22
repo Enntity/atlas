@@ -21,6 +21,79 @@ impl Engine<'_> {
             &[t(8), w("k_norm.weight"), w("k_norm.bias"), t(8)],
             &[128],
         )?;
+        if self.tree_mode {
+            let tkv = self.tree_kv.offset(idx * 16 * 1280);
+            self.op(
+                "nano_cache_tree",
+                m,
+                1,
+                1,
+                256,
+                &[t(6), t(7), t(8), tkv],
+                &[],
+            )?;
+            if indexed {
+                self.op(
+                    "nano_ln",
+                    m,
+                    1,
+                    1,
+                    256,
+                    &[
+                        t(2),
+                        w("q_input_norm.weight"),
+                        w("q_input_norm.bias"),
+                        t(10),
+                    ],
+                    &[3072],
+                )?;
+                self.proj(
+                    &format!("{a}.indexer.wq_b.weight"),
+                    t(10),
+                    t(11),
+                    m,
+                    512,
+                    3072,
+                )?;
+                self.op(
+                    "nano_scores_tree",
+                    256,
+                    m,
+                    1,
+                    256,
+                    &[t(11), t(9), cache, tkv, self.scores, self.pos(), self.tree_meta],
+                    &[self.cap],
+                )?;
+                self.op(
+                    "nano_select_tree",
+                    m,
+                    1,
+                    1,
+                    1024,
+                    &[self.scores, t(12), self.pos(), self.tree_meta],
+                    &[self.cap],
+                )?;
+            }
+            self.op(
+                "nano_mqa_tree",
+                16,
+                16,
+                m,
+                256,
+                &[t(5), cache, tkv, t(12), self.pos(), self.tree_meta, t(13)],
+                &[],
+            )?;
+            self.op(
+                "nano_merge_tree",
+                16 * m,
+                1,
+                1,
+                256,
+                &[t(13), self.pos(), self.tree_meta, t(17)],
+                &[],
+            )?;
+            return self.proj(&format!("{a}.wo.weight"), t(17), t(4), m, 3072, 4096);
+        }
         self.op(
             "nano_cache",
             m,

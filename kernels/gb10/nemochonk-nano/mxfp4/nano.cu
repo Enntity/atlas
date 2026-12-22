@@ -214,6 +214,41 @@ extern "C" __global__ void nano_conv_lanes_k(
         dst[i]=u; dst[i+dim]=v; dst[i+dim*2]=z;
     }
 }
+// Tree-DFlash2 depthwise 4-tap conv over S <= 16 DFS pre-order tree nodes.
+// Keeps all 16 raw input values in registers; writes row 0 state to src and row r>=1 to k_snap[r].
+extern "C" __global__ void nano_conv_tree(
+    B *x, const B *w, B *hist, B *saved, B *k_snap, const int *p, const int *tree_meta, int dim
+) {
+    int step = -p[0], slot = p[2], parity = p[5];
+    size_t shift = size_t(slot) * (NANO_REC / 2);
+    B *src = (parity ? saved : hist) + shift;
+    int i = blockIdx.x * 256 + threadIdx.x;
+    B h0 = src[i], h1 = src[i + dim], h2 = src[i + dim * 2];
+    const int *tree_parent = tree_meta;
+    B raw[16];
+    for (int row = 0; row < step; ++row) {
+        B a = x[row * dim + i];
+        raw[row] = a;
+        int p1 = tree_parent[row];
+        int p2 = (p1 >= 0) ? tree_parent[p1] : -1;
+        int p3 = (p2 >= 0) ? tree_parent[p2] : -1;
+        B u, v, z;
+        if (p1 < 0) {
+            u = h0; v = h1; z = h2;
+        } else if (p2 < 0) {
+            u = h1; v = h2; z = raw[p1];
+        } else if (p3 < 0) {
+            u = h2; v = raw[p2]; z = raw[p1];
+        } else {
+            u = raw[p3]; v = raw[p2]; z = raw[p1];
+        }
+        float s = float(u) * float(w[4 * i]) + float(v) * float(w[4 * i + 1])
+                + float(z) * float(w[4 * i + 2]) + float(a) * float(w[4 * i + 3]);
+        x[row * dim + i] = B(s * sig(s));
+        B *dst = (row == 0) ? src : (k_snap + size_t(row) * (NANO_REC / 2));
+        dst[i] = v; dst[i + dim] = z; dst[i + dim * 2] = a;
+    }
+}
 // SparkLing-style register-resident state. One warp owns a [128] column,
 // one state read/write for all three updates and the whole prompt tile.
 __device__ __forceinline__ void gdp_step(const B *q,const B *k,const B *v,const B *beta,
@@ -338,6 +373,53 @@ extern "C" __global__ void nano_gdp_lanes_k(
         }
         float z=sum32(dot)*rsqrtf((sum32(n)+1.e-6f)*128.f);
         if(!lane) y[head*64+c]=z;
+    }
+}
+// Tree-DFlash2 3-Householder GDP recurrence over S <= 16 DFS pre-order tree nodes.
+// Keeps a[0..3] register-resident on DFS edges (parent[row] == row - 1) and reloads from
+// src / k_snap[parent] only on branch backtracks.
+extern "C" __global__ void nano_gdp_tree(
+    const B *q, const B *k, const B *v, const B *beta, const B *decay,
+    const B *alog, const B *bias, float *state, float *y,
+    float *saved, float *k_snap, const int *p, const int *tree_meta
+) {
+    int step = -p[0], slot = p[2], parity = p[5];
+    size_t shift = size_t(slot) * (NANO_REC / 4);
+    float *src = (parity ? saved : state) + shift;
+    int h = blockIdx.x, lane = threadIdx.x % 32, c = blockIdx.y * 8 + threadIdx.x / 32;
+    size_t col = size_t(h * 64 + c) * 128 + lane;
+    const int *tree_parent = tree_meta;
+    float a[4];
+    for (int i = 0; i < 4; ++i) a[i] = src[col + 32 * i];
+    for (int row = 0; row < step; ++row) {
+        int par = tree_parent[row];
+        if (row > 0 && par != row - 1) {
+            const float *psrc = ((par == 0) ? src : (k_snap + size_t(par) * (NANO_REC / 4))) + col;
+            for (int i = 0; i < 4; ++i) a[i] = psrc[32 * i];
+        }
+        int head = row * H + h;
+        float dt = float(decay[head]) + float(bias[h]);
+        float g = expf(-expf(float(alog[h])) * (fmaxf(dt, 0.f) + log1pf(expf(-fabsf(dt)))));
+        for (int i = 0; i < 4; ++i) a[i] *= g;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            int r = head * 3 + j;
+            float key[4], n = 0, dot = 0;
+            for (int i = 0; i < 4; ++i) {
+                key[i] = float(k[r * 128 + 32 * i + lane]); n += key[i] * key[i]; dot += a[i] * key[i];
+            }
+            float inv = rsqrtf(sum32(n) + 1.e-6f);
+            float d = (float(v[r * 64 + c]) - sum32(dot) * inv) * sig(float(beta[r])) * inv;
+            for (int i = 0; i < 4; ++i) a[i] = fmaf(d, key[i], a[i]);
+        }
+        float *dst = ((row == 0) ? src : (k_snap + size_t(row) * (NANO_REC / 4))) + col;
+        for (int i = 0; i < 4; ++i) dst[32 * i] = a[i];
+        float dot = 0, n = 0;
+        for (int i = 0; i < 4; ++i) {
+            float x = float(q[head * 128 + 32 * i + lane]); dot += a[i] * x; n += x * x;
+        }
+        float z = sum32(dot) * rsqrtf((sum32(n) + 1.e-6f) * 128.f);
+        if (!lane) y[head * 64 + c] = z;
     }
 }
 extern "C" __global__ void nano_gate(const float *y,const B *gate,const B *norm,B *out) {
@@ -500,6 +582,113 @@ extern "C" __global__ void nano_merge(const float *p,const int *pos,B *out) {
         v+=w*p[j*258+threadIdx.x];d+=w*p[j*258+257];
     }
     out[b*256+threadIdx.x]=B(v/d);
+}
+// Tree-DFlash2 sparse attention helpers: stage S <= 16 tree KV rows into L2-hot scratch tree_kv
+// [16, 640] BF16 without touching main KV cache, attend over prefix [0..base_pos-1] + tree ancestors.
+extern "C" __global__ void nano_cache_tree(const B *k, const B *v, const B *ik, B *tree_kv) {
+    int r = blockIdx.x, i = threadIdx.x;
+    B *row = tree_kv + r * 640;
+    row[i] = k[r * 256 + i];
+    row[256 + i] = v[r * 256 + i];
+    if (i < 128) row[512 + i] = ik[r * 128 + i];
+}
+extern "C" __global__ void nano_scores_tree(
+    const B *q, const B *g, const B *cache, const B *tree_kv, float *scores,
+    const int *pos, const int *tree_meta, int cap
+) {
+    int r = blockIdx.y;
+    int base_pos = pos[3];
+    int d = tree_meta[16 + r];
+    int n = base_pos + d + 1;
+    cache += nano_bank(pos, 0);
+    if (n <= 2048) return;
+    const int *anc = tree_meta + 32 + r * 16;
+    int lane = threadIdx.x % 32;
+    for (int j = blockIdx.x * 8 + threadIdx.x / 32; j < n; j += gridDim.x * 8) {
+        const B *krow = (j < base_pos) ? (cache + (size_t)j * 640) : (tree_kv + (size_t)anc[j - base_pos] * 640);
+        float total = 0, key[4];
+        for (int z = 0; z < 4; ++z) key[z] = float(krow[512 + lane + 32 * z]);
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float s = 0;
+            for (int z = 0; z < 4; ++z) {
+                int i = lane + 32 * z;
+                s += float(q[(4 * r + h) * 128 + i]) * key[z];
+            }
+            total += fmaxf(sum32(s), 0.f) * float(g[4 * r + h]);
+        }
+        if (lane == 0) scores[(size_t)r * cap + j] = total;
+    }
+}
+extern "C" __global__ void nano_select_tree(
+    const float *scores, int *ids, const int *pos, const int *tree_meta, int cap
+) {
+    int t = blockIdx.x;
+    int n = pos[3] + tree_meta[16 + t] + 1;
+    if (n > 2048) qsa_radix_select(scores + (size_t)t * cap, ids + (size_t)t * 2048, n, 2048, 1, n, n);
+}
+extern "C" __global__ void nano_mqa_tree(
+    const B *q, const B *cache, const B *tree_kv, const int *ids, const int *pos,
+    const int *tree_meta, float *p
+) {
+    int r = blockIdx.z, h = blockIdx.y, part = blockIdx.x;
+    int base_pos = pos[3];
+    int d = tree_meta[16 + r];
+    int visible = base_pos + d + 1;
+    cache += nano_bank(pos, 0);
+    int count = min(min(visible, 2048) - 128 * part, 128);
+    if (count <= 0) return;
+    const int *anc = tree_meta + 32 + r * 16;
+    int i = threadIdx.x, lane = i % 32;
+    __shared__ float scores[128];
+    __shared__ int tok_idx[128]; // >= 0: main cache idx; < 0: -(tree_row + 1)
+    if (i < count) {
+        int a = 128 * part + i;
+        int idx = (visible > 2048) ? ids[r * 2048 + a] : a;
+        tok_idx[i] = (idx < base_pos) ? idx : -(anc[idx - base_pos] + 1);
+    }
+    __syncthreads();
+    float query[8];
+    for (int z = 0; z < 8; ++z) query[z] = float(q[(r * 16 + h) * 256 + lane + 32 * z]);
+    for (int j = i / 32; j < count; j += 8) {
+        int ti = tok_idx[j];
+        const B *krow = (ti >= 0) ? (cache + (size_t)ti * 640) : (tree_kv + (size_t)(-ti - 1) * 640);
+        float dot = 0;
+        for (int z = 0; z < 8; ++z) dot += float(krow[lane + 32 * z]) * query[z];
+        dot = sum32(dot);
+        if (lane == 0) scores[j] = dot * .0625f;
+    }
+    __syncthreads();
+    float m = -INFINITY;
+    for (int j = lane; j < count; j += 32) m = fmaxf(m, scores[j]);
+    for (int z = 16; z; z >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, z));
+    __syncthreads();
+    float val = i < count ? expf(scores[i] - m) : 0.f;
+    if (i < count) scores[i] = val;
+    float den = sum256(val), v = 0;
+    for (int j = 0; j < count; ++j) {
+        int ti = tok_idx[j];
+        const B *vrow = (ti >= 0) ? (cache + (size_t)ti * 640) : (tree_kv + (size_t)(-ti - 1) * 640);
+        v = fmaf(scores[j], float(vrow[256 + i]), v);
+    }
+    p += ((r * 16 + h) * 16 + part) * 258;
+    p[i] = v;
+    if (!i) { p[256] = m; p[257] = den; }
+}
+extern "C" __global__ void nano_merge_tree(
+    const float *p, const int *pos, const int *tree_meta, B *out
+) {
+    int b = blockIdx.x, r = b / 16;
+    int visible = pos[3] + tree_meta[16 + r] + 1;
+    int n = (min(visible, 2048) + 127) / 128;
+    p += b * 16 * 258;
+    float m = -INFINITY, v = 0, d = 0;
+    for (int j = 0; j < n; ++j) m = fmaxf(m, p[j * 258 + 256]);
+    for (int j = 0; j < n; ++j) {
+        float w = expf(p[j * 258 + 256] - m);
+        v += w * p[j * 258 + threadIdx.x]; d += w * p[j * 258 + 257];
+    }
+    out[b * 256 + threadIdx.x] = B(v / d);
 }
 // Preserve fp32 for the full vocabulary. Screened mode reads only refined ids.
 extern "C" __global__ void nano_best(const float *logits,const float *screen,

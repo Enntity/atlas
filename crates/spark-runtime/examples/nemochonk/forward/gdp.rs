@@ -77,6 +77,25 @@ impl Engine<'_> {
                     n as usize * 6,
                     self.gpu.default_stream(),
                 )?;
+            } else if self.tree_mode {
+                let off = (hist.0 - state.0) as usize;
+                self.op(
+                    "nano_conv_tree",
+                    n / 256,
+                    1,
+                    1,
+                    256,
+                    &[
+                        t(i),
+                        w(&format!("{c}_conv1d.weight")),
+                        hist,
+                        saved.offset(off),
+                        self.k_snap.offset(idx * (STATE + CONV) + off),
+                        self.pos(),
+                        self.tree_meta,
+                    ],
+                    &[n],
+                )?;
             } else if self.parallel != 0 && self.mtp_step > 2 {
                 let off = (hist.0 - state.0) as usize;
                 self.op(
@@ -226,6 +245,30 @@ impl Engine<'_> {
                 256,
                 &[t(5), t(6), v, data, state, t(11)],
                 &[m],
+            )?;
+        } else if self.tree_mode {
+            self.op(
+                "nano_gdp_tree",
+                24,
+                8,
+                1,
+                256,
+                &[
+                    t(5),
+                    t(6),
+                    t(7),
+                    t(8),
+                    t(9),
+                    w("decay.A_log"),
+                    w("decay.dt_bias"),
+                    state,
+                    t(11),
+                    saved,
+                    self.k_snap.offset(idx * (STATE + CONV)),
+                    self.pos(),
+                    self.tree_meta,
+                ],
+                &[],
             )?;
         } else if self.parallel != 0 && self.mtp_step > 2 {
             self.op(

@@ -191,6 +191,270 @@ fn device_cert_int8_head_exact_and_overflow() -> Result<()> {
 
 #[test]
 #[ignore = "requires idle SM121"]
+fn device_cert_q4_head_exact_greedy_and_stochastic() -> Result<()> {
+    let g = backend()?;
+    let (n, k, rows) = (VOCAB, 3072u32, 4u32);
+    let mut w_host = vec![0u8; n as usize * k as usize * 2];
+    for r in 0..256usize {
+        for c in 0..k as usize {
+            let v = (((r * 131 + c * 17) % 251) as f32 - 125.0) / 128.0;
+            let b = half::bf16::from_f32(v).to_le_bytes();
+            w_host[(r * k as usize + c) * 2] = b[0];
+            w_host[(r * k as usize + c) * 2 + 1] = b[1];
+        }
+    }
+    let chunk = 256 * k as usize * 2;
+    for blk in 1..(n as usize / 256) {
+        w_host.copy_within(0..chunk, blk * chunk);
+    }
+    let set_row = |buf: &mut [u8], row: usize, scale: f32, bias: f32| {
+        for c in 0..k as usize {
+            let v = bias + scale * (((c * 29 + row * 7) % 127) as f32 - 63.0) / 64.0;
+            let b = half::bf16::from_f32(v).to_le_bytes();
+            buf[(row * k as usize + c) * 2] = b[0];
+            buf[(row * k as usize + c) * 2 + 1] = b[1];
+        }
+    };
+    set_row(&mut w_host, 17, 1.0, 0.25);
+    set_row(&mut w_host, 18, 1.0, 0.249);
+    set_row(&mut w_host, 131077, 1.2, -0.3);
+    set_row(&mut w_host, 262140, 0.9, 0.4);
+
+    let w_dev = g.alloc(w_host.len())?;
+    for (i, part) in w_host.chunks(64 << 20).enumerate() {
+        g.copy_h2d(part, w_dev.offset(i * (64 << 20)))?;
+    }
+    let mut x_f32 = vec![0.0f32; rows as usize * k as usize];
+    for c in 0..k as usize {
+        x_f32[c] = 0.25 + (((c * 29 + 17 * 7) % 127) as f32 - 63.0) / 64.0;
+        x_f32[k as usize + c] = -0.3 + 1.2 * (((c * 29 + 131077 * 7) % 127) as f32 - 63.0) / 64.0;
+        x_f32[2 * k as usize + c] =
+            0.4 + 0.9 * (((c * 29 + 262140 * 7) % 127) as f32 - 63.0) / 64.0;
+    }
+    let x_dev = bf(&g, &x_f32)?;
+
+    let ref_logits = g.alloc(rows as usize * n as usize * 4)?;
+    let ref_tok = g.alloc(rows as usize * 4)?;
+    for r in 0..rows as usize {
+        launch(
+            &g,
+            "gemv",
+            "dense_gemv_bf16_fp32out",
+            [n / 4, 1, 1],
+            256,
+            &[
+                x_dev.offset(r * k as usize * 2),
+                w_dev,
+                ref_logits.offset(r * n as usize * 4),
+            ],
+            &[n, k],
+        )?;
+    }
+    launch(
+        &g,
+        "nano",
+        "nano_best_batch",
+        [rows, 1, 1],
+        1024,
+        &[ref_logits, P::NULL, P::NULL, P::NULL, ref_tok],
+        &[0],
+    )?;
+    let mut want_greedy = vec![0u8; rows as usize * 4];
+    g.copy_d2h(ref_tok, &mut want_greedy)?;
+
+    let cq = g.alloc(n as usize * k as usize / 2)?;
+    let cm = g.alloc(n as usize * (k as usize / 64) * 4)?;
+    let ce = g.alloc(n as usize * 4)?;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_pack",
+        [n / 16, 1, 1],
+        256,
+        &[w_dev, cq, cm, ce],
+        &[n, k],
+    )?;
+    let out = g.alloc(rows as usize * n as usize * 4)?;
+    let refined = g.alloc(rows as usize * 2048 * 4)?;
+    let meta = g.alloc(4096)?;
+    let count = g.alloc(rows as usize * 8)?;
+    let ids = g.alloc(rows as usize * 2048 * 4)?;
+    let got_tok = g.alloc(rows as usize * 4)?;
+    let x_norms = meta;
+    let exact_top = meta.offset(256);
+    let row_best = meta.offset(512);
+
+    // 1. Greedy 0-ULP exact check + overflow fallback (row 3).
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_init",
+        [rows, 1, 1],
+        256,
+        &[x_dev, x_norms, row_best, count],
+        &[k],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_screen_8",
+        [n / 128, 1, 1],
+        256,
+        &[x_dev, cq, cm, out, row_best],
+        &[rows, n, k],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_int8",
+        "lm_head_cert_exact_top",
+        [rows, 1, 1],
+        64,
+        &[x_dev, w_dev, row_best, exact_top],
+        &[k],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_filter_stoch",
+        [n / 2048, rows, 1],
+        256,
+        &[out, x_norms, ce, exact_top, row_best, P::NULL, count, ids],
+        &[n],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_int8",
+        "lm_head_cert_overflow_fallback",
+        [256, rows, 1],
+        256,
+        &[x_dev, w_dev, out, count],
+        &[n, k],
+    )?;
+    launch(
+        &g,
+        "nano",
+        "nano_refine",
+        [512, rows, 1],
+        256,
+        &[x_dev, w_dev, refined, count, ids],
+        &[],
+    )?;
+    launch(
+        &g,
+        "nano",
+        "nano_best_batch",
+        [rows, 1, 1],
+        1024,
+        &[out, refined, count, ids, got_tok],
+        &[0],
+    )?;
+    let mut got_greedy = vec![0u8; rows as usize * 4];
+    g.copy_d2h(got_tok, &mut got_greedy)?;
+    assert_eq!(got_greedy, want_greedy, "certified Q4 head greedy mismatch");
+    let mut cnt_bytes = vec![0u8; rows as usize * 8];
+    g.copy_d2h(count, &mut cnt_bytes)?;
+    let cnt = |i: usize| u32::from_le_bytes(cnt_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+    assert!(cnt(0) >= 1 && cnt(0) <= 512, "row 0 survivors={}", cnt(0));
+    assert_eq!(cnt(7), 0xFFFFFFFFu32, "row 3 must set overflow sentinel");
+
+    // 2. Stochastic exact FP64 min_p check (mixed greedy, T=1.0 min_p=0.005, T=0.8 min_p=0.0, overflow).
+    let mut sp_bytes = Vec::with_capacity(rows as usize * 16);
+    for (temp, min_p, u) in [
+        (1.0f32, 0.005f32, 0.37f64),
+        (0.0f32, 0.0f32, 0.0f64),
+        (0.8f32, 0.0f32, 0.63f64),
+        (1.0f32, 0.05f32, 0.42f64),
+    ] {
+        let ub = u.to_bits();
+        sp_bytes.extend_from_slice(&temp.to_le_bytes());
+        sp_bytes.extend_from_slice(&min_p.to_le_bytes());
+        sp_bytes.extend_from_slice(&(ub as u32).to_le_bytes());
+        sp_bytes.extend_from_slice(&((ub >> 32) as u32).to_le_bytes());
+    }
+    let sp_dev = put(&g, &sp_bytes)?;
+    launch(
+        &g,
+        "nano",
+        "nano_sample_batch",
+        [rows, 1, 1],
+        512,
+        &[ref_logits, sp_dev, ref_tok],
+        &[],
+    )?;
+    let mut want_stoch = vec![0u8; rows as usize * 4];
+    g.copy_d2h(ref_tok, &mut want_stoch)?;
+
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_init",
+        [rows, 1, 1],
+        256,
+        &[x_dev, x_norms, row_best, count],
+        &[k],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_screen_8",
+        [n / 128, 1, 1],
+        256,
+        &[x_dev, cq, cm, out, row_best],
+        &[rows, n, k],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_int8",
+        "lm_head_cert_exact_top",
+        [rows, 1, 1],
+        64,
+        &[x_dev, w_dev, row_best, exact_top],
+        &[k],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_filter_stoch",
+        [n / 2048, rows, 1],
+        256,
+        &[out, x_norms, ce, exact_top, row_best, sp_dev, count, ids],
+        &[n],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_int8",
+        "lm_head_cert_overflow_fallback",
+        [256, rows, 1],
+        256,
+        &[x_dev, w_dev, out, count],
+        &[n, k],
+    )?;
+    launch(
+        &g,
+        "nano",
+        "nano_refine",
+        [512, rows, 1],
+        256,
+        &[x_dev, w_dev, refined, count, ids],
+        &[],
+    )?;
+    launch(
+        &g,
+        "lm_head_cert_q4",
+        "lm_head_cert_q4_sample",
+        [rows, 1, 1],
+        512,
+        &[out, refined, count, ids, sp_dev, got_tok],
+        &[n],
+    )?;
+    let mut got_stoch = vec![0u8; rows as usize * 4];
+    g.copy_d2h(got_tok, &mut got_stoch)?;
+    assert_eq!(got_stoch, want_stoch, "certified Q4 head stochastic mismatch");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires idle SM121"]
 fn device_mtp_k_lane_bookkeeping() -> Result<()> {
     let g = backend()?;
     // Simulate 2 lanes with K=2: lane 0 accepts 2/2, lane 1 accepts 1/2.
@@ -416,6 +680,430 @@ fn device_window_select_exact() -> Result<()> {
             got, expect,
             "nano_window_select mismatch for n={n} ties={all_ties}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires idle SM121"]
+fn device_df2_fused_norm_rope_and_attn() -> Result<()> {
+    let g = backend()?;
+    let block = 16usize;
+    let max_ctx = 64usize;
+    let ctx_len = 80usize; // wraps circular buffer (> max_ctx)
+    let ctx_start = ctx_len - max_ctx;
+
+    let mk = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 37 + seed * 13) % 199) as f32 - 99.0) / 128.0)
+            .collect()
+    };
+    let q_init = mk(block * 24 * 128, 1);
+    let k_init = mk(block * 8 * 128, 2);
+    let v_init = mk(block * 8 * 128, 3);
+    let q_nw = bf(&g, &mk(128, 4))?;
+    let k_nw = bf(&g, &mk(128, 5))?;
+    let kc = bf(&g, &mk(max_ctx * 8 * 128, 6))?;
+    let vc = bf(&g, &mk(max_ctx * 8 * 128, 7))?;
+    let v_noise = bf(&g, &v_init)?;
+    let ctx_args = put(
+        &g,
+        &[0u32, ctx_len as u32, ctx_start as u32, ctx_start as u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+
+    for apply_rope in [0u32, 1u32] {
+        let q_ref = bf(&g, &q_init)?;
+        let k_ref = bf(&g, &k_init)?;
+        let q_fus = bf(&g, &q_init)?;
+        let k_fus = bf(&g, &k_init)?;
+        let out_ref = g.alloc(block * 24 * 128 * 2)?;
+        let out_fus = g.alloc(block * 24 * 128 * 2)?;
+
+        launch(&g, "dflash2_nano", "df2_head_rms_norm_128", [(block * 24) as u32, 1, 1], 32, &[q_ref, q_nw], &[])?;
+        launch(&g, "dflash2_nano", "df2_head_rms_norm_128", [(block * 8) as u32, 1, 1], 32, &[k_ref, k_nw], &[])?;
+        if apply_rope != 0 {
+            launch(&g, "dflash2_nano", "df2_rope_inplace", [block as u32, 24, 1], 64, &[q_ref], &[ctx_len as u32])?;
+            launch(&g, "dflash2_nano", "df2_rope_inplace", [block as u32, 8, 1], 64, &[k_ref], &[ctx_len as u32])?;
+        }
+        launch(
+            &g,
+            "dflash2_nano",
+            "df2_block_attn",
+            [24, block as u32, 1],
+            128,
+            &[q_ref, kc, vc, k_ref, v_noise, out_ref],
+            &[ctx_start as u32, ctx_len as u32, max_ctx as u32, block as u32],
+        )?;
+
+        launch(
+            &g,
+            "dflash2_nano",
+            "df2_head_norm_rope_dev",
+            [block as u32, 32, 1],
+            64,
+            &[q_fus, k_fus, q_nw, k_nw, ctx_args],
+            &[apply_rope],
+        )?;
+        launch(
+            &g,
+            "dflash2_nano",
+            "df2_block_attn_dev",
+            [8, (block / 4) as u32, 1],
+            384,
+            &[q_fus, kc, vc, k_fus, v_noise, out_fus, ctx_args],
+            &[2, max_ctx as u32, block as u32],
+        )?;
+
+        let (mut a, mut b) = (vec![0u8; block * 24 * 128 * 2], vec![0u8; block * 24 * 128 * 2]);
+        g.copy_d2h(out_ref, &mut a)?;
+        g.copy_d2h(out_fus, &mut b)?;
+        for (i, (p, q)) in a.chunks_exact(2).zip(b.chunks_exact(2)).enumerate() {
+            let u = half::bf16::from_le_bytes(p.try_into()?).to_f32();
+            let v = half::bf16::from_le_bytes(q.try_into()?).to_f32();
+            assert!(
+                (u - v).abs() <= 2e-2 + 2e-2 * u.abs(),
+                "df2 fused rope={apply_rope} i={i}: {u} vs {v}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires idle SM121"]
+fn device_df2_tree_sample_exact() -> Result<()> {
+    let g = backend()?;
+    // 4-node tree: root 0 (tok 10) -> children 1 (tok 2) and 2 (tok 5); child 1 -> leaf 3 (tok 7).
+    // Verify exact marginal distribution P(Y_0 = v) == p_0(v) over 200 stratified uniforms on
+    // BOTH the fast certified candidate path and the full-vocab overflow path!
+    let s = 4usize;
+    let n_vocab = 64usize;
+    let cand_stride = 2048usize;
+    let row0_logits: Vec<f32> = (0..n_vocab)
+        .map(|v| match v {
+            2 => 3.2, // child 1
+            5 => 2.8, // child 2
+            1 => 2.5, // non-child survivor
+            9 => 2.1, // non-child survivor
+            _ => -8.0,
+        })
+        .collect();
+    let row1_logits: Vec<f32> = (0..n_vocab)
+        .map(|v| if v == 7 { 4.0 } else if v == 3 { 2.0 } else { -8.0 })
+        .collect();
+    let row_leaf: Vec<f32> = (0..n_vocab).map(|v| if v == 11 { 5.0 } else { -8.0 }).collect();
+
+    let mut full = Vec::with_capacity(s * n_vocab);
+    full.extend_from_slice(&row0_logits);
+    full.extend_from_slice(&row1_logits);
+    full.extend_from_slice(&row_leaf);
+    full.extend_from_slice(&row_leaf);
+    let full_dev = put(&g, &full.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+
+    let mut refined = vec![0.0f32; s * cand_stride];
+    let mut ids = vec![0u32; s * cand_stride];
+    for (r, row) in [&row0_logits, &row1_logits, &row_leaf, &row_leaf].iter().enumerate() {
+        for v in 0..n_vocab {
+            refined[r * cand_stride + v] = row[v];
+            ids[r * cand_stride + v] = v as u32;
+        }
+    }
+    let ref_dev = put(&g, &refined.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    let ids_dev = put(&g, &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+
+    let mut meta = [0i32; 320];
+    meta[0..4].copy_from_slice(&[-1, 0, 0, 1]);
+    meta[16..20].copy_from_slice(&[0, 1, 1, 2]);
+    meta[288..292].copy_from_slice(&[10, 2, 5, 7]);
+    let meta_dev = put(&g, &meta.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+
+    let temp = 1.0f32;
+    let min_p = 0.005f32;
+    let params_dev = put(
+        &g,
+        &[temp.to_bits(), min_p.to_bits(), 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    let tok_dev = g.alloc(512 * 4)?;
+    let win_dev = g.alloc(16 * 4)?;
+    let pos_dev = g.alloc(16)?;
+    let spec_dev = g.alloc(8192)?;
+
+    // Exact target probabilities for root row 0 under (temp=1.0, min_p=0.005).
+    let max0 = row0_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let w0: Vec<f64> = row0_logits
+        .iter()
+        .map(|&x| {
+            let e = ((x as f64) - max0).exp();
+            if e >= min_p as f64 { e } else { 0.0 }
+        })
+        .collect();
+    let z0: f64 = w0.iter().sum();
+    let p0: Vec<f64> = w0.iter().map(|&w| w / z0).collect();
+
+    for overflow in [false, true] {
+        let mut counts = vec![0u32; s * 2];
+        for r in 0..s {
+            counts[2 * r] = if overflow { 2049 } else { n_vocab as u32 };
+            counts[2 * r + 1] = if overflow { u32::MAX } else { 0 };
+        }
+        let counts_dev = put(&g, &counts.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+        let mut hist = vec![0usize; n_vocab];
+        let trials = 200usize;
+        for t in 0..trials {
+            let u_acc = (t as f64 + 0.5) / (trials as f64);
+            let u_draw = (((t * 73 + 19) % trials) as f64 + 0.5) / (trials as f64);
+            let mut ubuf = [0u8; 32 * 8];
+            for k in 0..16 {
+                ubuf[k * 8..k * 8 + 8].copy_from_slice(&u_acc.to_le_bytes());
+                ubuf[(16 + k) * 8..(16 + k) * 8 + 8].copy_from_slice(&u_draw.to_le_bytes());
+            }
+            g.copy_h2d(&ubuf, spec_dev.offset(6336))?;
+            launch(
+                &g,
+                "lm_head_cert_q4",
+                "lm_head_cert_q4_tree_sample",
+                [1, 1, 1],
+                512,
+                &[
+                    full_dev, ref_dev, counts_dev, ids_dev, meta_dev, spec_dev, params_dev,
+                    tok_dev, win_dev, pos_dev,
+                ],
+                &[s as u32, n_vocab as u32],
+            )?;
+            let mut out = [0u8; 20];
+            g.copy_d2h(tok_dev.offset(256 * 4), &mut out)?;
+            let a = u32::from_le_bytes(out[0..4].try_into()?) as usize;
+            let y0 = u32::from_le_bytes(out[4..8].try_into()?) as usize;
+            assert!(a <= 2 && y0 < n_vocab, "invalid tree sample out a={a} y0={y0}");
+            hist[y0] += 1;
+        }
+        for v in 0..n_vocab {
+            let emp = hist[v] as f64 / trials as f64;
+            assert!(
+                (emp - p0[v]).abs() <= 0.025,
+                "tree_sample overflow={overflow} tok={v}: emp={emp:.4} vs exact={:.4}",
+                p0[v]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires idle SM121"]
+fn device_df2_batch_kernels_match_single() -> Result<()> {
+    let g = backend()?;
+    let n_lanes = 3usize;
+    let g_blk = 16usize;
+    let gh = 4usize;
+    let max_ctx = 64usize;
+    let max_slots = 4usize;
+    let layer_idx = 2usize;
+
+    let mk = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 41 + seed * 17) % 197) as f32 - 98.0) / 128.0)
+            .collect()
+    };
+
+    // Per-lane config: (slot, anchor, ctx_len, ctx_start)
+    let lane_cfg: [(usize, u32, usize, usize); 3] = [
+        (3, 5, 19, 0),
+        (0, 12, 80, 16), // wrapped circular KV!
+        (2, 7, 45, 10),
+    ];
+    let kv_layer_elems = max_ctx * 8 * 128;
+    let total_kv = max_slots * 5 * kv_layer_elems;
+    let kc_init = mk(total_kv, 10);
+    let vc_init = mk(total_kv, 11);
+    let kc_ref = bf(&g, &kc_init)?;
+    let vc_ref = bf(&g, &vc_init)?;
+    let kc_bat = bf(&g, &kc_init)?;
+    let vc_bat = bf(&g, &vc_init)?;
+
+    // 1. Verify df2_cache_ctx_kv_batch matches df2_cache_ctx_kv
+    let k_new_init = mk(6 * 8 * 128, 12);
+    let v_new_init = mk(6 * 8 * 128, 13);
+    let k_new = bf(&g, &k_new_init)?;
+    let v_new = bf(&g, &v_new_init)?;
+    let q_nw = bf(&g, &mk(128, 14))?;
+    let k_nw = bf(&g, &mk(128, 15))?;
+    let mut sp_pairs = Vec::new();
+    let counts = [2usize, 3usize, 1usize];
+    let mut off = 0usize;
+    for (b, &(slot, _, ctx_len, _)) in lane_cfg.iter().enumerate() {
+        let cnt = counts[b];
+        let kc_l = kc_ref.offset((slot * 5 + layer_idx) * kv_layer_elems * 2);
+        let vc_l = vc_ref.offset((slot * 5 + layer_idx) * kv_layer_elems * 2);
+        launch(
+            &g,
+            "dflash2_nano",
+            "df2_cache_ctx_kv",
+            [cnt as u32, 8, 1],
+            64,
+            &[
+                k_new.offset(off * 1024 * 2),
+                v_new.offset(off * 1024 * 2),
+                k_nw,
+                kc_l,
+                vc_l,
+            ],
+            &[ctx_len as u32, max_ctx as u32, 1],
+        )?;
+        for r in 0..cnt {
+            sp_pairs.push(slot as u32);
+            sp_pairs.push((ctx_len + r) as u32);
+        }
+        off += cnt;
+    }
+    let sp_dev = put(
+        &g,
+        &sp_pairs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )?;
+    launch(
+        &g,
+        "dflash2_nano",
+        "df2_cache_ctx_kv_batch",
+        [6, 8, 1],
+        64,
+        &[k_new, v_new, k_nw, kc_bat, vc_bat, sp_dev],
+        &[layer_idx as u32, max_ctx as u32, 1],
+    )?;
+    let (mut kr, mut kb) = (vec![0u8; total_kv * 2], vec![0u8; total_kv * 2]);
+    let (mut vr, mut vb) = (vec![0u8; total_kv * 2], vec![0u8; total_kv * 2]);
+    g.copy_d2h(kc_ref, &mut kr)?;
+    g.copy_d2h(kc_bat, &mut kb)?;
+    g.copy_d2h(vc_ref, &mut vr)?;
+    g.copy_d2h(vc_bat, &mut vb)?;
+    assert_eq!(kr, kb, "df2_cache_ctx_kv_batch K mismatch");
+    assert_eq!(vr, vb, "df2_cache_ctx_kv_batch V mismatch");
+
+    // 2. Verify df2_head_norm_rope_batch + df2_block_attn_batch match single-lane dev kernels
+    let q_init = mk(n_lanes * g_blk * 24 * 128, 20);
+    let k_init = mk(n_lanes * g_blk * 8 * 128, 21);
+    let v_init = mk(n_lanes * g_blk * 8 * 128, 22);
+    let q_bat = bf(&g, &q_init)?;
+    let k_bat = bf(&g, &k_init)?;
+    let v_bat = bf(&g, &v_init)?;
+    let out_bat = g.alloc(n_lanes * g_blk * 24 * 128 * 2)?;
+
+    let mut bargs = Vec::new();
+    for (b, &(slot, anchor, ctx_len, ctx_start)) in lane_cfg.iter().enumerate() {
+        let len_after = ctx_len + counts[b];
+        bargs.extend_from_slice(&[anchor, len_after as u32, ctx_start as u32, ctx_start as u32, slot as u32]);
+    }
+    let bargs_dev = put(&g, &bargs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    launch(
+        &g,
+        "dflash2_nano",
+        "df2_head_norm_rope_batch",
+        [(n_lanes * g_blk) as u32, 32, 1],
+        64,
+        &[q_bat, k_bat, q_nw, k_nw, bargs_dev],
+        &[g_blk as u32, 1],
+    )?;
+    launch(
+        &g,
+        "dflash2_nano",
+        "df2_block_attn_batch",
+        [8, (n_lanes * g_blk / 4) as u32, 1],
+        384,
+        &[q_bat, kc_bat, vc_bat, k_bat, v_bat, out_bat, bargs_dev],
+        &[2, layer_idx as u32, max_ctx as u32, g_blk as u32],
+    )?;
+    let mut got_bat = vec![0u8; n_lanes * g_blk * 24 * 128 * 2];
+    g.copy_d2h(out_bat, &mut got_bat)?;
+
+    for (b, &(slot, anchor, ctx_len, ctx_start)) in lane_cfg.iter().enumerate() {
+        let len_after = ctx_len + counts[b];
+        let qs = bf(&g, &q_init[b * g_blk * 3072..(b + 1) * g_blk * 3072])?;
+        let ks = bf(&g, &k_init[b * g_blk * 1024..(b + 1) * g_blk * 1024])?;
+        let vs = bf(&g, &v_init[b * g_blk * 1024..(b + 1) * g_blk * 1024])?;
+        let os = g.alloc(g_blk * 3072 * 2)?;
+        let cargs = put(
+            &g,
+            &[anchor, len_after as u32, ctx_start as u32, ctx_start as u32]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )?;
+        launch(&g, "dflash2_nano", "df2_head_norm_rope_dev", [g_blk as u32, 32, 1], 64, &[qs, ks, q_nw, k_nw, cargs], &[1])?;
+        let kc_l = kc_bat.offset((slot * 5 + layer_idx) * kv_layer_elems * 2);
+        let vc_l = vc_bat.offset((slot * 5 + layer_idx) * kv_layer_elems * 2);
+        launch(&g, "dflash2_nano", "df2_block_attn_dev", [8, (g_blk / 4) as u32, 1], 384, &[qs, kc_l, vc_l, ks, vs, os, cargs], &[2, max_ctx as u32, g_blk as u32])?;
+        let mut ref_b = vec![0u8; g_blk * 3072 * 2];
+        g.copy_d2h(os, &mut ref_b)?;
+        let slice = &got_bat[b * g_blk * 3072 * 2..(b + 1) * g_blk * 3072 * 2];
+        assert_eq!(slice, ref_b.as_slice(), "df2_block_attn_batch lane {b} mismatch");
+    }
+
+    // 3. Verify df2_rms_norm_gather_batch matches df2_rms_norm_3072 on first gh rows per lane
+    let nw = bf(&g, &mk(3072, 30))?;
+    let norm_bat = g.alloc(n_lanes * gh * 3072 * 2)?;
+    launch(
+        &g,
+        "dflash2_nano",
+        "df2_rms_norm_gather_batch",
+        [(n_lanes * gh) as u32, 1, 1],
+        256,
+        &[out_bat, nw, norm_bat],
+        &[g_blk as u32, gh as u32],
+    )?;
+    let mut got_norm = vec![0u8; n_lanes * gh * 3072 * 2];
+    g.copy_d2h(norm_bat, &mut got_norm)?;
+    for b in 0..n_lanes {
+        let nr = g.alloc(gh * 3072 * 2)?;
+        launch(
+            &g,
+            "dflash2_nano",
+            "df2_rms_norm_3072",
+            [gh as u32, 1, 1],
+            256,
+            &[out_bat.offset(b * g_blk * 3072 * 2), nw, nr],
+            &[],
+        )?;
+        let mut ref_n = vec![0u8; gh * 3072 * 2];
+        g.copy_d2h(nr, &mut ref_n)?;
+        assert_eq!(
+            &got_norm[b * gh * 3072 * 2..(b + 1) * gh * 3072 * 2],
+            ref_n.as_slice(),
+            "df2_rms_norm_gather_batch lane {b} mismatch"
+        );
+    }
+
+    // 4. Verify df2_scatter_batch_drafts lands exact drafts at target_token_buf[128 + 8*b + j]
+    let mut raw_out = vec![0u32; n_lanes * 16];
+    for b in 0..n_lanes {
+        for j in 0..gh {
+            raw_out[b * 16 + j] = (1000 * (b + 1) + j) as u32;
+        }
+    }
+    let out_toks = put(&g, &raw_out.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    let target_buf = g.alloc(256 * 4)?;
+    g.memset(target_buf, 0, 256 * 4)?;
+    launch(
+        &g,
+        "dflash2_nano",
+        "df2_scatter_batch_drafts",
+        [1, 1, 1],
+        32,
+        &[out_toks, target_buf],
+        &[n_lanes as u32, (gh - 1) as u32],
+    )?;
+    let mut tbytes = vec![0u8; 256 * 4];
+    g.copy_d2h(target_buf, &mut tbytes)?;
+    for b in 0..n_lanes {
+        for j in 0..(gh - 1) {
+            let idx = 128 + 8 * b + j;
+            let got = u32::from_le_bytes(tbytes[idx * 4..idx * 4 + 4].try_into()?);
+            assert_eq!(got, (1000 * (b + 1) + 1 + j) as u32);
+        }
     }
     Ok(())
 }
