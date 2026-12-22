@@ -306,7 +306,15 @@ pub(super) fn bootstrap_one(
             0,
             _mtp_grammar_mask.as_deref(),
         ) {
-            Ok(drafts) if !drafts.is_empty() => {
+            Ok(mut drafts) if !drafts.is_empty() => {
+                if _mtp_grammar_mask.is_none() && n_active <= 1 {
+                    crate::scheduler::copy_drafts::skip::graft_tail_dsv41(
+                        model,
+                        a,
+                        &mut drafts,
+                        effective_num_drafts.min(15),
+                    );
+                }
                 tracing::debug!("MTP bootstrap: tok={tok} → drafts={drafts:?}");
                 a.set_proposed_drafts(drafts);
             }

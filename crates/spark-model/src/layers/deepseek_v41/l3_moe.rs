@@ -6,7 +6,6 @@ use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
-use super::super::parts::PARTS;
 use super::super::shape::Shape;
 use super::super::weights::{ExpertSlab, Slice};
 use super::{L3_DECODE_MAX_M, L3Kernels, L3Scratch, MAX_ACTIVE_EXPERTS};
@@ -144,6 +143,7 @@ pub fn moe_pick_union(
         .arg_u32(s.top_k as u32)
         .arg_f32(s.route_scale)
         .arg_u32(part_e as u32)
+        .arg_ptr(sc.live_mask)
         .launch(stream)
 }
 
@@ -173,6 +173,7 @@ pub fn moe_decode_mx(
         .arg_u32(m as u32)
         .arg_u32(s.top_k as u32)
         .arg_u32(s.experts as u32)
+        .arg_ptr(sc.live_mask)
         .launch(stream)?;
     moe_decode_mx_ready(gpu, k, sc, slab, shared_l1, out, m, s, out_f32, stream)
 }
@@ -303,12 +304,29 @@ pub fn moe_decode_mx_ready_split(
         .arg_u32(slab.code_mat_stride as u32)
         .arg_ptr(slab.scale_exc)
         .launch(stream)?;
-    let (down_kern, down_grid, down_blk) = if inter_part == 576 && s.hidden.is_multiple_of(32) {
-        (k.moe_down_w9_mx, (s.hidden / 32) as u32, 288u32)
-    } else if inter_part == 768 && s.hidden.is_multiple_of(32) {
-        (k.moe_down_w12_mx, (s.hidden / 32) as u32, 384u32)
+    let (down_kern, down_grid, down_blk, down_flags) = if inter_part == 576
+        && s.hidden.is_multiple_of(16)
+    {
+        (
+            k.moe_down_w9_mx,
+            (s.hidden / 16) as u32,
+            288u32,
+            u32::from(out_f32) | (u32::from(skip_shared) << 1),
+        )
+    } else if inter_part == 768 && s.hidden.is_multiple_of(16) {
+        (
+            k.moe_down_w12_mx,
+            (s.hidden / 16) as u32,
+            384u32,
+            u32::from(out_f32) | (u32::from(skip_shared) << 1),
+        )
     } else {
-        (k.moe_down_mx, (s.hidden / 16) as u32, 96u32)
+        (
+            k.moe_down_mx,
+            (s.hidden / 16) as u32,
+            96u32,
+            u32::from(out_f32),
+        )
     };
     KernelLaunch::new(gpu, down_kern)
         .grid([down_grid, 1, 1])
@@ -328,7 +346,7 @@ pub fn moe_decode_mx_ready_split(
         .arg_u64(slab.stride() as u64)
         .arg_u32(slab_data as u32)
         .arg_u32(slab_scales as u32)
-        .arg_u32(u32::from(out_f32))
+        .arg_u32(down_flags)
         .arg_ptr(slab.scale_code)
         .arg_u32(slab.code_mat_stride as u32)
         .arg_ptr(slab.scale_exc)
@@ -459,8 +477,8 @@ pub fn fp8_gemv_groups_mx_q_ks4(
         .launch(stream)
 }
 
-/// Unpack TP-split `wq_a + wkv` gathered buffer `[4, m, qa_part + kv_part]`
-/// BF16 into `q_low [m, 4 * qa_part]` and `key [m, 4 * kv_part]`.
+/// Unpack TP-split `wq_a + wkv` gathered buffer `[parts, m, qa_part + kv_part]`
+/// BF16 into `q_low [m, q_rank]` and `key [m, kv_dim]`.
 #[allow(clippy::too_many_arguments)]
 pub fn unpack_qk_parts(
     gpu: &dyn GpuBackend,
@@ -471,13 +489,19 @@ pub fn unpack_qk_parts(
     m: usize,
     qa_part: usize,
     kv_part: usize,
+    parts: usize,
+    q_rank: usize,
+    kv_dim: usize,
     stream: u64,
 ) -> Result<()> {
     ensure!(
-        qa_part.is_multiple_of(8) && kv_part.is_multiple_of(8),
-        "dsv41_unpack_qk_parts: qa={qa_part} kv={kv_part}"
+        qa_part.is_multiple_of(8)
+            && kv_part.is_multiple_of(8)
+            && q_rank.is_multiple_of(8)
+            && kv_dim.is_multiple_of(8),
+        "dsv41_unpack_qk_parts: qa={qa_part} kv={kv_part} q_rank={q_rank} kv_dim={kv_dim}"
     );
-    let total8 = PARTS * m * ((qa_part + kv_part) / 8);
+    let total8 = parts * m * ((qa_part + kv_part) / 8);
     KernelLaunch::new(gpu, k.unpack_qk_parts)
         .grid([div_ceil(total8 as u32, 256), 1, 1])
         .block([256, 1, 1])
@@ -487,5 +511,8 @@ pub fn unpack_qk_parts(
         .arg_u32(m as u32)
         .arg_u32(qa_part as u32)
         .arg_u32(kv_part as u32)
+        .arg_u32(parts as u32)
+        .arg_u32(q_rank as u32)
+        .arg_u32(kv_dim as u32)
         .launch(stream)
 }

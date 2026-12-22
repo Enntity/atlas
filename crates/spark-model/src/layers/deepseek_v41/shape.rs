@@ -188,6 +188,9 @@ pub struct Scratch {
     /// `[128 + rows, 512]` BF16: the window's keys in position order and
     /// then the batch's own, when a batch is more than one row.
     pub(super) chunk_keys: DevicePtr,
+    /// `[64, 128, 512]` BF16 (`8 MiB` total, shared across layers): per-layer
+    /// window ring captured in-pass at `tail_cut` without a 2nd prefill pass.
+    pub(super) tail_windows: DevicePtr,
     pub(super) x: DevicePtr,
     pub(super) normed: DevicePtr,
     pub(super) quantized: DevicePtr,
@@ -432,6 +435,11 @@ impl Scratch {
             expert_gemm,
             l3: L3Scratch::alloc_for(gpu, s, held)?,
             chunk_keys: bf16((WINDOW + rows) * HEAD_DIM)?,
+            tail_windows: if has_indexer {
+                bf16(64 * WINDOW * HEAD_DIM)?
+            } else {
+                DevicePtr::NULL
+            },
             x: bf16(rows * (s.hidden))?,
             normed: bf16(rows * (s.hidden))?,
             quantized: bf16(rows * (s.hidden))?,
@@ -497,7 +505,7 @@ impl Scratch {
             beside: Beside::alloc(gpu)?,
             gather_recv: {
                 let flag_rows = if super::tail::ced_enabled() {
-                    rows.min(WINDOW)
+                    rows.min(WINDOW + 32)
                 } else {
                     rows
                 };
@@ -588,6 +596,12 @@ impl Scratch {
         } else {
             self.multi_meta.stage_eager(gpu, layer, sub, bytes, stream)
         }
+    }
+
+    /// Per-layer 128-row BF16 window ring destination for in-pass `tail_cut` capture.
+    pub(super) fn tail_window(&self, layer: usize) -> Option<DevicePtr> {
+        (!self.tail_windows.is_null() && layer < 64)
+            .then(|| self.tail_windows.offset(layer * WINDOW * HEAD_DIM * 2))
     }
 
     /// Stage `bytes` via stream-ordered H2D for eager/tree/draft callers.

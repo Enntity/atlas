@@ -247,6 +247,7 @@ fn local_markov_chain_matches_host_for_single_and_batched() -> Result<()> {
             gpu,
             &k,
             &markov,
+            Held::ALL,
             part,
             pl,
             cands.offset(part * cand_bytes),
@@ -258,7 +259,7 @@ fn local_markov_chain_matches_host_for_single_and_batched() -> Result<()> {
     let tok_dev = upload(gpu, &le_bytes(&init_tokens, u32::to_le_bytes))?;
     let drafts = gpu.alloc(total_rows * 4)?;
     markov_chain_local(
-        gpu, &k, &markov, cands, tok_dev, drafts, batch, rows, 0, stream,
+        gpu, &k, &markov, cands, tok_dev, drafts, PARTS, batch, rows, 0, stream,
     )?;
     gpu.synchronize(stream)?;
     let mut raw = vec![0u8; total_rows * 4];
@@ -361,6 +362,17 @@ fn the_markov_tree_fp8_matches_exact_host_top_k() -> Result<()> {
             .arg_ptr(found)
             .arg_ptr(winners.offset(part * p_cnt * TREE_REC_BYTES))
             .arg_u32(blocks)
+            .arg_ptr(DevicePtr::NULL)
+            .arg_ptr(DevicePtr::NULL)
+            .arg_ptr(DevicePtr::NULL)
+            .arg_ptr(DevicePtr::NULL)
+            .arg_ptr(DevicePtr::NULL)
+            .arg_u32((part * share) as u32)
+            .arg_u32(share as u32)
+            .arg_u32(0)
+            .arg_u32(rank as u32)
+            .arg_u32(vocab as u32)
+            .arg_u32(0)
             .launch(stream)?;
     }
     gpu.synchronize(stream)?;

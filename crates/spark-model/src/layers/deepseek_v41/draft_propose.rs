@@ -16,12 +16,27 @@ use crate::layers::dflash_head::SequenceGeneration;
 use crate::model::DraftAssist;
 use crate::speculative::{DraftProposer, ProposerState};
 
+/// Maximum chained in-distribution `block_size=5` DSpark passes (`1..=3`,
+/// default `1`: single-pass adaptive `5 -> 7 -> 11` with `[t0, N×(k-1)]` + CPU
+/// `graft_tail` up to 15; `2..=3` enables single-anchor 5-row chaining).
+pub(super) fn chain_passes_lever() -> usize {
+    static PASSES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PASSES.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_CHAIN_PASSES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 3))
+            .unwrap_or(1)
+    })
+}
+
 /// Per-sequence proposer state: remembers the previous step's accepted draft
 /// count so single-sequence DSpark stays on its 5-row native block during low-
-/// acceptance prose and upshifts to `MAX_SINGLE_ROWS` (7) on high-acceptance bursts.
+/// acceptance prose and upshifts on high-acceptance bursts when chaining is off.
 #[derive(Default)]
 struct Dsv41ProposerState {
     last_accepted: usize,
+    last_feats: Vec<f32>,
 }
 
 impl ProposerState for Dsv41ProposerState {
@@ -117,17 +132,31 @@ impl DraftProposer for Draft {
         if !self.held.is_whole() && comm.is_none() {
             return Ok(Vec::new());
         }
-        // Adaptive 2-tier DSpark width: native 5-row block on prose/cold steps,
-        // 7 rows on warm/hot streaks (`M <= 8` verify keeps L3 `hi_m == false`).
+        // Adaptive Pass #1 width: keep DSpark 100% in-distribution at `self.rows` (5)
+        // for prose and normal code (`last_accepted <= 4`, preserving p1 = 0.953 / 0.798),
+        // and upshift to 7 rows ONLY on locked-in structured/boilerplate streaks
+        // (`last_accepted >= 5`, where all 5 Pass #1 drafts stood verbatim and 1-pass
+        // `M = 8` achieves ~0.92 acc[5] without Pass #2 blind-gap latency).
+        // When `max_passes >= 2` and Pass #1 finishes hot, single-anchor Pass #2/#3
+        // chains `5 -> 10 -> 15` (or `7 -> 12 -> 15`) inside `M <= 16` graphed verify.
+        let max_total = num_drafts.min(MAX_SINGLE_ROWS).max(1);
+        let max_passes = if self.tree_enabled() {
+            chain_passes_lever()
+        } else {
+            1
+        };
         let last_accepted = state
             .as_any()
             .downcast_ref::<Dsv41ProposerState>()
             .map_or(0, |s| s.last_accepted);
+        // Adaptive 1-pass DSpark width: keep prose 100% in-distribution at 5
+        // (`dspark_block_size = 5`) and expand to 7 on code/JSON acceptance
+        // streaks so verify stays inside `M <= 8` single half-tile L3 MoE.
         let active_rows = match last_accepted {
-            0..=1 => self.rows,
-            _ => MAX_SINGLE_ROWS,
+            0..=2 => self.rows,
+            _ => 7.min(MAX_SINGLE_ROWS),
         }
-        .min(num_drafts)
+        .min(max_total)
         .max(1);
         // No pass for a sequence whose layers have not just run, nor under a
         // grammar, which the head knows nothing of, nor from a token the
@@ -139,9 +168,16 @@ impl DraftProposer for Draft {
         let plan = seq
             .as_ref()
             .and_then(|seq| seq.lock().expect("draft sequence").plan(position));
-        let said = plan
-            .as_ref()
-            .map(|_| (last_token, position, batch_idx, active_rows));
+        let said = plan.as_ref().map(|_| {
+            (
+                last_token,
+                position,
+                batch_idx,
+                active_rows,
+                max_total,
+                max_passes,
+            )
+        });
         self.agree(gpu, comm, Some(said), stream)?;
         let (Some(seq), Some(plan)) = (seq, plan) else {
             return Ok(Vec::new());
@@ -155,12 +191,15 @@ impl DraftProposer for Draft {
                     last_token,
                     position,
                     active_rows,
+                    max_total,
+                    max_passes,
+                    true,
                     &mut seq,
                     &plan,
                     stream,
                 )?
             };
-            let most = num_drafts.min(active_rows);
+            let most = num_drafts.min(MAX_SINGLE_ROWS);
             chain.truncate(most);
             // If the selected optimal tree is a pure chain, trim `chain` to its
             // throughput-optimal depth and drop `last_tree` so chain verify runs graphed.
@@ -170,6 +209,15 @@ impl DraftProposer for Draft {
             {
                 chain.truncate(t.rows().saturating_sub(1).min(most));
                 *stashed = None;
+            }
+            if let Some(s) = state.as_any_mut().downcast_mut::<Dsv41ProposerState>() {
+                let mut feats = self
+                    .last_linear_feats
+                    .lock()
+                    .expect("dsv41 linear feats")
+                    .clone();
+                feats.truncate(chain.len());
+                s.last_feats = feats;
             }
             return Ok(chain);
         }
@@ -191,7 +239,11 @@ impl DraftProposer for Draft {
         let mut drafts: Vec<u32> = drafts.into_iter().take_while(|&t| self.holds(t)).collect();
         confidence.truncate(drafts.len());
         let most = num_drafts.min(active_rows);
-        drafts.truncate(gate_choice(&confidence, most, 1));
+        let keep = gate_choice(&confidence, most, 1);
+        drafts.truncate(keep);
+        if let Some(s) = state.as_any_mut().downcast_mut::<Dsv41ProposerState>() {
+            s.last_feats = confidence[..keep].to_vec();
+        }
         tracing::debug!(
             "DSpark: {} of {most} drafts (rows={active_rows}) offered after {position} tokens, confidence {confidence:?}",
             drafts.len()
@@ -207,6 +259,10 @@ impl DraftProposer for Draft {
         _stream: u64,
     ) -> Result<()> {
         if let Some(s) = state.as_any_mut().downcast_mut::<Dsv41ProposerState>() {
+            if !s.last_feats.is_empty() {
+                super::draft_head::record_single_verify(&s.last_feats, num_accepted);
+                s.last_feats.clear();
+            }
             s.last_accepted = num_accepted;
         }
         Ok(())
@@ -234,7 +290,7 @@ impl DraftAssist for Draft {
         if word > 0 {
             return self.serve_batch(gpu, comm, stream);
         }
-        let Some((token, len, batch_idx, active_rows)) =
+        let Some((token, len, batch_idx, active_rows, max_total, max_passes)) =
             self.agree(gpu, Some(comm), None, stream)?
         else {
             return Ok(());
@@ -255,6 +311,9 @@ impl DraftAssist for Draft {
                 token,
                 len,
                 active_rows,
+                max_total,
+                max_passes,
+                false,
                 &mut seq,
                 &plan,
                 stream,

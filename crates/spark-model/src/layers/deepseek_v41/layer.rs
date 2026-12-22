@@ -19,7 +19,9 @@ use super::tail;
 use crate::layer::{ForwardContext, LayerState, TransformerLayer};
 
 /// Positions a new sequence's compressed keys have room for; they grow.
-const FIRST_POSITIONS: usize = 8192;
+/// 32,768 covers decode, 16K C=4, and 32K prompts without reallocating or
+/// bumping `FREED_STATE_GEN` (which evicts `dsv41_pieces` CUDA graphs).
+const FIRST_POSITIONS: usize = 32_768;
 
 /// An Engram in front of a block.
 pub(super) struct Lookup {
@@ -162,6 +164,13 @@ impl Layer {
         }
         Ok(())
     }
+
+    /// Update the shared GPU-resident 64-bit live-row mask used by routed MoE
+    /// (`dsv41_moe_union*`, `dsv41_moe_pick_union`) to skip DeadRows inside
+    /// captured multi-seq CUDA graphs (`u64::MAX` = all rows live).
+    pub(crate) fn set_live_mask(&self, gpu: &dyn GpuBackend, mask: u64, stream: u64) -> Result<()> {
+        self.block.shared.scratch.l3.set_live_mask(gpu, mask, stream)
+    }
 }
 
 impl TransformerLayer for Layer {
@@ -249,11 +258,15 @@ impl TransformerLayer for Layer {
             drop(h);
             self.agree_on_rows(ctx, stream)?;
         }
-        let (whole, after) = {
+        let (whole, after, inpass_cut) = {
             let h = self.block.shared.handoff.lock().expect("handoff");
-            (h.whole, h.after)
+            (h.whole, h.after, h.inpass_cut)
         };
-        let from = tail::first_row_after(self.tail, num_tokens, whole, after);
+        let extra = inpass_cut
+            .filter(|&c| c > seq_len_start && c < seq_len_start + num_tokens)
+            .map_or(0, |c| (seq_len_start + num_tokens) - c);
+        let eff_tail = self.tail.map(|t| t + extra);
+        let from = tail::first_row_after(eff_tail, num_tokens, whole, after);
         let align = self.aligns_owned(ctx);
         if (self.ced_kv && from > 0) || (self.replicates && from < num_tokens) {
             self.block.flush_pending_expand(ctx.gpu, stream)?;
@@ -352,6 +365,24 @@ impl TransformerLayer for Layer {
         stream: u64,
     ) -> Result<bool> {
         self.snapshot_aux_inner(state, buf, gpu, stream)
+    }
+
+    fn snapshot_inpass_tail_window_into(
+        &self,
+        buf: &mut Vec<u8>,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<bool> {
+        let Some(ptr) = self.block.shared.scratch.tail_window(self.block.index) else {
+            return Ok(false);
+        };
+        let bytes = super::cache_recipe::WINDOW * super::ops::HEAD_DIM * 2;
+        buf.clear();
+        if buf.capacity() < bytes {
+            buf.reserve_exact(bytes);
+        }
+        crate::layers::aux_d2h::copy_pinned_append(gpu, ptr, bytes, buf, stream)?;
+        Ok(true)
     }
 
     fn restore_aux(
@@ -456,6 +487,7 @@ mod lookup;
 
 #[path = "layer_aux.rs"]
 mod aux;
+pub use aux::slice_aux_to_cut;
 
 #[path = "layer_multi_seq.rs"]
 mod multi_seq;

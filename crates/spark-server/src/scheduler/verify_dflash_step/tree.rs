@@ -26,7 +26,7 @@ use spark_model::speculative::draft_tree::{DraftTree, rows_lever};
 /// The tree to verify for `a` this step, when the step may take one.
 fn tree_for(
     model: &dyn Model,
-    a: &ActiveSeq,
+    a: &mut ActiveSeq,
     verify_ctx: &crate::scheduler::logit_processors::LogitsContext,
     raw: bool,
 ) -> Option<DraftTree> {
@@ -52,7 +52,12 @@ fn tree_for(
     }
     match model.dflash_draft_tree(rows) {
         // The lattice must be this sequence's: drafted after its last token.
-        Ok(Some(t)) if t.rows() >= 2 && t.tokens[0] == a.last_token => Some(t),
+        Ok(Some(mut t)) if t.rows() >= 2 && t.tokens[0] == a.last_token => {
+            if !raw {
+                copy_drafts::skip::graft_tree_dsv41(model, a, &mut t, rows);
+            }
+            Some(t)
+        }
         Ok(_) => None,
         Err(e) => {
             tracing::warn!("dflash_draft_tree: {e:#}; verifying the chain");

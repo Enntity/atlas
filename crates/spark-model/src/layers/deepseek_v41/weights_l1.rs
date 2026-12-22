@@ -20,14 +20,16 @@ use super::weights::{AttentionWeights, IndexerWeights, MoeWeights, Parted, Slice
 
 /// L1-tiled FP8 decode weights for one block.
 pub struct BlockL1 {
-    /// Whether `wq_a`, `wkv`, and `index_wq_b` are TP-split across 4 ranks
-    /// (`held.count == 1`).
+    /// Whether `wq_a` and `wkv` are TP-split across ranks (`held.count == 1`),
+    /// using equal-stride 8-aligned padded rows on 3 ranks (`432/432/416` and
+    /// `176/176/160`) and exact slices on 4 ranks (`320` and `128`).
     pub tp_split: bool,
     pub wq_a: Slice,
     pub wkv: Slice,
     /// Replicated full `wq_a`/`wkv` when `tp_split == true` so wide multi-seq
-    /// batches (`17 <= M <= 64`) use `dsv41_fp8_gemm_two_mx_wide` instead of
-    /// padded 128x128 CUTLASS GEMMs (~9.5 MB/layer).
+    /// batches (`17 <= M <= 64`, e.g. `C=8`) run `dsv41_fp8_gemm_two_mx_wide`
+    /// with ZERO 2-hop `gather_qk_l1` RDMA gathers (~9.5 MB/layer), while
+    /// `M <= 16` keeps TP-split QK + `l2pf`-hidden 1-shot gathers.
     pub wq_a_full: Option<Slice>,
     pub wkv_full: Option<Slice>,
     pub wq_a_rows: usize,
@@ -76,54 +78,67 @@ impl BlockL1 {
             return Ok(None);
         }
 
-        // TP-split `wq_a`/`wkv` by default on 4 ranks for M <= 16 (~30 us/layer
-        // vs ~39 us replicated), and also keep replicated full slices for wide
-        // M = 17..64. On 3 ranks (`q_rank=1280` and `HEAD_DIM=512` are not
-        // divisible by 3), keep `wq_a`/`wkv` replicated (~39 us, zero gather).
+        // TP-split `wq_a`/`wkv` on both 4 ranks (`320 + 128 = 448` rows) and
+        // 3 ranks (`432 + 176 = 608` rows, rank 2 zero-padded by 16 rows) for
+        // `M <= 16` (cuts QK DRAM reads 3-4x with `l2pf`-hidden 1-shot gathers),
+        // while also keeping replicated `wq_a_full`/`wkv_full` so `M = 17..64`
+        // (`C=8`) avoids 40 unhidden wide RDMA allgathers (~12 ms/step on TP=3).
         let tp_split = allow_tp_split
-            && !held.is_three()
             && held.count == 1
-            && shape.q_rank.is_multiple_of(PARTS * 8)
-            && HEAD_DIM.is_multiple_of(PARTS * 8)
+            && shape.q_rank.is_multiple_of(8)
+            && HEAD_DIM.is_multiple_of(8)
             && std::env::var("ATLAS_DSV41_NO_TP_SPLIT_QK").is_err();
-        let (wq_a_rows, wkv_rows) = if tp_split {
-            (shape.q_rank / PARTS, HEAD_DIM / PARTS)
-        } else {
-            (shape.q_rank, HEAD_DIM)
-        };
-        let wq_a_src = if tp_split {
-            attn.wq_a.rows_from(held.first * wq_a_rows)
-        } else {
-            attn.wq_a.rows_from(0)
-        };
-        let wkv_src = if tp_split {
-            attn.wkv.rows_from(held.first * wkv_rows)
-        } else {
-            attn.wkv.rows_from(0)
-        };
-        let wq_a = alloc_l1_fp8(gpu, k, wq_a_src, wq_a_rows, shape.hidden, stream)?;
-        let wkv = alloc_l1_fp8(gpu, k, wkv_src, wkv_rows, shape.hidden, stream)?;
-        let (wq_a_full, wkv_full) = if tp_split {
+        let (wq_a_rows, wkv_rows, wq_a, wkv, wq_a_full, wkv_full) = if tp_split {
+            let qa_stride = held.padded_row_stride(shape.q_rank, 8);
+            let kv_stride = held.padded_row_stride(HEAD_DIM, 8);
+            let qa_rng = held.padded_row_range(shape.q_rank, 8, held.first);
+            let kv_rng = held.padded_row_range(HEAD_DIM, 8, held.first);
+            let wq_a = l3::alloc_l1_fp8_padded(
+                gpu,
+                k,
+                attn.wq_a.rows_from(qa_rng.start),
+                qa_rng.len(),
+                qa_stride,
+                shape.hidden,
+                stream,
+            )?;
+            let wkv = l3::alloc_l1_fp8_padded(
+                gpu,
+                k,
+                attn.wkv.rows_from(kv_rng.start),
+                kv_rng.len(),
+                kv_stride,
+                shape.hidden,
+                stream,
+            )?;
+            let wq_a_full = alloc_l1_fp8(
+                gpu,
+                k,
+                attn.wq_a.rows_from(0),
+                shape.q_rank,
+                shape.hidden,
+                stream,
+            )?;
+            let wkv_full = alloc_l1_fp8(
+                gpu,
+                k,
+                attn.wkv.rows_from(0),
+                HEAD_DIM,
+                shape.hidden,
+                stream,
+            )?;
             (
-                Some(alloc_l1_fp8(
-                    gpu,
-                    k,
-                    attn.wq_a.rows_from(0),
-                    shape.q_rank,
-                    shape.hidden,
-                    stream,
-                )?),
-                Some(alloc_l1_fp8(
-                    gpu,
-                    k,
-                    attn.wkv.rows_from(0),
-                    HEAD_DIM,
-                    shape.hidden,
-                    stream,
-                )?),
+                qa_stride,
+                kv_stride,
+                wq_a,
+                wkv,
+                Some(wq_a_full),
+                Some(wkv_full),
             )
         } else {
-            (None, None)
+            let wq_a = alloc_l1_fp8(gpu, k, attn.wq_a.rows_from(0), shape.q_rank, shape.hidden, stream)?;
+            let wkv = alloc_l1_fp8(gpu, k, attn.wkv.rows_from(0), HEAD_DIM, shape.hidden, stream)?;
+            (shape.q_rank, HEAD_DIM, wq_a, wkv, None, None)
         };
 
         let mut wq_b = [None; PARTS];

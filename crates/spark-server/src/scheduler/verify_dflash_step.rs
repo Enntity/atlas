@@ -609,7 +609,17 @@ pub(super) fn propose_after_verify(
             // A copy already installed this round's drafts (skip-propose);
             // its COPY_CONF confidences must survive to `settle`.
             Ok(_) if copied => {}
-            Ok(d) if !d.is_empty() => a.set_proposed_drafts(d),
+            Ok(mut d) if !d.is_empty() => {
+                if !dflash_verify_raw_argmax && !native_mtp && _mtp_grammar_mask.is_none() {
+                    copy_drafts::skip::graft_tail_dsv41(
+                        model,
+                        a,
+                        &mut d,
+                        next_num_drafts.min(15),
+                    );
+                }
+                a.set_proposed_drafts(d);
+            }
             Ok(_) => {
                 if native_mtp {
                     a.abort_on_engine_error("native GLM MTP re-propose returned no drafts");

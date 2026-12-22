@@ -160,7 +160,7 @@ impl Layer {
             let a256 = |n: usize| (n + 255) & !255;
             let rec_b = ENGRAM_DIM + ENGRAM_DIM / ENGRAM_SCALE_GROUP;
             let kv_need = ENGRAM_PREFILL_ROWS * w.rows * 2;
-            let (chunk_rows, ext) = if engram_held.is_three() {
+            let (chunk_rows, ext) = if w.gemm_whole.is_some() {
                 let max_take = (ENGRAM_PREFILL_ROWS / total_parts) & !7;
                 let raw_all = (max_take * total_parts) * w.columns * rec_b;
                 let act_q_b = max_take * w.k;

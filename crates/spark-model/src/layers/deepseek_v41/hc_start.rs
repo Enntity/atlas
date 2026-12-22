@@ -271,9 +271,10 @@ pub fn site_rows_fused(
     };
     let (gemm_q, gemm_sf, raw_sf, inner_pad) =
         mx.unwrap_or((DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, 0));
-    let total_tiles = tokens.div_ceil(16).max(1);
-    let tile_bytes = 16 * shape.hidden * 2;
     let use_scratch = out.collapsed.is_null();
+    const M_TILE: usize = 16;
+    let total_tiles = tokens.div_ceil(M_TILE).max(1);
+    let tile_bytes = M_TILE * shape.hidden * 2;
     let max_ctas = if use_scratch {
         (x_scratch_bytes / tile_bytes).clamp(1, 96)
     } else {

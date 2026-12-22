@@ -142,6 +142,7 @@ impl TransformerModel {
         &self,
         tokens: &[u32],
         ks: &[usize],
+        live_mask: u64,
         seqs: &mut [&mut SequenceState],
         _stream: u64,
     ) -> Result<Vec<u32>> {
@@ -607,10 +608,23 @@ impl TransformerModel {
             } else {
                 Vec::new()
             };
+            let dsv41_layer0 = is_dsv41
+                .then(|| {
+                    self.layers
+                        .first()?
+                        .as_any()?
+                        .downcast_ref::<crate::layers::deepseek_v41::layer::Layer>()
+                })
+                .flatten();
+            if let Some(l0) = dsv41_layer0 {
+                let eff_mask = if r_total <= 64 { live_mask } else { u64::MAX };
+                l0.set_live_mask(self.gpu.as_ref(), eff_mask, stream)?;
+            }
             let mut ssm_idx = 0usize;
+            let mut layer_err: Option<anyhow::Error> = None;
             for (layer_idx, layer) in self.layers.iter().enumerate() {
-                if is_dsv41
-                    && self.dsv41_multi_piece_run(
+                if is_dsv41 {
+                    match self.dsv41_multi_piece_run(
                         layer_idx,
                         r_total,
                         ks,
@@ -619,9 +633,14 @@ impl TransformerModel {
                         seqs,
                         &ctx,
                         stream,
-                    )?
-                {
-                    continue;
+                    ) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => {
+                            layer_err = Some(e);
+                            break;
+                        }
+                    }
                 }
                 if let Some(key) = piece_key.as_deref()
                     && self.verify_batch_piece_run(
@@ -709,10 +728,17 @@ impl TransformerModel {
                 }
 
                 if k4_diag && let Err(e) = self.gpu.synchronize(stream) {
-                    anyhow::bail!(
+                    layer_err = Some(anyhow::anyhow!(
                         "K4_DIAG(batched): CUDA error after layer {layer_idx} ({layer_type:?}): {e:#}"
-                    );
+                    ));
+                    break;
                 }
+            }
+            if let Some(l0) = dsv41_layer0 {
+                l0.set_live_mask(self.gpu.as_ref(), u64::MAX, stream)?;
+            }
+            if let Some(e) = layer_err {
+                return Err(e);
             }
 
             if wide {

@@ -68,7 +68,7 @@ pub(super) fn run_standard_chunk_loop(
     // MLA keeps its forced full-remaining chunk (correctness gate above) — the
     // slice budget never applies there.
     let decode_chunk_cap = if p.paused.is_none() {
-        super::decode_share::max_chunk_while_decoding(!active.is_empty())
+        super::decode_share::max_chunk_while_decoding_for(!active.is_empty(), remaining)
     } else {
         None
     };

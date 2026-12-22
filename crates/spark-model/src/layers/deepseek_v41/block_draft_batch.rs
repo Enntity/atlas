@@ -136,7 +136,51 @@ impl Block {
         Ok(())
     }
 
-    /// Batched draft stage across `windows.len()` sequences (`total_rows = B * rows <= 16`):
+    /// Pack `[ka, kb, rk, pos]` metadata for [`Self::forward_drafts_batch_staged`].
+    fn build_draft_batch_meta(
+        &self,
+        rows_per_seq: usize,
+        windows: &[DevicePtr],
+        positions_host: &[u32],
+    ) -> Vec<u8> {
+        let total_rows = windows.len() * rows_per_seq;
+        let own = self.shared.scratch.chunk_keys;
+        let keys = WINDOW + rows_per_seq;
+        let mut meta = Vec::with_capacity(total_rows * 24);
+        for &win in windows {
+            for _ in 0..rows_per_seq {
+                meta.extend_from_slice(&win.0.to_le_bytes());
+            }
+        }
+        for _ in 0..total_rows {
+            meta.extend_from_slice(&own.0.to_le_bytes());
+        }
+        for _ in 0..total_rows {
+            meta.extend_from_slice(&(keys as u32).to_le_bytes());
+        }
+        for &pos in positions_host {
+            meta.extend_from_slice(&pos.to_le_bytes());
+        }
+        meta
+    }
+
+    /// Stage this draft stage's batched attention metadata into event-gated
+    /// `multi_meta` bank 0 before entering a CUDA graph.
+    pub fn stage_draft_batch_meta(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows_per_seq: usize,
+        windows: &[DevicePtr],
+        positions_host: &[u32],
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        let meta = self.build_draft_batch_meta(rows_per_seq, windows, positions_host);
+        self.shared
+            .scratch
+            .stage_multi_meta_bank(gpu, 0, self.index, 2, &meta, stream)
+    }
+
+    /// Batched draft stage across `windows.len()` sequences (`total_rows = B * rows`):
     /// reads every weight ONCE (`site`, `wq_a/wkv`, `wq_b`, `wo_a`, `wo_b`, `MoE`)
     /// and executes all `B` draft windows in ONE launch of `dsv41_attn_batch_multi_tc`.
     /// Caller populates `scratch.idx [total_rows, WINDOW + rows]` and
@@ -155,6 +199,49 @@ impl Block {
         comm: Option<&dyn CommBackend>,
         stream: u64,
     ) -> Result<()> {
+        let batch = windows.len();
+        let total_rows = batch * rows_per_seq;
+        anyhow::ensure!(
+            positions_host.len() == total_rows,
+            "draft stage {} batch: positions_host={} != total_rows={total_rows}",
+            self.index,
+            positions_host.len(),
+        );
+        let meta = self.build_draft_batch_meta(rows_per_seq, windows, positions_host);
+        let m_dev = self
+            .shared
+            .scratch
+            .stage_multi_meta(gpu, self.index, 2, &meta, stream)?;
+        self.forward_drafts_batch_staged(
+            gpu,
+            rows_per_seq,
+            batch,
+            m_dev,
+            streams,
+            pre,
+            prev_moe_expand,
+            defer_expand,
+            comm,
+            stream,
+        )
+    }
+
+    /// Graph-capturable core of [`Self::forward_drafts_batch`]: reads `[ka, kb, rk, pos]`
+    /// from pre-staged `m_dev` with zero host copies or host syncs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_drafts_batch_staged(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows_per_seq: usize,
+        batch: usize,
+        m_dev: DevicePtr,
+        streams: DevicePtr,
+        pre: DevicePtr,
+        prev_moe_expand: bool,
+        defer_expand: bool,
+        comm: Option<&dyn CommBackend>,
+        stream: u64,
+    ) -> Result<()> {
         let (s, k, sc, w) = (
             &self.shared.shape,
             &self.shared.kernels,
@@ -162,10 +249,9 @@ impl Block {
             &self.weights,
         );
         let held = self.shared.held;
-        let batch = windows.len();
         let total_rows = batch * rows_per_seq;
         anyhow::ensure!(
-            (1..=sc.rows).contains(&total_rows) && positions_host.len() == total_rows,
+            (1..=sc.rows).contains(&total_rows),
             "draft stage {} batch: total_rows={total_rows} max={}",
             self.index,
             sc.rows,
@@ -248,29 +334,10 @@ impl Block {
             stream,
         )?;
         let keys = WINDOW + rows_per_seq;
-        let mut meta = Vec::with_capacity(total_rows * 24);
-        for &win in windows {
-            for _ in 0..rows_per_seq {
-                meta.extend_from_slice(&win.0.to_le_bytes());
-            }
-        }
-        let kb_off = meta.len();
-        for _ in 0..total_rows {
-            meta.extend_from_slice(&own.0.to_le_bytes());
-        }
-        let rk_off = meta.len();
-        for _ in 0..total_rows {
-            meta.extend_from_slice(&(keys as u32).to_le_bytes());
-        }
-        let pos_off = meta.len();
-        for &pos in positions_host {
-            meta.extend_from_slice(&pos.to_le_bytes());
-        }
-        let m = sc.stage_multi_meta(gpu, self.index, 2, &meta, stream)?;
-        let ka_dev = m;
-        let kb_dev = m.offset(kb_off);
-        let rk_dev = m.offset(rk_off);
-        let pos_dev = m.offset(pos_off);
+        let ka_dev = m_dev;
+        let kb_dev = m_dev.offset(total_rows * 8);
+        let rk_dev = m_dev.offset(total_rows * 16);
+        let pos_dev = m_dev.offset(total_rows * 20);
         let scale = (HEAD_DIM as f32).powf(-0.5);
         let base_h = held.held_heads_range(s.heads, s.o_groups).start;
         for part in held.range() {

@@ -842,6 +842,16 @@ impl Model for TransformerModel {
         seqs: &mut [&mut SequenceState],
         _stream: u64,
     ) -> Result<Vec<u32>> {
+        self.decode_verify_batched_masked(tokens, ks, u64::MAX, seqs, _stream)
+    }
+    fn decode_verify_batched_masked(
+        &self,
+        tokens: &[u32],
+        ks: &[usize],
+        live_mask: u64,
+        seqs: &mut [&mut SequenceState],
+        _stream: u64,
+    ) -> Result<Vec<u32>> {
         self.ssm_pool.require_verify_rollback_supported()?;
         anyhow::ensure!(
             ks.len() == seqs.len(),
@@ -855,8 +865,8 @@ impl Model for TransformerModel {
             self.mark_gdn_deferred_commit(seq, k)?;
         }
         // Over a TP pair the worker runs the same forward (`ep_verify_batch`).
-        self.ep_broadcast_verify_batch(tokens, ks, seqs)?;
-        self.decode_verify_batched_dispatch(tokens, ks, seqs, _stream)
+        self.ep_broadcast_verify_batch(tokens, ks, live_mask, seqs)?;
+        self.decode_verify_batched_dispatch(tokens, ks, live_mask, seqs, _stream)
     }
     fn ep_broadcast_verify_verdicts(&self, accepted: &[u32]) -> Result<()> {
         self.ep_broadcast_verify_verdicts_impl(accepted)
@@ -1524,14 +1534,18 @@ impl TransformerModel {
     ) -> Result<()> {
         // every prefix snapshot collects here: pin the window it resumes from
         self.kv_window.queue_pin(seq);
-        aux_reuse::collect_aux_reuse_into(out, self.layers.len(), |i, buf| {
+        crate::layers::aux_d2h::begin_d2h_batch(self.gpu.as_ref(), stream)?;
+        let res = aux_reuse::collect_aux_reuse_into(out, self.layers.len(), |i, buf| {
             self.layers[i as usize].snapshot_aux_into(
                 seq.layer_states[i as usize].as_ref(),
                 buf,
                 self.gpu.as_ref(),
                 stream,
             )
-        })
+        });
+        let fin = crate::layers::aux_d2h::finish_d2h_batch(self.gpu.as_ref(), stream);
+        res?;
+        fin
     }
 
     /// Whether restoring a snapshot WITHOUT aux blobs would be unsound for
@@ -1555,6 +1569,7 @@ impl TransformerModel {
                 stream,
             )?;
         }
+        crate::layers::aux_d2h::finish_h2d_batch(self.gpu.as_ref(), stream)?;
         Ok(())
     }
 }

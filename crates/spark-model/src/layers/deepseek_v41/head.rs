@@ -45,6 +45,7 @@ struct HeadKernels {
     fp6_act: KernelHandle,
     fp6_screen: KernelHandle,
     fp6_screen_wide: KernelHandle,
+    fp6_screen_wide64: KernelHandle,
     fp6_keep: KernelHandle,
     exact: KernelHandle,
     pick: KernelHandle,
@@ -195,6 +196,7 @@ impl HeadPick {
                 fp6_act: of("dsv41_head_act_2x_mx")?,
                 fp6_screen: of("dsv41_head_fp6_screen")?,
                 fp6_screen_wide: of("dsv41_head_fp6_screen_wide")?,
+                fp6_screen_wide64: of("dsv41_head_fp6_screen_wide64")?,
                 fp6_keep: of("dsv41_head_fp6_keep")?,
                 exact: of("dsv41_head_exact")?,
                 pick: of("dsv41_head_pick")?,
@@ -279,12 +281,14 @@ impl HeadPick {
                 let w_hi = fp6.hi.offset(i * part_tiles * 256);
                 let w_sf = fp6.sf.offset(i * part_tiles * 32);
                 let b_part = fp6.bounds.offset(i * n * 8);
-                for start in (0..rows).step_by(32) {
-                    let m = (rows - start).min(32);
+                for start in (0..rows).step_by(64) {
+                    let m = (rows - start).min(64);
                     let kern = if m <= 8 {
                         k.fp6_screen
-                    } else {
+                    } else if m <= 32 {
                         k.fp6_screen_wide
+                    } else {
+                        k.fp6_screen_wide64
                     };
                     KernelLaunch::new(gpu, kern)
                         .grid([grid_x, 1, 1])

@@ -372,6 +372,17 @@ pub trait TransformerLayer: Send + Sync {
         }
     }
 
+    /// Read this layer's 128-row BF16 window ring captured in-pass at `tail_cut`
+    /// (DeepSeek-V4.1 single-pass tail capture). Returns `false` on other layers.
+    fn snapshot_inpass_tail_window_into(
+        &self,
+        _buf: &mut Vec<u8>,
+        _gpu: &dyn GpuBackend,
+        _stream: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// True when this layer WOULD produce aux state — restore sites use it
     /// to decline snapshots that lack aux rather than restore a stale mix.
     fn has_aux_state(&self) -> bool {

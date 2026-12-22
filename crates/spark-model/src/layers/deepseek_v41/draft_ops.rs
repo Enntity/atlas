@@ -21,13 +21,20 @@ pub struct DraftKernels {
     pub(super) draft_idx_batch: KernelHandle,
     markov: KernelHandle,
     markov_fp8: KernelHandle,
+    markov_fp8_top2: KernelHandle,
     pub(super) markov_fp8_batch: KernelHandle,
+    pub(super) markov_fp8_batch_top2: KernelHandle,
     markov_reduce: KernelHandle,
+    markov_reduce_top2: KernelHandle,
+    markov_close_top2: KernelHandle,
     pub(super) markov_reduce_batch: KernelHandle,
+    pub(super) markov_reduce_batch_top2: KernelHandle,
     pub(super) markov_close_batch: KernelHandle,
+    pub(super) markov_close_batch_top2: KernelHandle,
     pub(super) markov_topk_local: KernelHandle,
     pub(super) markov_chain_local: KernelHandle,
     pub(super) markov_tree_fp8: KernelHandle,
+    pub(super) markov_tree_local: KernelHandle,
     pub(super) markov_tree_reduce: KernelHandle,
     fp4_gemv_mx: KernelHandle,
     fp4_gemm_mx_wide: KernelHandle,
@@ -46,13 +53,20 @@ impl DraftKernels {
             draft_idx_batch: gpu.kernel("dsv41_draft", "dsv41_draft_idx_batch")?,
             markov: gpu.kernel("dsv41_draft", "dsv41_markov_round")?,
             markov_fp8: gpu.kernel("dsv41_draft", "dsv41_markov_round_fp8")?,
+            markov_fp8_top2: gpu.kernel("dsv41_draft", "dsv41_markov_round_fp8_top2")?,
             markov_fp8_batch: gpu.kernel("dsv41_draft", "dsv41_markov_round_fp8_batch")?,
+            markov_fp8_batch_top2: gpu.kernel("dsv41_draft", "dsv41_markov_round_fp8_batch_top2")?,
             markov_reduce: gpu.kernel("dsv41_draft", "dsv41_markov_reduce")?,
+            markov_reduce_top2: gpu.kernel("dsv41_draft", "dsv41_markov_reduce_top2")?,
+            markov_close_top2: gpu.kernel("dsv41_draft", "dsv41_markov_close_top2")?,
             markov_reduce_batch: gpu.kernel("dsv41_draft", "dsv41_markov_reduce_batch")?,
+            markov_reduce_batch_top2: gpu.kernel("dsv41_draft", "dsv41_markov_reduce_batch_top2")?,
             markov_close_batch: gpu.kernel("dsv41_draft", "dsv41_markov_close_batch")?,
+            markov_close_batch_top2: gpu.kernel("dsv41_draft", "dsv41_markov_close_batch_top2")?,
             markov_topk_local: gpu.kernel("dsv41_draft", "dsv41_markov_topk_local")?,
             markov_chain_local: gpu.kernel("dsv41_draft", "dsv41_markov_chain_local")?,
             markov_tree_fp8: gpu.kernel("dsv41_draft", "dsv41_markov_tree_fp8")?,
+            markov_tree_local: gpu.kernel("dsv41_draft", "dsv41_markov_tree_local")?,
             markov_tree_reduce: gpu.kernel("dsv41_draft", "dsv41_markov_tree_reduce")?,
             fp4_gemv_mx: gpu.kernel("dsv41_l3", "dsv41_fp4_gemv_mx")?,
             fp4_gemm_mx_wide: gpu.kernel("dsv41_l3", "dsv41_fp4_gemm_mx_wide")?,
@@ -198,6 +212,46 @@ pub fn draft_confidence_ptr(
     vocab: usize,
     stream: u64,
 ) -> Result<()> {
+    draft_confidence_ptr_margin(
+        gpu,
+        kernels,
+        x,
+        embed,
+        conf_w,
+        drafts,
+        out_conf,
+        rows,
+        first_token,
+        token_ptr,
+        hidden,
+        rank,
+        vocab,
+        DevicePtr::NULL,
+        0.0,
+        stream,
+    )
+}
+
+/// Like [`draft_confidence_ptr`], optionally fusing `margin_gain * ln(1 + margins[r])`.
+#[allow(clippy::too_many_arguments)]
+pub fn draft_confidence_ptr_margin(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    x: DevicePtr,
+    embed: DevicePtr,
+    conf_w: DevicePtr,
+    drafts: DevicePtr,
+    out_conf: DevicePtr,
+    rows: usize,
+    first_token: u32,
+    token_ptr: DevicePtr,
+    hidden: usize,
+    rank: usize,
+    vocab: usize,
+    margins: DevicePtr,
+    margin_gain: f32,
+    stream: u64,
+) -> Result<()> {
     KernelLaunch::new(gpu, kernels.confidence)
         .grid([rows as u32, 1, 1])
         .block([256, 1, 1])
@@ -211,6 +265,8 @@ pub fn draft_confidence_ptr(
         .arg_u32(rank as u32)
         .arg_u32(vocab as u32)
         .arg_ptr(token_ptr)
+        .arg_ptr(margins)
+        .arg_f32(margin_gain)
         .launch(stream)
 }
 
@@ -328,9 +384,14 @@ impl Markov {
         share.div_ceil(MARKOV_THREADS)
     }
 
-    /// Max candidate bytes for one part under `held`.
+    /// Max candidate bytes for one part under `held` (8-byte top-1 winners).
     pub fn max_bytes(&self, held: Held) -> usize {
         self.candidates_for(self.max_share(held)) * 8
+    }
+
+    /// Max candidate bytes for one part under `held` (16-byte top-2 winners).
+    pub fn max_bytes_top2(&self, held: Held) -> usize {
+        self.candidates_for(self.max_share(held)) * 16
     }
 }
 
@@ -611,6 +672,125 @@ pub fn markov_close_count(
         .arg_u32(0)
         .arg_u32(markov.vocab as u32)
         .arg_ptr(DevicePtr::NULL)
+        .launch(stream)
+}
+
+/// Single-seq FP8 L2-resident Markov round emitting 16-byte top-2 block winners
+/// and writing `(chosen, margin_out)` for the preceding row from `before`.
+#[allow(clippy::too_many_arguments)]
+pub fn markov_round_fp8_top2_ptr_range(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    markov: &Markov,
+    range: Range<usize>,
+    head_q: DevicePtr,
+    head_sf: DevicePtr,
+    logits: DevicePtr,
+    before: DevicePtr,
+    mine: DevicePtr,
+    chosen: DevicePtr,
+    margin_out: DevicePtr,
+    before_count: usize,
+    token: u32,
+    token_ptr: DevicePtr,
+    stream: u64,
+) -> Result<()> {
+    let (first, share, rank) = (range.start, range.len(), markov.rank);
+    KernelLaunch::new(gpu, kernels.markov_fp8_top2)
+        .grid([markov.candidates_for(share) as u32, 1, 1])
+        .block([MARKOV_THREADS as u32, 1, 1])
+        .arg_ptr(logits)
+        .arg_ptr(head_q)
+        .arg_ptr(head_sf)
+        .arg_ptr(markov.embed)
+        .arg_ptr(before)
+        .arg_ptr(mine)
+        .arg_ptr(chosen)
+        .arg_ptr(margin_out)
+        .arg_u32(share as u32)
+        .arg_u32(rank as u32)
+        .arg_u32(first as u32)
+        .arg_u32(before_count as u32)
+        .arg_u32(token)
+        .arg_u32(markov.vocab as u32)
+        .arg_ptr(token_ptr)
+        .launch(stream)
+}
+
+/// Dual-Exact BF16 Top-K rescore candidate count inside Markov reduction CTAs
+/// (`ATLAS_DSV41_MARKOV_RESCORE`, default `16`, `0` disables exact rescore).
+pub fn markov_rescore_k() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_MARKOV_RESCORE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|k| k.min(16))
+            .unwrap_or(16)
+    })
+}
+
+/// Reduce `count` 16-byte per-block top-2 Markov winners into 1 16-byte rank winner,
+/// optionally rescoring top-`rescore_k` candidates in exact BF16 against `bf16_head`
+/// and `markov_head` inside the same reduction CTA.
+#[allow(clippy::too_many_arguments)]
+pub fn markov_reduce_top2(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    candidates: DevicePtr,
+    winner: DevicePtr,
+    count: usize,
+    normed_row: DevicePtr,
+    bf16_head: DevicePtr,
+    markov_head: DevicePtr,
+    markov_embed: DevicePtr,
+    last_tok_ptr: DevicePtr,
+    token: u32,
+    range: Range<usize>,
+    hidden: usize,
+    rank: usize,
+    vocab: usize,
+    rescore_k: usize,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernels.markov_reduce_top2)
+        .grid([1, 1, 1])
+        .block([MARKOV_THREADS as u32, 1, 1])
+        .arg_ptr(candidates)
+        .arg_ptr(winner)
+        .arg_u32(count as u32)
+        .arg_ptr(normed_row)
+        .arg_ptr(bf16_head)
+        .arg_ptr(markov_head)
+        .arg_ptr(markov_embed)
+        .arg_ptr(last_tok_ptr)
+        .arg_u32(token)
+        .arg_u32(range.start as u32)
+        .arg_u32(range.len() as u32)
+        .arg_u32(hidden as u32)
+        .arg_u32(rank as u32)
+        .arg_u32(vocab as u32)
+        .arg_u32(rescore_k as u32)
+        .launch(stream)
+}
+
+/// Close a single-seq 16-byte top-2 Markov chain: writes `*chosen` and `*margin_out`.
+pub fn markov_close_top2(
+    gpu: &dyn GpuBackend,
+    kernels: &DraftKernels,
+    before: DevicePtr,
+    count: usize,
+    chosen: DevicePtr,
+    margin_out: DevicePtr,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernels.markov_close_top2)
+        .grid([1, 1, 1])
+        .block([MARKOV_THREADS as u32, 1, 1])
+        .arg_ptr(before)
+        .arg_ptr(chosen)
+        .arg_ptr(margin_out)
+        .arg_u32(count as u32)
         .launch(stream)
 }
 

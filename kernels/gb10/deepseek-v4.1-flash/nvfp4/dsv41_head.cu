@@ -266,7 +266,7 @@ static __device__ __forceinline__ float dsv41_fp6_ord2f(int u) {
 
 static __device__ __forceinline__ uint4 dsv41_fp6_ld_v4(const void* p) {
     uint4 v;
-    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p));
     return v;
@@ -274,7 +274,7 @@ static __device__ __forceinline__ uint4 dsv41_fp6_ld_v4(const void* p) {
 
 static __device__ __forceinline__ uint2 dsv41_fp6_ld_v2(const void* p) {
     uint2 v;
-    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];\n"
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v2.u32 {%0,%1}, [%2];\n"
                  : "=r"(v.x), "=r"(v.y)
                  : "l"(p));
     return v;
@@ -282,7 +282,7 @@ static __device__ __forceinline__ uint2 dsv41_fp6_ld_v2(const void* p) {
 
 static __device__ __forceinline__ unsigned int dsv41_fp6_ld_u32(const void* p) {
     unsigned int v;
-    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
+    asm volatile("ld.global.ca.L2::256B.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
     return v;
 }
 
@@ -581,35 +581,49 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_head_fp6_screen(
     const bool has_sf = (g < M);
     float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (unsigned int kp = p0; kp < p1; ++kp) {
-        const size_t tn = tile_base + kp;
-        const uint4 wlo_c = dsv41_fp6_ld_v4(w_lo + tn * 512ull + lane * 16u);
-        const uint2 whi_c = dsv41_fp6_ld_v2(w_hi + tn * 256ull + lane * 8u);
-        const unsigned int sfb_c = dsv41_fp6_ld_u32(w_sf + tn * 32ull + g * 4u);
-        unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
-        if (has_r) {
-            const unsigned char* p_hi = act_q + (size_t)g * K + (kp << 6);
-            const unsigned char* p_lo = act_q + (size_t)(g + 8u) * K + (kp << 6);
-            a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 4u * t));
-            a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 16u + 4u * t));
-            a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 32u + 4u * t));
-            a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 48u + 4u * t));
-            a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 4u * t));
-            a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 16u + 4u * t));
-            a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 32u + 4u * t));
-            a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 48u + 4u * t));
+    if (p0 < p1) {
+        const size_t tn0 = tile_base + p0;
+        uint4 wlo_c = dsv41_fp6_ld_v4(w_lo + tn0 * 512ull + lane * 16u);
+        uint2 whi_c = dsv41_fp6_ld_v2(w_hi + tn0 * 256ull + lane * 8u);
+        unsigned int sfb_c = dsv41_fp6_ld_u32(w_sf + tn0 * 32ull + g * 4u);
+        for (unsigned int kp = p0; kp < p1; ++kp) {
+            uint4 wlo_n;
+            uint2 whi_n;
+            unsigned int sfb_n = 0u;
+            if (kp + 1u < p1) {
+                const size_t tnn = tile_base + kp + 1u;
+                wlo_n = dsv41_fp6_ld_v4(w_lo + tnn * 512ull + lane * 16u);
+                whi_n = dsv41_fp6_ld_v2(w_hi + tnn * 256ull + lane * 8u);
+                sfb_n = dsv41_fp6_ld_u32(w_sf + tnn * 32ull + g * 4u);
+            }
+            unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
+            if (has_r) {
+                const unsigned char* p_hi = act_q + (size_t)g * K + (kp << 6);
+                const unsigned char* p_lo = act_q + (size_t)(g + 8u) * K + (kp << 6);
+                a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 4u * t));
+                a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 16u + 4u * t));
+                a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 32u + 4u * t));
+                a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 48u + 4u * t));
+                a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 4u * t));
+                a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 16u + 4u * t));
+                a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 32u + 4u * t));
+                a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 48u + 4u * t));
+            }
+            const unsigned int sfa = has_sf
+                ? (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(act_sf + (size_t)sf_r * sb_k + 2u * kp))
+                : 0u;
+            dsv41_mma_fp6_e2m3(acc0, a0, (wlo_c.x & 0x0F0F0F0Fu) | ((whi_c.x & 0x03030303u) << 4),
+                               ((wlo_c.x & 0xF0F0F0F0u) >> 4) | ((whi_c.x & 0x0C0C0C0Cu) << 2), sfa, 0, sfb_c, 0);
+            dsv41_mma_fp6_e2m3(acc1, a0, (wlo_c.y & 0x0F0F0F0Fu) | (whi_c.x & 0x30303030u),
+                               ((wlo_c.y & 0xF0F0F0F0u) >> 4) | ((whi_c.x & 0xC0C0C0C0u) >> 2), sfa, 0, sfb_c, 1);
+            dsv41_mma_fp6_e2m3(acc0, a1, (wlo_c.z & 0x0F0F0F0Fu) | ((whi_c.y & 0x03030303u) << 4),
+                               ((wlo_c.z & 0xF0F0F0F0u) >> 4) | ((whi_c.y & 0x0C0C0C0Cu) << 2), sfa, 1, sfb_c, 2);
+            dsv41_mma_fp6_e2m3(acc1, a1, (wlo_c.w & 0x0F0F0F0Fu) | (whi_c.y & 0x30303030u),
+                               ((wlo_c.w & 0xF0F0F0F0u) >> 4) | ((whi_c.y & 0xC0C0C0C0u) >> 2), sfa, 1, sfb_c, 3);
+            wlo_c = wlo_n;
+            whi_c = whi_n;
+            sfb_c = sfb_n;
         }
-        const unsigned int sfa = has_sf
-            ? (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(act_sf + (size_t)sf_r * sb_k + 2u * kp))
-            : 0u;
-        dsv41_mma_fp6_e2m3(acc0, a0, (wlo_c.x & 0x0F0F0F0Fu) | ((whi_c.x & 0x03030303u) << 4),
-                           ((wlo_c.x & 0xF0F0F0F0u) >> 4) | ((whi_c.x & 0x0C0C0C0Cu) << 2), sfa, 0, sfb_c, 0);
-        dsv41_mma_fp6_e2m3(acc1, a0, (wlo_c.y & 0x0F0F0F0Fu) | (whi_c.x & 0x30303030u),
-                           ((wlo_c.y & 0xF0F0F0F0u) >> 4) | ((whi_c.x & 0xC0C0C0C0u) >> 2), sfa, 0, sfb_c, 1);
-        dsv41_mma_fp6_e2m3(acc0, a1, (wlo_c.z & 0x0F0F0F0Fu) | ((whi_c.y & 0x03030303u) << 4),
-                           ((wlo_c.z & 0xF0F0F0F0u) >> 4) | ((whi_c.y & 0x0C0C0C0Cu) << 2), sfa, 1, sfb_c, 2);
-        dsv41_mma_fp6_e2m3(acc1, a1, (wlo_c.w & 0x0F0F0F0Fu) | (whi_c.y & 0x30303030u),
-                           ((wlo_c.w & 0xF0F0F0F0u) >> 4) | ((whi_c.y & 0xC0C0C0C0u) >> 2), sfa, 1, sfb_c, 3);
     }
     __shared__ float sm[4][8][16];
     if (has_r) {
@@ -642,9 +656,12 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_head_fp6_screen(
     }
 }
 
-// Wide MXFP6 E2M3 HeadPick screen (`1 <= M <= 32`, up to 4 chunks of 8 rows in ONE weight pass).
+// Wide MXFP6 E2M3 HeadPick screen (`1 <= M <= MAX_CH * 8`, up to MAX_CH chunks of 8 rows
+// in ONE weight pass: MAX_CH=4 for M<=32, MAX_CH=8 for M=33..64, cutting 131 MB LM-head
+// reads in half at C=8!).
 // Grid: (N / 16, 1, 1), Block: 128.
-extern "C" __global__ void __launch_bounds__(128) dsv41_head_fp6_screen_wide(
+template <unsigned int MAX_CH>
+static __device__ __forceinline__ void dsv41_head_fp6_screen_wide_impl(
     const unsigned char* __restrict__ act_q,
     const unsigned char* __restrict__ act_sf,
     const unsigned char* __restrict__ w_lo,
@@ -666,56 +683,70 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_head_fp6_screen_wide(
     const unsigned int n_ch = (M + 7u) >> 3;
     const size_t tile_base = (size_t)n16 * n_kp;
     const unsigned int p0 = (n_kp * warp) >> 2, p1 = (n_kp * (warp + 1u)) >> 2;
-    float acc0[4][4], acc1[4][4];
+    float acc0[MAX_CH][4], acc1[MAX_CH][4];
     #pragma unroll
-    for (int ch = 0; ch < 4; ++ch) {
+    for (unsigned int ch = 0u; ch < MAX_CH; ++ch) {
         acc0[ch][0] = acc0[ch][1] = acc0[ch][2] = acc0[ch][3] = 0.0f;
         acc1[ch][0] = acc1[ch][1] = acc1[ch][2] = acc1[ch][3] = 0.0f;
     }
-    for (unsigned int kp = p0; kp < p1; ++kp) {
-        const size_t tn = tile_base + kp;
-        const uint4 wlo_c = dsv41_fp6_ld_v4(w_lo + tn * 512ull + lane * 16u);
-        const uint2 whi_c = dsv41_fp6_ld_v2(w_hi + tn * 256ull + lane * 8u);
-        const unsigned int sfb_c = dsv41_fp6_ld_u32(w_sf + tn * 32ull + g * 4u);
-        const unsigned int b00 = (wlo_c.x & 0x0F0F0F0Fu) | ((whi_c.x & 0x03030303u) << 4);
-        const unsigned int b01 = ((wlo_c.x & 0xF0F0F0F0u) >> 4) | ((whi_c.x & 0x0C0C0C0Cu) << 2);
-        const unsigned int b10 = (wlo_c.y & 0x0F0F0F0Fu) | (whi_c.x & 0x30303030u);
-        const unsigned int b11 = ((wlo_c.y & 0xF0F0F0F0u) >> 4) | ((whi_c.x & 0xC0C0C0C0u) >> 2);
-        const unsigned int b20 = (wlo_c.z & 0x0F0F0F0Fu) | ((whi_c.y & 0x03030303u) << 4);
-        const unsigned int b21 = ((wlo_c.z & 0xF0F0F0F0u) >> 4) | ((whi_c.y & 0x0C0C0C0Cu) << 2);
-        const unsigned int b30 = (wlo_c.w & 0x0F0F0F0Fu) | (whi_c.y & 0x30303030u);
-        const unsigned int b31 = ((wlo_c.w & 0xF0F0F0F0u) >> 4) | ((whi_c.y & 0xC0C0C0C0u) >> 2);
-        #pragma unroll
-        for (unsigned int ch = 0u; ch < 4u; ++ch) {
-            if (ch >= n_ch) break;
-            const unsigned int r_base = ch * 8u;
-            const bool has_r = (r_base + g) < M;
-            unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
-            if (has_r) {
-                const unsigned char* p_hi = act_q + (size_t)(ch * 16u + g) * K + (kp << 6);
-                const unsigned char* p_lo = act_q + (size_t)(ch * 16u + 8u + g) * K + (kp << 6);
-                a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 4u * t));
-                a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 16u + 4u * t));
-                a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 32u + 4u * t));
-                a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 48u + 4u * t));
-                a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 4u * t));
-                a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 16u + 4u * t));
-                a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 32u + 4u * t));
-                a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 48u + 4u * t));
+    if (p0 < p1) {
+        const size_t tn0 = tile_base + p0;
+        uint4 wlo_c = dsv41_fp6_ld_v4(w_lo + tn0 * 512ull + lane * 16u);
+        uint2 whi_c = dsv41_fp6_ld_v2(w_hi + tn0 * 256ull + lane * 8u);
+        unsigned int sfb_c = dsv41_fp6_ld_u32(w_sf + tn0 * 32ull + g * 4u);
+        for (unsigned int kp = p0; kp < p1; ++kp) {
+            uint4 wlo_n;
+            uint2 whi_n;
+            unsigned int sfb_n = 0u;
+            if (kp + 1u < p1) {
+                const size_t tnn = tile_base + kp + 1u;
+                wlo_n = dsv41_fp6_ld_v4(w_lo + tnn * 512ull + lane * 16u);
+                whi_n = dsv41_fp6_ld_v2(w_hi + tnn * 256ull + lane * 8u);
+                sfb_n = dsv41_fp6_ld_u32(w_sf + tnn * 32ull + g * 4u);
             }
-            const unsigned int sf_r = ch * 16u + g + 8u * (lane & 1u);
-            const unsigned int sfa = has_r
-                ? (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(act_sf + (size_t)sf_r * sb_k + 2u * kp))
-                : 0u;
-            dsv41_mma_fp6_e2m3(acc0[ch], a0, b00, b01, sfa, 0, sfb_c, 0);
-            dsv41_mma_fp6_e2m3(acc1[ch], a0, b10, b11, sfa, 0, sfb_c, 1);
-            dsv41_mma_fp6_e2m3(acc0[ch], a1, b20, b21, sfa, 1, sfb_c, 2);
-            dsv41_mma_fp6_e2m3(acc1[ch], a1, b30, b31, sfa, 1, sfb_c, 3);
+            const unsigned int b00 = (wlo_c.x & 0x0F0F0F0Fu) | ((whi_c.x & 0x03030303u) << 4);
+            const unsigned int b01 = ((wlo_c.x & 0xF0F0F0F0u) >> 4) | ((whi_c.x & 0x0C0C0C0Cu) << 2);
+            const unsigned int b10 = (wlo_c.y & 0x0F0F0F0Fu) | (whi_c.x & 0x30303030u);
+            const unsigned int b11 = ((wlo_c.y & 0xF0F0F0F0u) >> 4) | ((whi_c.x & 0xC0C0C0C0u) >> 2);
+            const unsigned int b20 = (wlo_c.z & 0x0F0F0F0Fu) | ((whi_c.y & 0x03030303u) << 4);
+            const unsigned int b21 = ((wlo_c.z & 0xF0F0F0F0u) >> 4) | ((whi_c.y & 0x0C0C0C0Cu) << 2);
+            const unsigned int b30 = (wlo_c.w & 0x0F0F0F0Fu) | (whi_c.y & 0x30303030u);
+            const unsigned int b31 = ((wlo_c.w & 0xF0F0F0F0u) >> 4) | ((whi_c.y & 0xC0C0C0C0u) >> 2);
+            #pragma unroll
+            for (unsigned int ch = 0u; ch < MAX_CH; ++ch) {
+                if (ch >= n_ch) break;
+                const unsigned int r_base = ch * 8u;
+                const bool has_r = (r_base + g) < M;
+                unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
+                if (has_r) {
+                    const unsigned char* p_hi = act_q + (size_t)(ch * 16u + g) * K + (kp << 6);
+                    const unsigned char* p_lo = act_q + (size_t)(ch * 16u + 8u + g) * K + (kp << 6);
+                    a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 4u * t));
+                    a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 16u + 4u * t));
+                    a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 32u + 4u * t));
+                    a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 48u + 4u * t));
+                    a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 4u * t));
+                    a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 16u + 4u * t));
+                    a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 32u + 4u * t));
+                    a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 48u + 4u * t));
+                }
+                const unsigned int sf_r = ch * 16u + g + 8u * (lane & 1u);
+                const unsigned int sfa = has_r
+                    ? (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(act_sf + (size_t)sf_r * sb_k + 2u * kp))
+                    : 0u;
+                dsv41_mma_fp6_e2m3(acc0[ch], a0, b00, b01, sfa, 0, sfb_c, 0);
+                dsv41_mma_fp6_e2m3(acc1[ch], a0, b10, b11, sfa, 0, sfb_c, 1);
+                dsv41_mma_fp6_e2m3(acc0[ch], a1, b20, b21, sfa, 1, sfb_c, 2);
+                dsv41_mma_fp6_e2m3(acc1[ch], a1, b30, b31, sfa, 1, sfb_c, 3);
+            }
+            wlo_c = wlo_n;
+            whi_c = whi_n;
+            sfb_c = sfb_n;
         }
     }
     __shared__ float sm[4][8][16];
     #pragma unroll
-    for (unsigned int ch = 0u; ch < 4u; ++ch) {
+    for (unsigned int ch = 0u; ch < MAX_CH; ++ch) {
         if (ch >= n_ch) break;
         const unsigned int r_base = ch * 8u;
         const unsigned int sub = (M - r_base < 8u) ? (M - r_base) : 8u;
@@ -748,6 +779,40 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_head_fp6_screen_wide(
         }
         if (ch + 1u < n_ch) __syncthreads();
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128) dsv41_head_fp6_screen_wide(
+    const unsigned char* __restrict__ act_q,
+    const unsigned char* __restrict__ act_sf,
+    const unsigned char* __restrict__ w_lo,
+    const unsigned char* __restrict__ w_hi,
+    const unsigned char* __restrict__ w_sf,
+    const float2* __restrict__ bounds,
+    const float2* __restrict__ row_norms,
+    float* __restrict__ coarse,
+    int* __restrict__ low_ord,
+    unsigned int M,
+    unsigned int N,
+    unsigned int K) {
+    dsv41_head_fp6_screen_wide_impl<4u>(
+        act_q, act_sf, w_lo, w_hi, w_sf, bounds, row_norms, coarse, low_ord, M, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) dsv41_head_fp6_screen_wide64(
+    const unsigned char* __restrict__ act_q,
+    const unsigned char* __restrict__ act_sf,
+    const unsigned char* __restrict__ w_lo,
+    const unsigned char* __restrict__ w_hi,
+    const unsigned char* __restrict__ w_sf,
+    const float2* __restrict__ bounds,
+    const float2* __restrict__ row_norms,
+    float* __restrict__ coarse,
+    int* __restrict__ low_ord,
+    unsigned int M,
+    unsigned int N,
+    unsigned int K) {
+    dsv41_head_fp6_screen_wide_impl<8u>(
+        act_q, act_sf, w_lo, w_hi, w_sf, bounds, row_norms, coarse, low_ord, M, N, K);
 }
 
 // 100% mathematically lossless keep filter for MXFP6 HeadPick.

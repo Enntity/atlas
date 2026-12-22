@@ -236,22 +236,63 @@ fn fast_stands_down_when_a_stage_can_act() {
         .unwrap()
         .is_none()
     );
-    // Forced `</think>` armed.
+    // Forced `</think>` armed on a neutral greedy grammarless sequence:
+    // the GPU fast path replays `ForcedThinkEndInjector` without reading logits,
+    // deferring when not at a sentence boundary and recording `PickEffects`.
     let mut a = thinking_seq();
     a.force_end_thinking = true;
     let c = quiet_ctx(&s);
-    assert!(
-        fast(
-            &model,
-            &ids,
-            &mut a,
-            &c,
-            0,
-            CopyFailurePolicy::LegacyFallback
-        )
-        .unwrap()
-        .is_none()
-    );
+    let got = fast(
+        &model,
+        &ids,
+        &mut a,
+        &c,
+        0,
+        CopyFailurePolicy::LegacyFallback,
+    )
+    .unwrap();
+    assert_eq!(got.as_deref(), Some(&ids[..]));
+    // Applying the recorded PickEffects advances `sentence_defer_count` just like slow().
+    assert_eq!(a.sentence_defer_count, 0);
+    crate::scheduler::emit_step::PickEffects::apply(&mut a, ids[0]);
+    assert_eq!(a.sentence_defer_count, 1);
+    crate::scheduler::emit_step::PickEffects::apply(&mut a, ids[1]);
+    assert_eq!(a.sentence_defer_count, 2);
+
+    // Forced `</think>` armed with sentence boundary on token `ids[0]`:
+    // row 0 defers (ticks defer count), row 1 injects `THINK_END`, row 2 continues post-think.
+    let mut a2 = thinking_seq();
+    a2.force_end_thinking = true;
+    let mut c2 = quiet_ctx(&s);
+    let mut bmask = vec![false; 512];
+    bmask[100] = true;
+    c2.boundary_mask = Some(std::sync::Arc::from(bmask));
+    let ids3 = [100u32, 200, 300];
+    let got2 = fast(
+        &model,
+        &ids3,
+        &mut a2,
+        &c2,
+        0,
+        CopyFailurePolicy::LegacyFallback,
+    )
+    .unwrap();
+    assert_eq!(got2.as_deref(), Some(&[100u32, THINK_END, 300][..]));
+
+    // Thinking budget hit mid-span (`thinking_tokens=40`, `budget=41`):
+    // row 0 hits budget and arms `force_end_thinking`; row 1 sees boundary on 100 and injects `THINK_END`.
+    let mut a3 = thinking_seq();
+    a3.thinking_budget = Some(41);
+    let got3 = fast(
+        &model,
+        &ids3,
+        &mut a3,
+        &c2,
+        0,
+        CopyFailurePolicy::LegacyFallback,
+    )
+    .unwrap();
+    assert_eq!(got3.as_deref(), Some(&[100u32, THINK_END, 300][..]));
 }
 
 /// Outside `<think>` the arm's reach is unchanged: an ordinary greedy

@@ -7,7 +7,9 @@ use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
-use super::parts::{Held, PARTS};
+use super::parts::Held;
+#[cfg(test)]
+use super::parts::PARTS;
 use super::shape::Shape;
 use super::weights::Slice;
 
@@ -19,8 +21,9 @@ pub use super::l3_wide::L3_WIDE_L1_MAX_M;
 /// Shared memory size for `dsv41_mxg_l3` (36,352 B -> 2 blocks/SM).
 pub const MXG_L3_SHARED: u32 = 36_864;
 
-/// Byte size of `Dsv41MoeUnion` in `dsv41_l3.cu` (generous aligned upper bound).
-const MOE_UNION_BYTES: usize = 16 * 1024;
+/// Byte size of `Dsv41MoeWideUnion` in `dsv41_l3.cu` (generous aligned upper bound;
+/// ~36.1 KiB for 512 experts and 4096 pairs up to M=640).
+const MOE_UNION_BYTES: usize = 40 * 1024;
 
 /// Maximum unique routed experts tracked in `Dsv41MoeUnion` (`16 * 8`).
 const MAX_ACTIVE_EXPERTS: usize = 128;
@@ -80,8 +83,10 @@ pub struct L3Kernels {
     pub moe_down_w9_mx: KernelHandle,
     pub moe_down_w12_mx: KernelHandle,
     pub moe_union_wide: KernelHandle,
+    pub moe_shared_up_mx_wide: KernelHandle,
     pub moe_up_mx_wide: KernelHandle,
     pub moe_down_wide_mx: KernelHandle,
+    pub moe_down_wide_k12_mx: KernelHandle,
     pub moe_down_w9_wide_mx: KernelHandle,
     pub moe_down_w12_wide_mx: KernelHandle,
     pub pairs_sum_parts: KernelHandle,
@@ -126,8 +131,10 @@ impl L3Kernels {
             moe_down_w9_mx: k("dsv41_moe_down_w9_mx")?,
             moe_down_w12_mx: k("dsv41_moe_down_w12_mx")?,
             moe_union_wide: k("dsv41_moe_union_wide")?,
+            moe_shared_up_mx_wide: k("dsv41_moe_shared_up_mx_wide")?,
             moe_up_mx_wide: k("dsv41_moe_up_mx_wide")?,
             moe_down_wide_mx: k("dsv41_moe_down_wide_mx")?,
+            moe_down_wide_k12_mx: k("dsv41_moe_down_wide_k12_mx")?,
             moe_down_w9_wide_mx: k("dsv41_moe_down_w9_wide_mx")?,
             moe_down_w12_wide_mx: k("dsv41_moe_down_w12_wide_mx")?,
             pairs_sum_parts: k("dsv41_pairs_sum_parts")?,
@@ -160,6 +167,10 @@ pub struct L3Scratch {
     /// Self-resetting K-split partials (`512 KiB`) & atomic arrival counters (`1 KiB`).
     pub ks_partials: DevicePtr,
     pub ks_counters: DevicePtr,
+    /// Device-side 64-bit live-row mask (`8 B`) read by `dsv41_moe_union*` and
+    /// `dsv41_moe_pick_union` inside captured CUDA graphs (`u64::MAX` = all live).
+    pub live_mask: DevicePtr,
+    pub live_mask_host: std::sync::atomic::AtomicU64,
 }
 
 impl L3Scratch {
@@ -177,12 +188,15 @@ impl L3Scratch {
         let max_k = s.hidden.max(max_groups * group_in).max(s.q_rank);
         let o_low_k = max_groups * s.o_rank;
         let inter_part = held.part_even(s.inter);
-        let qk_part = (s.q_rank + super::ops::HEAD_DIM) / PARTS;
+        let qk_part = held.padded_row_stride(s.q_rank, 8)
+            + held.padded_row_stride(super::ops::HEAD_DIM, 8);
         let act_rows = super::l3_wide::L3_WIDE_MAX_M;
         let inner_slots =
             (MAX_ACTIVE_EXPERTS * L3_DECODE_MAX_M).max(super::l3_wide::L3_WIDE_MAX_PAIRS);
         let ks_counters = gpu.alloc(1024)?;
         gpu.memset(ks_counters, 0, 1024)?;
+        let live_mask = gpu.alloc(8)?;
+        gpu.memset(live_mask, 0xFF, 8)?;
         Ok(Self {
             act_q: gpu.alloc(act_rows * max_k)?,
             act_sf: gpu.alloc(act_rows * (max_k / 32))?,
@@ -195,10 +209,24 @@ impl L3Scratch {
             shared_sf: gpu.alloc(L3_WIDE_L1_MAX_M * (inter_part / 32))?,
             wide_pair_out: gpu.alloc(super::l3_wide::L3_WIDE_MAX_PAIRS * s.hidden * 2)?,
             wide_row_pair: gpu.alloc(super::l3_wide::L3_WIDE_MAX_EXPERTS * L3_WIDE_L1_MAX_M * 2)?,
-            qk_parts: gpu.alloc(PARTS * L3_WIDE_L1_MAX_M * qk_part * 2)?,
+            qk_parts: gpu.alloc(held.total * L3_WIDE_L1_MAX_M * qk_part * 2)?,
             ks_partials: gpu.alloc(64 * 4 * 64 * 32 * 4)?,
             ks_counters,
+            live_mask,
+            live_mask_host: std::sync::atomic::AtomicU64::new(u64::MAX),
         })
+    }
+
+    /// Update the GPU-resident 64-bit live-row mask on `stream` only when changed.
+    pub fn set_live_mask(&self, gpu: &dyn GpuBackend, mask: u64, stream: u64) -> Result<()> {
+        if self
+            .live_mask_host
+            .swap(mask, std::sync::atomic::Ordering::AcqRel)
+            != mask
+        {
+            gpu.copy_h2d_async(&mask.to_le_bytes(), self.live_mask, stream)?;
+        }
+        Ok(())
     }
 }
 
@@ -282,9 +310,37 @@ pub fn alloc_l1_fp8(
     cols: usize,
     stream: u64,
 ) -> Result<Slice> {
-    let data = alloc_prefer_carveout(gpu, n * cols)?;
-    let scales = gpu.alloc(n * cols / 32)?;
-    tile_fp8(gpu, k, src.data, src.scales, data, scales, n, cols, stream)?;
+    alloc_l1_fp8_padded(gpu, k, src, n, n, cols, stream)
+}
+
+/// Allocate `[padded_n, cols]` in L1 layout, tiling `src_n` valid rows (`src_n % 8 == 0`,
+/// `src_n <= padded_n`) and zero-filling the padded tail tiles (`[src_n..padded_n)`).
+pub fn alloc_l1_fp8_padded(
+    gpu: &dyn GpuBackend,
+    k: &L3Kernels,
+    src: Slice,
+    src_n: usize,
+    padded_n: usize,
+    cols: usize,
+    stream: u64,
+) -> Result<Slice> {
+    ensure!(
+        src_n <= padded_n && src_n.is_multiple_of(8) && padded_n.is_multiple_of(8),
+        "alloc_l1_fp8_padded: src_n={src_n} padded_n={padded_n}"
+    );
+    let data = alloc_prefer_carveout(gpu, padded_n * cols)?;
+    let scales = gpu.alloc(padded_n * cols / 32)?;
+    if src_n < padded_n {
+        gpu.memset_zero_async(data.offset(src_n * cols), (padded_n - src_n) * cols, stream)?;
+        gpu.memset_zero_async(
+            scales.offset(src_n * cols / 32),
+            (padded_n - src_n) * cols / 32,
+            stream,
+        )?;
+    }
+    if src_n > 0 {
+        tile_fp8(gpu, k, src.data, src.scales, data, scales, src_n, cols, stream)?;
+    }
     Ok(Slice { data, scales })
 }
 
@@ -368,7 +424,9 @@ pub fn fp8_gemv_mx(
         (1..=L3_DECODE_MAX_M).contains(&m) && n.is_multiple_of(8) && cols.is_multiple_of(64),
         "dsv41_fp8_gemv_mx: m={m} n={n} k={cols}"
     );
-    let (kern, grid_x, block_x) = if n >= 1024 && cols >= 2048 {
+    let (kern, grid_x, block_x) = if m == 1 && n >= 1024 && cols >= 2048 {
+        (k.fp8_gemv_mx_w4, (n / 8) as u32, 128u32)
+    } else if n >= 1024 && cols >= 2048 {
         (k.fp8_gemv_mx, (n / 8) as u32, 256u32)
     } else if cols < 1536 && n.is_multiple_of(16) {
         (k.fp8_gemv_mx_w4_n16, (n / 16) as u32, 128u32)

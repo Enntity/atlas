@@ -36,8 +36,10 @@ pub const GEMM_ROWS: usize = 17;
 pub fn gemms() -> bool {
     std::env::var_os("ATLAS_DSV41_NO_GEMM").is_none()
 }
-/// The batch height a projection's kernel is chosen at.
-const REF_ROWS: usize = 512;
+/// The batch height a projection's kernel is chosen at (timed jointly with
+/// 2560 rows in `mx_pinned` so CUDA 13.5 picks large-M kernels without
+/// regressing mid-size prefill chunks).
+const REF_ROWS: usize = 8192;
 
 /// A batch of vectors for a projection to read: BF16, a row `stride` values
 /// after the last. One the ranks gathered is in pieces of `piece` values a
@@ -326,6 +328,9 @@ pub struct GemmWeights {
     pub wo_b_columns: [Option<MxW8a8>; PARTS],
     /// A part's rows of the shared expert's w1, w3 and w2.
     pub shared: [Option<[MxW8a8; 3]>; PARTS],
+    /// 20 contiguous 256-row slices of `shared_w2` (`[256, inter_part]`) for
+    /// L2-contiguous `[rows, 256]` prefill W2 (zero 80 MiB stride-5 conflict).
+    pub shared_w2_256: [Option<Vec<MxW8a8>>; PARTS],
     /// The mixing weights of the attention's site and the FFN's, each as
     /// three BF16 matrices that add up to it (`hc::split_fn`).
     pub hc: [DevicePtr; 2],
@@ -406,6 +411,7 @@ impl GemmWeights {
             wo_b_whole: None,
             wo_b_columns: [None; PARTS],
             shared: [None; PARTS],
+            shared_w2_256: [const { None }; PARTS],
             hc: [split(gpu, s, &w.hc_attn)?, split(gpu, s, &w.hc_ffn)?],
         };
         let inter_part = held.part_even(s.inter);
@@ -436,6 +442,17 @@ impl GemmWeights {
                 part_even(&w.moe.shared_w3, at)?,
                 operand(gpu, shared_w2, s.hidden, inter_part, stream)?,
             ]);
+            if s.hidden == 5120 {
+                let mut subs = Vec::with_capacity(20);
+                for c in 0..20 {
+                    let sub = Slice {
+                        data: shared_w2.data.offset(c * 256 * inter_part),
+                        scales: shared_w2.scales.offset(c * 256 * (inter_part / 32)),
+                    };
+                    subs.push(operand(gpu, sub, 256, inter_part, stream)?);
+                }
+                out.shared_w2_256[at] = Some(subs);
+            }
         }
         if a.wo_b_whole {
             for at in 0..PARTS {

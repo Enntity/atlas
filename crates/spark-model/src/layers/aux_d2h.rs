@@ -15,7 +15,7 @@
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// `ATLAS_QWEN4EXP_AUX_PINNED=1`.
 pub fn requested() -> bool {
@@ -28,17 +28,77 @@ pub fn requested() -> bool {
     })
 }
 
-/// Copies below this stay pageable: the stage's extra host copy would cost
-/// more than it saves.
+/// Copies below this stay pageable for single-shot non-batched helpers.
 const MIN_BYTES: usize = 64 << 10;
-/// Cap the thread-local pinned stage at 8 MiB: large enough for peak DMA
-/// throughput while avoiding multi-tens-of-ms `cuMemAllocHost` churn on
-/// 30-130 MiB Marconi aux blobs.
-const MAX_STAGE: usize = 8 << 20;
+/// Cap the thread-local pinned stage at 16 MiB: large enough to batch ~40
+/// layers of 128 KB window D2H/H2D transfers into 1-2 stream syncs instead of 52.
+const MAX_STAGE: usize = 16 << 20;
+
+struct PendingD2h {
+    dst: *mut u8,
+    stage_off: usize,
+    len: usize,
+}
 
 thread_local! {
     /// `(ptr, bytes)` of this thread's page-locked stage.
     static STAGE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    /// Write cursor inside `STAGE` for batched async H2D uploads (reset on sync).
+    static H2D_CURSOR: Cell<usize> = const { Cell::new(0) };
+    /// Write cursor inside `STAGE` for batched async D2H readbacks (reset on sync).
+    static D2H_CURSOR: Cell<usize> = const { Cell::new(0) };
+    /// Whether callers have entered an explicit batched D2H scope (`collect_aux_states_into`).
+    static D2H_BATCHING: Cell<bool> = const { Cell::new(false) };
+    /// Queued pinned-stage -> destination host copies drained on stream sync.
+    static D2H_PENDING: RefCell<Vec<PendingD2h>> = const { RefCell::new(Vec::new()) };
+}
+
+fn flush_h2d_stage(gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+    if H2D_CURSOR.with(Cell::get) > 0 {
+        gpu.synchronize(stream)?;
+        H2D_CURSOR.with(|c| c.set(0));
+    }
+    Ok(())
+}
+
+fn flush_d2h_stage(gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+    let cursor = D2H_CURSOR.with(Cell::get);
+    if cursor == 0 {
+        return Ok(());
+    }
+    let sync_res = gpu.synchronize(stream);
+    let stage_ptr = STAGE.with(Cell::get).0 as *const u8;
+    D2H_CURSOR.with(|c| c.set(0));
+    D2H_PENDING.with(|q| {
+        let mut q = q.borrow_mut();
+        if sync_res.is_ok() {
+            for item in q.drain(..) {
+                // SAFETY: `sync_res.is_ok()` guarantees every `copy_d2h_async` into
+                // `STAGE[stage_off..stage_off+len)` completed on `stream`, and callers
+                // keep `dst` allocated until `finish_d2h_batch` returns.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(stage_ptr.add(item.stage_off), item.dst, item.len);
+                }
+            }
+        } else {
+            q.clear();
+        }
+    });
+    sync_res
+}
+
+/// Enter a batched pinned D2H scope (must be paired with [`finish_d2h_batch`]).
+pub fn begin_d2h_batch(gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+    flush_h2d_stage(gpu, stream)?;
+    flush_d2h_stage(gpu, stream)?;
+    D2H_BATCHING.with(|b| b.set(true));
+    Ok(())
+}
+
+/// Synchronize and drain all queued batched pinned D2H copies.
+pub fn finish_d2h_batch(gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+    D2H_BATCHING.with(|b| b.set(false));
+    flush_d2h_stage(gpu, stream)
 }
 
 /// `src` -> `dst`, ordered after the work already on `stream`, as
@@ -61,6 +121,8 @@ pub fn copy_pinned(
 
 /// Append `bytes` from device `src` onto `dst` via the capped pinned stage,
 /// avoiding the redundant zero-fill of `Vec::resize(len + bytes, 0)`.
+/// Inside a [`begin_d2h_batch`]..[`finish_d2h_batch`] scope, queues async D2H
+/// copies into the 16 MiB ring and syncs only on wrap/finish (~52 syncs -> ~2).
 pub fn copy_pinned_append(
     gpu: &dyn GpuBackend,
     src: DevicePtr,
@@ -69,6 +131,48 @@ pub fn copy_pinned_append(
     stream: u64,
 ) -> Result<()> {
     if bytes == 0 {
+        return Ok(());
+    }
+    flush_h2d_stage(gpu, stream)?;
+    if D2H_BATCHING.with(Cell::get) {
+        if dst.capacity() < dst.len() + bytes {
+            // Reallocation would invalidate any pending raw pointer into `dst`.
+            flush_d2h_stage(gpu, stream)?;
+            dst.reserve(bytes);
+        }
+        let dst_start = dst.len();
+        // SAFETY: `dst.capacity() >= dst_start + bytes`; every byte in
+        // `[dst_start..dst_start + bytes)` is written by `flush_d2h_stage`
+        // before `finish_d2h_batch` returns to the caller.
+        unsafe {
+            dst.set_len(dst_start + bytes);
+        }
+        let dst_base = unsafe { dst.as_mut_ptr().add(dst_start) };
+        let ptr = stage(gpu, MAX_STAGE)?;
+        let cap = STAGE.with(Cell::get).1;
+        let mut off = 0usize;
+        while off < bytes {
+            let mut cursor = D2H_CURSOR.with(Cell::get);
+            let mut avail = cap.saturating_sub(cursor);
+            let rem = bytes - off;
+            if avail < rem.min(cap) && cursor > 0 {
+                flush_d2h_stage(gpu, stream)?;
+                cursor = 0;
+                avail = cap;
+            }
+            let n = rem.min(avail);
+            let staged = unsafe { std::slice::from_raw_parts_mut(ptr.add(cursor), n) };
+            gpu.copy_d2h_async(src.offset(off), staged, stream)?;
+            D2H_CURSOR.with(|c| c.set(cursor + n));
+            D2H_PENDING.with(|q| {
+                q.borrow_mut().push(PendingD2h {
+                    dst: unsafe { dst_base.add(off) },
+                    stage_off: cursor,
+                    len: n,
+                });
+            });
+            off += n;
+        }
         return Ok(());
     }
     if bytes < MIN_BYTES {
@@ -91,28 +195,47 @@ pub fn copy_pinned_append(
 }
 
 /// Unconditionally stage `>= MIN_BYTES` H2D restores through the thread-local
-/// page-locked buffer for fast Marconi aux restore.
+/// page-locked ring buffer, syncing only when the 16 MiB stage wraps instead of
+/// once per layer (~52 syncs -> ~2 syncs on DeepSeek-V4.1 32K warm replay).
 pub fn copy_h2d_pinned(
     gpu: &dyn GpuBackend,
     src: &[u8],
     dst: DevicePtr,
     stream: u64,
 ) -> Result<()> {
+    flush_d2h_stage(gpu, stream)?;
     if src.len() < MIN_BYTES {
         return gpu.copy_h2d_async(src, dst, stream);
     }
-    let chunk_cap = src.len().min(MAX_STAGE);
-    let ptr = stage(gpu, chunk_cap)?;
+    let ptr = stage(gpu, MAX_STAGE)?;
+    let cap = STAGE.with(Cell::get).1;
     let mut off = 0usize;
     while off < src.len() {
-        let n = (src.len() - off).min(chunk_cap);
-        let staged = unsafe { std::slice::from_raw_parts_mut(ptr, n) };
+        let mut cursor = H2D_CURSOR.with(Cell::get);
+        let mut avail = cap.saturating_sub(cursor);
+        let rem = src.len() - off;
+        if avail < rem.min(cap) && cursor > 0 {
+            gpu.synchronize(stream)?;
+            cursor = 0;
+            H2D_CURSOR.with(|c| c.set(0));
+            avail = cap;
+        }
+        let n = rem.min(avail);
+        // SAFETY: `[cursor .. cursor + n)` is unused in the current ring epoch
+        // and remains untouched until `flush_h2d_stage` or wrap syncs `stream`.
+        let staged = unsafe { std::slice::from_raw_parts_mut(ptr.add(cursor), n) };
         staged.copy_from_slice(&src[off..off + n]);
         gpu.copy_h2d_async_retained(staged, dst.offset(off), stream)?;
-        gpu.synchronize(stream)?;
+        H2D_CURSOR.with(|c| c.set(cursor + n));
         off += n;
     }
     Ok(())
+}
+
+/// Synchronize any pending batched H2D aux copies before reusing `STAGE` or
+/// returning from an aux restore batch.
+pub fn finish_h2d_batch(gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+    flush_h2d_stage(gpu, stream)
 }
 
 fn copy_via(
@@ -125,6 +248,7 @@ fn copy_via(
     if !pinned || dst.len() < MIN_BYTES {
         return gpu.copy_d2h_on_stream(src, dst, stream);
     }
+    flush_h2d_stage(gpu, stream)?;
     let chunk_cap = dst.len().min(MAX_STAGE);
     let ptr = stage(gpu, chunk_cap)?;
     let mut off = 0usize;

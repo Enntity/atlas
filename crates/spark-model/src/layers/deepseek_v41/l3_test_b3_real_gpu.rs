@@ -426,6 +426,7 @@ fn wave_b3_real_1214_kernel_bench() -> Result<()> {
             .arg_u32(m as u32)
             .arg_u32(top_k as u32)
             .arg_u32(experts as u32)
+            .arg_ptr(sc.live_mask)
             .launch(stream)?;
         bench(
             &format!("MoE UP   M={m} ({:2}u) 576", uniq.len()),

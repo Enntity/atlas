@@ -106,8 +106,37 @@ impl Draft {
             stream,
         )?;
 
-        // 3 DSpark stages, reading every weight ONCE across all `B` sequences.
-        self.stages[0].shared.scratch.flip_multi_meta_bank();
+        // 3 DSpark stages + head + batched Markov + confidence, CUDA-graphed
+        // pointer-independently per `(batch, rows, m_rounds)` via bank-0 `multi_meta`.
+        let m_rounds = active_markov.clamp(1, rows);
+        let sc = &self.stages[0].shared.scratch;
+        let use_graph = !super::graph::graphs_disabled()
+            && !super::super::profile::active()
+            && total_rows <= l3::L3_WIDE_L1_MAX_M;
+        let mut stage_wins = Vec::with_capacity(batch);
+        if use_graph {
+            sc.multi_meta
+                .prepare_bank0(gpu, 0..self.stages.len(), stream)?;
+            for (stage_idx, stage) in self.stages.iter().enumerate() {
+                stage_wins.clear();
+                for seq in seqs.iter() {
+                    stage_wins.push(seq.windows[stage_idx]);
+                }
+                stage.stage_draft_batch_meta(gpu, rows, &stage_wins, &pos_host, stream)?;
+            }
+            sc.beside.join_bg_if_dirty(gpu, stream)?;
+            self.batch_graphs
+                .run_with((batch, rows, m_rounds), gpu, comm, stream, |c| {
+                    self.pass_batch_body_dev(gpu, c, batch, rows, m_rounds, embeds, stream)
+                })?;
+            sc.multi_meta.mark_bank0_launched(gpu, stream)?;
+            for (seq, plan) in seqs.iter_mut().zip(plans) {
+                seq.ran(plan);
+            }
+            return Ok(());
+        }
+
+        sc.flip_multi_meta_bank();
         hc::start(
             gpu, &k.hc, &s.hc, embeds, b.streams, b.pre, total_rows, stream,
         )?;
@@ -116,7 +145,6 @@ impl Draft {
             .iter()
             .all(|st| st.can_async_hc(total_rows, None));
         let last_stage = self.stages.len().saturating_sub(1);
-        let mut stage_wins = Vec::with_capacity(batch);
         for (stage_idx, stage) in self.stages.iter().enumerate() {
             stage_wins.clear();
             for seq in seqs.iter() {
@@ -138,6 +166,67 @@ impl Draft {
         for (seq, plan) in seqs.iter_mut().zip(plans) {
             seq.ran(plan);
         }
+        self.pass_batch_tail_dev(gpu, comm, batch, rows, m_rounds, stream)
+    }
+
+    /// Graph-capturable body of [`Self::pass_batch`]: all 3 stages (reading
+    /// pre-staged bank-0 `multi_meta`) + collapse + norm + L3 head + batched
+    /// Markov + confidence with ZERO host copies or host syncs.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_batch_body_dev(
+        &self,
+        gpu: &dyn GpuBackend,
+        comm: Option<&dyn CommBackend>,
+        batch: usize,
+        rows: usize,
+        m_rounds: usize,
+        embeds: DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
+        let total_rows = batch * rows;
+        let (b, k, s) = (&self.buffers, &self.kernels, &self.shape);
+        let sc = &self.stages[0].shared.scratch;
+        hc::start(
+            gpu, &k.hc, &s.hc, embeds, b.streams, b.pre, total_rows, stream,
+        )?;
+        let can_fuse = self
+            .stages
+            .iter()
+            .all(|st| st.can_async_hc(total_rows, None));
+        let last_stage = self.stages.len().saturating_sub(1);
+        for (stage_idx, stage) in self.stages.iter().enumerate() {
+            let m_dev = sc.multi_meta_ptr(0, stage.index, 2);
+            stage.forward_drafts_batch_staged(
+                gpu,
+                rows,
+                batch,
+                m_dev,
+                b.streams,
+                b.pre,
+                can_fuse && stage_idx > 0,
+                can_fuse && stage_idx < last_stage,
+                comm,
+                stream,
+            )?;
+        }
+        sc.beside.join_bg_if_dirty(gpu, stream)?;
+        self.pass_batch_tail_dev(gpu, comm, batch, rows, m_rounds, stream)
+    }
+
+    /// Post-stage collapse, norm, L3 head, batched FP8 Markov chain, and confidence.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_batch_tail_dev(
+        &self,
+        gpu: &dyn GpuBackend,
+        comm: Option<&dyn CommBackend>,
+        batch: usize,
+        rows: usize,
+        m_rounds: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let total_rows = batch * rows;
+        let (b, k, s) = (&self.buffers, &self.kernels, &self.shape);
+        let hidden = s.hidden;
         hc::collapse(
             gpu,
             k.hc.collapse,
@@ -150,8 +239,16 @@ impl Draft {
         )?;
         self.norm(gpu, b.x, self.norm, b.normed, total_rows, stream)?;
 
-        // Fast L3/L1 head + exact batched full-vocab FP8 Markov chain across all `B` sequences.
-        let (m, bytes) = (&self.markov, self.markov.max_bytes(self.held));
+        // Fast L3/L1 head + exact batched full-vocab FP8 top-2 Markov chain across all `B` sequences.
+        let use_local = draft_ops_batch::markov_local_enabled();
+        let (m, bytes) = (
+            &self.markov,
+            if use_local {
+                self.markov.max_bytes(self.held)
+            } else {
+                self.markov.max_bytes_top2(self.held)
+            },
+        );
         let logits = |part: usize| self.part_logits(part, total_rows);
         let m_fp8 = self
             .markov_head_fp8
@@ -169,71 +266,131 @@ impl Draft {
         )?;
         self.project_head_l3(gpu, total_rows, logits, stream)?;
         let total_parts = self.held.total;
-        let winner_row = |row: usize| b.winners.offset(row * total_parts * batch * 8);
-        let none = DevicePtr::NULL;
-        let m_rounds = active_markov.clamp(1, rows);
-        for row in 0..m_rounds {
-            let (before, chosen, tok_ptr) = match row {
-                0 => (none, none, b.batch_tokens),
-                _ => (winner_row(row - 1), b.drafts, none),
-            };
-            for (i, part) in self.held.range().enumerate() {
-                let part_n = m.part_range(self.held, part).len();
-                let mine = b.found.offset(i * batch * bytes);
-                let at = self.part_vocab_offset(part) * m.rank;
-                draft_ops_batch::markov_round_fp8_batch(
+        if use_local {
+            let cand_stride = total_rows * draft_ops_batch::MARKOV_LOCAL_K * 8;
+            for part in self.held.range() {
+                draft_ops_batch::markov_topk_local(
                     gpu,
                     &self.own,
                     m,
                     self.held,
                     part,
-                    m_fp8.data.offset(at),
-                    m_fp8.scales.offset(at / 32),
                     logits(part),
-                    before,
-                    mine,
-                    chosen,
-                    tok_ptr,
-                    batch,
-                    rows,
-                    row,
-                    stream,
-                )?;
-                draft_ops_batch::markov_reduce_batch(
-                    gpu,
-                    &self.own,
-                    mine,
-                    winner_row(row).offset(part * batch * 8),
-                    batch,
-                    m.candidates_for(part_n),
+                    b.local_cands.offset(part * cand_stride),
+                    total_rows,
                     stream,
                 )?;
             }
-            let g_bytes = batch * 8;
             parts::gather(
                 gpu,
                 comm,
                 self.held,
-                winner_row(row),
+                b.local_cands,
                 b.recv,
-                g_bytes,
-                g_bytes,
+                cand_stride,
+                cand_stride,
+                stream,
+            )?;
+            draft_ops_batch::markov_chain_local(
+                gpu,
+                &self.own,
+                m,
+                b.local_cands,
+                b.batch_tokens,
+                b.drafts,
+                total_parts,
+                batch,
+                rows,
+                0,
+                stream,
+            )?;
+        } else {
+            let winner_row = |row: usize| b.winners.offset(row * total_parts * batch * 16);
+            let none = DevicePtr::NULL;
+            for row in 0..m_rounds {
+                let (before, chosen, margins, tok_ptr) = match row {
+                    0 => (none, none, none, b.batch_tokens),
+                    _ => (winner_row(row - 1), b.drafts, b.margins, none),
+                };
+                for (i, part) in self.held.range().enumerate() {
+                    let range = m.part_range(self.held, part);
+                    let part_n = range.len();
+                    let mine = b.found.offset(i * batch * bytes);
+                    let at = self.part_vocab_offset(part) * m.rank;
+                    draft_ops_batch::markov_round_fp8_batch_top2(
+                        gpu,
+                        &self.own,
+                        m,
+                        self.held,
+                        part,
+                        m_fp8.data.offset(at),
+                        m_fp8.scales.offset(at / 32),
+                        logits(part),
+                        before,
+                        mine,
+                        chosen,
+                        margins,
+                        tok_ptr,
+                        batch,
+                        rows,
+                        row,
+                        stream,
+                    )?;
+                    draft_ops_batch::markov_reduce_batch_top2(
+                        gpu,
+                        &self.own,
+                        mine,
+                        winner_row(row).offset(part * batch * 16),
+                        batch,
+                        m.candidates_for(part_n),
+                        b.normed,
+                        self.head_bf16.offset(range.start * hidden * 2),
+                        m.head.offset(range.start * m.rank * 2),
+                        m.embed,
+                        b.drafts,
+                        b.batch_tokens,
+                        rows,
+                        row,
+                        range,
+                        hidden,
+                        m.rank,
+                        m.vocab,
+                        super::super::draft_ops::markov_rescore_k(),
+                        stream,
+                    )?;
+                }
+                let g_bytes = batch * 16;
+                parts::gather(
+                    gpu,
+                    comm,
+                    self.held,
+                    winner_row(row),
+                    b.recv,
+                    g_bytes,
+                    g_bytes,
+                    stream,
+                )?;
+            }
+            draft_ops_batch::markov_close_batch_top2(
+                gpu,
+                &self.own,
+                winner_row(m_rounds - 1),
+                b.drafts,
+                b.margins,
+                total_parts,
+                batch,
+                rows,
+                m_rounds - 1,
                 stream,
             )?;
         }
-        draft_ops_batch::markov_close_batch(
-            gpu,
-            &self.own,
-            winner_row(m_rounds - 1),
-            b.drafts,
-            total_parts,
-            batch,
-            rows,
-            m_rounds - 1,
-            stream,
-        )?;
         if let Some(conf_w) = self.conf_w {
-            draft_ops_batch::draft_confidence_batch(
+            let (m_ptr, m_gain) = if use_local {
+                (DevicePtr::NULL, 0.0)
+            } else {
+                (b.margins, super::super::draft_head::margin_gain())
+            };
+            draft_ops_batch::draft_confidence_batch_margin(
                 gpu,
                 &self.own,
                 b.x,
@@ -248,6 +405,8 @@ impl Draft {
                 hidden,
                 m.rank,
                 m.vocab,
+                m_ptr,
+                m_gain,
                 stream,
             )?;
         }
@@ -330,7 +489,7 @@ impl Draft {
             None
         };
 
-        let batch_rows = if num_drafts >= MAX_BATCH_WIDE_ROWS && batch <= 4 {
+        let batch_rows = if num_drafts > self.rows && batch <= 2 {
             MAX_BATCH_WIDE_ROWS
         } else {
             self.rows
@@ -365,6 +524,22 @@ impl Draft {
         let most = active_markov;
         let mut results = Vec::with_capacity(batch);
         let mut confs_out = Vec::with_capacity(batch);
+        // When `out_conf.is_some()` and `DeadRows` (default ON) or `DCUT_ADAPTIVE`
+        // handles multi-seq pruning, pass ALL `active_markov` drafts with their
+        // calibrated per-position log-probabilities up to `mtp_dcut` so DeadRows
+        // masks dead rows in routed MoE without graph churn or double-pruning!
+        static DEAD_ROWS_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dead_rows_on = *DEAD_ROWS_ON.get_or_init(|| {
+            std::env::var("ATLAS_DSV41_DEAD_ROWS_TAU")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .map_or(true, |t| t > 0.0)
+                || std::env::var("ATLAS_MTP_DCUT_ADAPTIVE").as_deref() == Ok("1")
+        });
+        // DeadRows disables itself at C<=2 (`dead_rows_tau(<= 2) -> None`), so
+        // only defer batch pruning to `mtp_dcut` when `batch >= 3`; C=2 runs
+        // `gate_choice` directly here and stays inside `M <= 16` fast L3 MoE.
+        let dcut_handles_batch = out_conf.is_some() && dead_rows_on && batch >= 3;
         for i in 0..batch {
             let base = i * batch_rows;
             let mut d: Vec<u32> = all_drafts[base..base + active_markov]
@@ -373,14 +548,20 @@ impl Draft {
                 .take_while(|&t| self.holds(t))
                 .collect();
             let c: Vec<f32> = all_conf[base..base + d.len()].to_vec();
-            let keep = gate_choice(&c, most, batch);
+            let keep = if dcut_handles_batch {
+                d.len().min(most)
+            } else {
+                gate_choice(&c, most, batch)
+            };
             d.truncate(keep);
-            // Convert DSpark confidence logits into log-probabilities (<= 0.0)
-            // so `mtp_dcut` ranks true survival log-probs and positive logits
-            // never collide with `COPY_CONF = 1.0` / `COPY_REPLY_CONF = 2.0`.
+            // Convert calibrated DSpark confidence logits into log-probabilities
+            // (<= 0.0) so `mtp_dcut` / `DeadRows` rank true conditional survival
+            // probabilities and positive logits never collide with `COPY_CONF`.
             let lp: Vec<f32> = c[..keep]
                 .iter()
-                .map(|&z| {
+                .enumerate()
+                .map(|(j, &raw_z)| {
+                    let z = super::super::draft_head::calibrate_conf_logit(j, raw_z);
                     if z >= 0.0 {
                         -(-z).exp().ln_1p()
                     } else {

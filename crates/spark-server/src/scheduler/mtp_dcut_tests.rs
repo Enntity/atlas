@@ -166,15 +166,17 @@ fn canonical_assignment_preserves_the_selected_row_total() {
 
 #[test]
 fn ratio_snaps_to_a_bucket() {
-    // Pure snapping arithmetic, no env: 0.6 is closest to 0.5.
+    // Pure snapping arithmetic, no env: BUCKETS = [0.25, 0.50, 0.65, 0.75, 0.85, 0.90, 1.0].
     let nearest = |raw: f32| {
         *BUCKETS
             .iter()
             .min_by(|a, b| (*a - raw).abs().partial_cmp(&(*b - raw).abs()).unwrap())
             .unwrap()
     };
-    assert_eq!(nearest(0.6), 0.5);
-    assert_eq!(nearest(0.9), 1.0);
+    assert_eq!(nearest(0.6), 0.65);
+    assert_eq!(nearest(0.55), 0.50);
+    assert_eq!(nearest(0.9), 0.90);
+    assert_eq!(nearest(0.96), 1.0);
     assert_eq!(nearest(0.1), 0.25);
 }
 
@@ -320,4 +322,94 @@ fn a_decode_row_is_planned_at_one_row() {
     assert!(!canonical);
     assert_eq!((order, ks), (vec![0, 1], vec![4, 1]));
     assert_eq!(chunk_ranges(&[4, 2, 1]), vec![(0, 3)], "one chunk");
+}
+
+#[test]
+fn select_adaptive_drops_dead_rows_and_buckets_wide_totals() {
+    let cfg = AdaptiveConfig {
+        tau: 0.20,
+        base_ms: 18.0,
+        moe_ms: 0.34,
+        wide_cliff: 3.5,
+        bucket: 4,
+    };
+    // 8 sequences: 4 hot (~0.92/step), 4 uncertain (~0.50 -> 0.25 -> 0.125 dead).
+    let hot = [0.92f32.ln(); 5];
+    let cold = [0.50f32.ln(); 5];
+    let confs: Vec<&[f32]> = vec![&hot, &hot, &hot, &hot, &cold, &cold, &cold, &cold];
+    let caps = [5usize; 8];
+    let ret = select_adaptive(&confs, &caps, VERIFY_ROW_BUDGET, cfg);
+    let total_rows: usize = ret.iter().map(|r| r + 1).sum();
+    // Hot sequences must get deeper verification than uncertain ones.
+    assert!(ret[0] >= 4 && ret[3] >= 4, "hot seqs kept deep: {ret:?}");
+    assert!(ret[4] <= 2 && ret[7] <= 2, "cold seqs pruned: {ret:?}");
+    // Above M=16, total verify rows must snap strictly to bucket multiples (4).
+    assert!(
+        total_rows <= 16 || total_rows.is_multiple_of(4),
+        "total_rows={total_rows} must be bucket-aligned ({ret:?})"
+    );
+    // C=2 snaps to even buckets (<= 16), avoiding ragged odd shapes.
+    let c2_ret = select_adaptive(&[&hot, &cold], &[5, 5], VERIFY_ROW_BUDGET, cfg);
+    let c2_rows: usize = c2_ret.iter().map(|r| r + 1).sum();
+    assert!(c2_rows.is_multiple_of(2), "C=2 rows={c2_rows} must be even ({c2_ret:?})");
+    // All-dead batch drops to mandatory depth-1 only (M=16).
+    let dead = [0.15f32.ln(); 5];
+    let dead_confs: Vec<&[f32]> = vec![&dead; 8];
+    let dead_ret = select_adaptive(&dead_confs, &caps, VERIFY_ROW_BUDGET, cfg);
+    assert_eq!(dead_ret, vec![1; 8]);
+}
+
+#[test]
+fn select_dead_rows_keeps_live_and_buckets_up_with_padding() {
+    // 8 seqs: 3 hot (all 5 survive >= 0.65), 5 cold (only draft 0 live -> 1).
+    // Live rows = 3*6 + 5*2 = 28 -> bucket-up r_target = 28 (4-aligned above 16).
+    let hot = [0.95f32.ln(); 5];
+    let cold = [0.15f32.ln(); 5];
+    let confs: Vec<&[f32]> = vec![&hot, &hot, &hot, &cold, &cold, &cold, &cold, &cold];
+    let caps = [5usize; 8];
+    let (ks_drafts, live) = select_dead_rows_with(&confs, &caps, 0.20, true, 0.62);
+    assert_eq!(live, vec![5, 5, 5, 1, 1, 1, 1, 1]);
+    let r_total: usize = ks_drafts.iter().map(|d| d + 1).sum();
+    assert_eq!(r_total, 28, "28 live rows must stay at 4-aligned bucket 28");
+    for i in 0..8 {
+        assert!(live[i] <= ks_drafts[i] && ks_drafts[i] <= caps[i]);
+    }
+    // 26 live rows snaps to 28 (not 32!).
+    let mid2 = [0.95f32.ln(), 0.95f32.ln(), 0.95f32.ln(), 0.10f32.ln(), 0.10f32.ln()];
+    let confs26: Vec<&[f32]> = vec![&hot, &hot, &mid2, &cold, &cold, &cold, &cold, &cold];
+    let (ks26, live26) = select_dead_rows_with(&confs26, &caps, 0.20, false, 0.62);
+    assert_eq!(live26.iter().map(|d| d + 1).sum::<usize>(), 26);
+    assert_eq!(ks26.iter().map(|d| d + 1).sum::<usize>(), 28);
+    // C=4 tau mode holds 17 live rows down to 16 when the 17th row has surv < 0.55.
+    let c4_hi = [0.95f32.ln(); 5];
+    let c4_edge = [0.95f32.ln(), 0.95f32.ln(), 0.95f32.ln(), 0.50f32.ln(), 0.10f32.ln()];
+    let c4_lo = [0.95f32.ln(), 0.10f32.ln(), 0.10f32.ln(), 0.10f32.ln(), 0.10f32.ln()];
+    // Unclamped live: 5 + 4 + 1 + 1 = 11 drafts -> 15 rows; try 5 + 5 + 3 + 0 ->
+    // 5 + 4 + 3 + 1 = 13 drafts -> 17 rows, with 17th row surv = 0.95^3 * 0.50 = 0.429 < 0.55.
+    let c4_mid3 = [0.95f32.ln(), 0.95f32.ln(), 0.95f32.ln(), 0.10f32.ln(), 0.10f32.ln()];
+    let (ks4, live4) =
+        select_dead_rows_with(&[&c4_hi, &c4_edge, &c4_mid3, &c4_lo], &[5; 4], 0.32, false, 0.465);
+    assert_eq!(live4.iter().map(|d| d + 1).sum::<usize>(), 16);
+    assert_eq!(ks4.iter().map(|d| d + 1).sum::<usize>(), 16);
+    // C=2 with 1 hot (7 live) + 1 cold (1 live) -> live_total = 10 -> buckets to 12 (not 16!).
+    let hot7 = [0.95f32.ln(); 7];
+    let cold7 = [0.10f32.ln(); 7];
+    let (ks2, live2) = select_dead_rows_with(&[&hot7, &cold7], &[7, 7], 0.15, true, 0.62);
+    assert_eq!(live2, vec![7, 1]);
+    let r2: usize = ks2.iter().map(|d| d + 1).sum();
+    assert_eq!(r2, 12, "10 live rows at C=2 must snap to 12, avoiding M=16");
+    // C=2 with 2 cold streams -> live_total = 4 -> snaps to 8 (avoids M=9..16 half-tile cliff!).
+    let (ks2c, live2c) = select_dead_rows_with(&[&cold7, &cold7], &[7, 7], 0.15, true, 0.62);
+    assert_eq!(live2c, vec![1, 1]);
+    let r2c: usize = ks2c.iter().map(|d| d + 1).sum();
+    assert_eq!(r2c, 8, "4 live rows at C=2 must snap to 8");
+    // C=8 marginal throughput prunes mediocre 0.25-survival tails while keeping high-survival drafts.
+    let med = [0.75f32.ln(), 0.50f32.ln(), 0.60f32.ln(), 0.60f32.ln(), 0.60f32.ln()];
+    let med_confs: Vec<&[f32]> = vec![&med; 8];
+    let (_, live_med) = select_dead_rows_with(&med_confs, &caps, 0.15, true, 0.62);
+    let live_med_rows: usize = live_med.iter().map(|d| d + 1).sum();
+    assert!(
+        live_med_rows <= 24,
+        "marginal optimizer must prune low-survival C=8 tails, got live_rows={live_med_rows} ({live_med:?})"
+    );
 }

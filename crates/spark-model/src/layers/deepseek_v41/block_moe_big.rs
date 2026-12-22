@@ -343,18 +343,18 @@ impl Block {
         let last_part = held.first + held.count - 1;
 
         let began = profile::begin(gpu, stream)?;
-        let use_fused = held.count == 1 && s.hidden == 5120 && w.shared_w2[held.first].is_some();
-        let sub_ends = use_fused
-            && use_rs
+        let use_direct = std::env::var_os("ATLAS_DSV41_W2_FP32").is_none()
+            && held.count == 1
+            && s.hidden == 5120
             && part_n == 1280
-            && own.is_some_and(|o| {
-                o.count == o.each
-                    && comm.is_some_and(|c| c.supports_reduce_scatter_async(o.each * 256 * 2))
-            });
-        let last_send = if sub_ends { 7 } else { PARTS - 1 };
-        let send_rs = |slot: usize, buf: DevicePtr, qbytes: usize, st_bytes: usize| -> Result<()> {
+            && w.shared_w2[held.first].is_some();
+        let use_sub20 = use_direct
+            && std::env::var("ATLAS_DSV41_W2_SUB20").as_deref() == Ok("1")
+            && gemm.shared_w2_256[held.first].is_some();
+        let sub_bytes_256 = rows * 256 * 2;
+        let send_rs = |slot: usize, buf: DevicePtr, qbytes: usize, st_bytes: usize, rs: bool| -> Result<()> {
             sc.beside.send(gpu, slot, stream, |s| {
-                if use_rs {
+                if rs {
                     let ok = comm.expect("comm").reduce_scatter_async(
                         buf.0,
                         qbytes as i64,
@@ -371,28 +371,30 @@ impl Block {
                 }
             })
         };
-        let repack = |is_tail: bool, dst: DevicePtr| -> Result<()> {
-            let o = own.expect("sub_ends implies own");
-            prefill.repack_stripe_owned(
-                gpu,
-                sc.shared_out,
-                dst,
-                rows,
-                o.first,
-                o.count,
-                is_tail,
-                stream,
-            )
+        let (pin_ptr, pin_bytes) = if use_sub20 {
+            (sc.shared_out, sub_bytes_256)
+        } else if !use_direct {
+            (prefill.band_ptr(), prefill.band_pin_bytes(rows))
+        } else {
+            (DevicePtr::NULL, 0)
         };
-        gpu.set_l2_persist_window(stream, prefill.band_ptr(), prefill.band_pin_bytes(rows))?;
+        if pin_bytes > 0 {
+            gpu.set_l2_persist_window(stream, pin_ptr, pin_bytes)?;
+        }
         let w2_res = (|| -> Result<()> {
-            if use_fused {
+            if use_direct && !use_sub20 {
+                // Direct L2-banded BF16 W2 straight into `y_stripe` (`[rows, 1280]`):
+                // `rows <= 8192` runs `NT=5` (1 launch/stripe, 4 launches/layer);
+                // `rows > 8192` runs 2x 16.5K bands x `NT=2,2,1` (`16.1 MiB` L2-hot),
+                // eliminating `scatter_sub256_ef` and halving `act_codes` DRAM reads,
+                // followed by 4 clean overlapped ReduceScatter collectives.
                 let part = held.first;
                 let slab = slab(part)?;
                 let sh_w2 = w.shared_w2[part].context("held shared_w2")?;
                 let sh_codes = inner(part).offset(sent.shared);
                 let sh_scales = sh_codes.offset(rows * part_rows);
-                let run_sub = |col_base, nt_cnt, pn, slot, y| {
+                for stripe in 0..PARTS {
+                    let y_stripe = sc.moe_out.offset(stripe * stripe_bytes);
                     prefill.w2_sub_stripe_fused(
                         gpu,
                         &slab,
@@ -401,40 +403,56 @@ impl Block {
                         sh_codes,
                         sh_scales,
                         sh_w2,
-                        y,
+                        y_stripe,
                         rows,
                         s.top_k,
-                        col_base,
-                        nt_cnt,
-                        pn,
-                        slot,
+                        stripe * part_n,
+                        part_n / 256,
+                        part_n,
+                        stripe,
                         stream,
-                    )
-                };
-                for stripe in 0..PARTS {
-                    if sub_ends && (stripe == 0 || stripe + 1 == PARTS) {
-                        let o = own.expect("sub_ends implies own");
-                        let is_tail = stripe + 1 == PARTS;
-                        if is_tail {
-                            // Stripe 0 RS finished ~14 ms ago; repack out of `sc.shared_out`
-                            // so Stripe 3 reuses `sc.shared_out` with zero extra VRAM.
-                            sc.beside.brought(gpu, 2, stream)?;
-                            repack(false, sc.moe_out.offset(o.first * part_n * 2))?;
-                        }
-                        for (col_base, nt_cnt, pn, off_bytes, slot) in
-                            super::moe_prefill::PrefillMoe::sub_stripe_specs(rows, is_tail)
-                        {
-                            let y = sc.shared_out.offset(off_bytes);
-                            run_sub(col_base, nt_cnt, pn, slot, y)?;
-                            send_rs(slot, y, o.each * pn * 2, rows * pn * 2)?;
-                        }
-                        continue;
-                    }
-                    let slot = if sub_ends { stripe + 2 } else { stripe };
-                    let y = sc.moe_out.offset(stripe * stripe_bytes);
-                    run_sub(stripe * part_n, part_n / 256, part_n, slot, y)?;
+                    )?;
                     if can_overlap {
-                        send_rs(slot, y, slice_bytes, stripe_bytes)?;
+                        send_rs(stripe, y_stripe, slice_bytes, stripe_bytes, use_rs)?;
+                    }
+                }
+                return Ok(());
+            }
+            if use_sub20 {
+                let part = held.first;
+                let slab = slab(part)?;
+                let sh_w2_256 = gemm.shared_w2_256[part]
+                    .as_ref()
+                    .context("held shared_w2_256")?;
+                let sh_codes = inner(part).offset(sent.shared);
+                let sh_scales = sh_codes.offset(rows * part_rows);
+                let sh_act = sc
+                    .gemm
+                    .coded(gpu, sh_codes, sh_scales, rows, part_rows, stream)?;
+                // Single L2-pinned `[rows, 256]` BF16 staging buffer (`<= 16 MiB`)
+                // reused across all 20 sub-stripes, scattered with `evict_first`
+                // into the 4 `[rows, 1280]` output stripes -> only 4 collectives/layer.
+                let y256 = sc.shared_out;
+                for stripe in 0..PARTS {
+                    let y_stripe = sc.moe_out.offset(stripe * stripe_bytes);
+                    for j in 0..5 {
+                        let c = stripe * 5 + j;
+                        sh_w2_256[c].gemm(sh_act, y256, rows, stream)?;
+                        prefill.w2_sub256_direct(
+                            gpu,
+                            &slab,
+                            inner(part),
+                            inner(part).offset(sent.scales),
+                            y256,
+                            rows,
+                            s.top_k,
+                            c * 256,
+                            stream,
+                        )?;
+                        prefill.scatter_sub256_ef(gpu, y256, y_stripe, rows, j, stream)?;
+                    }
+                    if can_overlap {
+                        send_rs(stripe, y_stripe, slice_bytes, stripe_bytes, use_rs)?;
                     }
                 }
                 return Ok(());
@@ -469,29 +487,22 @@ impl Block {
                         stream,
                     )?;
                     if can_overlap && part == last_part {
-                        send_rs(stripe, y, slice_bytes, stripe_bytes)?;
+                        send_rs(stripe, y, slice_bytes, stripe_bytes, use_rs)?;
                     }
                 }
             }
             Ok(())
         })();
-        let _ = gpu.set_l2_persist_window(stream, spark_runtime::gpu::DevicePtr::NULL, 0);
+        if pin_bytes > 0 {
+            let _ = gpu.set_l2_persist_window(stream, spark_runtime::gpu::DevicePtr::NULL, 0);
+        }
         w2_res?;
         profile::end(gpu, stream, "experts out", began)?;
 
-        // 3. Wait for the overlapped per-stripe collectives to finish.
+        // 3. Wait for overlapped per-stripe collectives.
         if can_overlap {
             return profile::stage(gpu, stream, "allreduce", || {
-                sc.beside.brought(gpu, last_send, stream)?;
-                if sub_ends {
-                    let o = own.expect("sub_ends implies own");
-                    repack(
-                        true,
-                        sc.moe_out
-                            .offset((PARTS - 1) * stripe_bytes + o.first * part_n * 2),
-                    )?;
-                }
-                Ok(())
+                sc.beside.brought(gpu, PARTS - 1, stream)
             });
         }
         Ok(())

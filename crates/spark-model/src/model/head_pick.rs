@@ -104,9 +104,9 @@ impl Hold {
         }
     }
 
-    /// A picked step's logits were read: tolerate a single isolated read (such
-    /// as a one-shot `</think>` mask on a greedy request), and back off
-    /// exponentially when reads repeat (sampled requests).
+    /// A picked step's logits were read: tolerate isolated reads (such as
+    /// one-shot `</think>` masks or a single sampled stream in a multi-seq
+    /// greedy batch), and back off exponentially when reads repeat.
     fn was_read(&mut self) {
         if !self.warned {
             self.warned = true;
@@ -134,11 +134,15 @@ pub struct HeadPicks {
     on: AtomicBool,
     hold: Mutex<Hold>,
     /// The last pick: its step, its rows, the hidden rows it read, and
-    /// whether its rows of the logits may still be marked.
+    /// per-row bitmask of rows still marked (`0..64` in `marked_mask`, `>=64`
+    /// in `marked_hi`). `last_read_step` deduplicates `Hold::was_read` calls
+    /// within the same step when rows are materialized individually.
     step: AtomicU32,
     rows: AtomicUsize,
     normed: AtomicU64,
-    marked: AtomicBool,
+    marked_mask: AtomicU64,
+    marked_hi: AtomicBool,
+    last_read_step: AtomicU32,
 }
 
 impl HeadPicks {
@@ -150,7 +154,34 @@ impl HeadPicks {
             step: AtomicU32::new(0),
             rows: AtomicUsize::new(0),
             normed: AtomicU64::new(0),
-            marked: AtomicBool::new(false),
+            marked_mask: AtomicU64::new(0),
+            marked_hi: AtomicBool::new(false),
+            last_read_step: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn row_marked(&self, row: usize) -> bool {
+        if row < 64 {
+            (self.marked_mask.load(Relaxed) & (1u64 << row)) != 0
+        } else {
+            self.marked_hi.load(Relaxed)
+        }
+    }
+
+    #[inline]
+    fn clear_rows(&self, start: usize, end: usize) {
+        let lo_end = end.min(64);
+        if start < lo_end {
+            let bits = if lo_end - start >= 64 {
+                u64::MAX
+            } else {
+                ((1u64 << (lo_end - start)) - 1) << start
+            };
+            self.marked_mask.fetch_and(!bits, Relaxed);
+        }
+        if end > 64 {
+            self.marked_hi.store(false, Relaxed);
         }
     }
 }
@@ -194,7 +225,13 @@ impl TransformerModel {
         picks.step.store(step, Relaxed);
         picks.rows.store(rows, Relaxed);
         picks.normed.store(normed.0, Relaxed);
-        picks.marked.store(true, Relaxed);
+        let mask = if rows >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << rows) - 1
+        };
+        picks.marked_mask.store(mask, Relaxed);
+        picks.marked_hi.store(rows > 64, Relaxed);
         picks.hold.lock().picked_a_step();
         Ok(Some(picked))
     }
@@ -246,15 +283,12 @@ impl TransformerModel {
         let Some(picks) = self.head_pick.as_ref() else {
             return Ok(None);
         };
-        if !picks.marked.load(Relaxed) {
-            return Ok(None);
-        }
         let row_bytes = self.config.vocab_size * 2;
         let Some(offset) = logits_ptr.0.checked_sub(self.buffers.logits().0) else {
             return Ok(None);
         };
         let row = offset as usize / row_bytes;
-        if row >= picks.rows.load(Relaxed) {
+        if row >= picks.rows.load(Relaxed) || !picks.row_marked(row) {
             return Ok(None);
         }
         let mut bytes = [0u8; Mark::BYTES];
@@ -263,7 +297,7 @@ impl TransformerModel {
         let token = Mark::read(&bytes, picks.step.load(Relaxed));
         if token.is_none() {
             // A head has run over the row since.
-            picks.marked.store(false, Relaxed);
+            picks.clear_rows(row, row + 1);
         }
         Ok(token.map(|token| (row, token)))
     }
@@ -297,37 +331,86 @@ impl TransformerModel {
                 .collect();
             return Ok(Some(picked));
         }
-        self.head_whole_for_read(logits_ptr)?;
+        self.head_whole_for_read(logits_ptr, n * self.config.vocab_size * 2)?;
         Ok(None)
     }
 
-    /// Before the bytes at `logits_ptr` are read: if they lie in a row the
-    /// last pick marked, the head on that step's rows, here, so that they
-    /// are logits; and no picks for a while.
-    pub(in crate::model) fn head_whole_for_read(&self, logits_ptr: DevicePtr) -> Result<()> {
-        if self.head_marked_row(logits_ptr)?.is_none() {
+    /// Before `read_bytes` at `logits_ptr` are read: if they overlap rows the
+    /// last pick marked, materialize ONLY the requested `[row0..row1)` rows on
+    /// this rank (instead of the whole batch) and clear only their mark bits.
+    pub(in crate::model) fn head_whole_for_read(
+        &self,
+        logits_ptr: DevicePtr,
+        read_bytes: usize,
+    ) -> Result<()> {
+        let Some(picks) = self.head_pick.as_ref() else {
+            return Ok(());
+        };
+        let total_rows = picks.rows.load(Relaxed);
+        if total_rows == 0 || read_bytes == 0 {
             return Ok(());
         }
-        let picks = self.head_pick.as_ref().expect("a marked row");
-        let (rows, vocab) = (picks.rows.load(Relaxed), self.config.vocab_size);
+        let vocab = self.config.vocab_size;
+        let row_bytes = vocab * 2;
+        let Some(offset) = logits_ptr.0.checked_sub(self.buffers.logits().0) else {
+            return Ok(());
+        };
+        let row0 = offset as usize / row_bytes;
+        if row0 >= total_rows {
+            return Ok(());
+        }
+        let end_off = (offset as usize).saturating_add(read_bytes);
+        let row1 = end_off.div_ceil(row_bytes).min(total_rows);
+        // Find the minimal marked sub-range `[first_m..last_m)` inside `[row0..row1)`.
+        let mut first_m = None;
+        let mut last_m = 0usize;
+        for r in row0..row1 {
+            if picks.row_marked(r) {
+                if first_m.is_none() {
+                    first_m = Some(r);
+                }
+                last_m = r + 1;
+            }
+        }
+        let Some(first_m) = first_m else {
+            return Ok(());
+        };
+        // Verify on-device mark of the first candidate row in case another path overwrote logits.
+        let mut bytes = [0u8; Mark::BYTES];
+        self.gpu
+            .copy_d2h(self.buffers.logits().offset(first_m * row_bytes), &mut bytes)?;
+        let step = picks.step.load(Relaxed);
+        if Mark::read(&bytes, step).is_none() {
+            picks.clear_rows(0, total_rows);
+            return Ok(());
+        }
+        let run_rows = last_m - first_m;
+        let hidden = self.config.hidden_size;
         self.head_project(
             HeadArith::Gemv,
-            DevicePtr(picks.normed.load(Relaxed)),
+            DevicePtr(picks.normed.load(Relaxed)).offset(first_m * hidden * 2),
             0,
             vocab,
-            rows,
-            self.buffers.logits(),
+            run_rows,
+            self.buffers.logits().offset(first_m * row_bytes),
             vocab,
             self.gpu.default_stream(),
         )?;
-        picks.marked.store(false, Relaxed);
-        let mut hold = picks.hold.lock();
-        hold.was_read();
-        tracing::debug!(
-            rows,
-            hold = hold.left,
-            "deepseek_v41: a picked step's logits were read; the head in shares for a while"
-        );
+        picks.clear_rows(first_m, last_m);
+        // Only trigger HeadPick hold-off when a substantial share of the batch
+        // reads logits (e.g. sampled requests), and at most once per step so a
+        // single isolated row read in a C=4/C=8 batch never disables HeadPick.
+        let substantial = total_rows <= 4 || run_rows * 2 >= total_rows;
+        if substantial && picks.last_read_step.swap(step, Relaxed) != step {
+            let mut hold = picks.hold.lock();
+            hold.was_read();
+            tracing::debug!(
+                run_rows,
+                total_rows,
+                hold = hold.left,
+                "deepseek_v41: a picked step's logits were read; the head in shares for a while"
+            );
+        }
         Ok(())
     }
 

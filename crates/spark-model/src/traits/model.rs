@@ -1033,6 +1033,22 @@ pub trait Model: Send + Sync {
         bail!("decode_verify_batched: unsupported by this model")
     }
 
+    /// Like [`Self::decode_verify_batched`], plus a 64-bit `live_mask` where bit
+    /// `r == 0` marks a DeadRow whose routed MoE work may be skipped (while
+    /// keeping `Σ ks` aligned to a fixed CUDA-graph bucket; caller must never
+    /// accept a dead row). Default ignores `live_mask`.
+    fn decode_verify_batched_masked(
+        &self,
+        tokens: &[u32],
+        ks: &[usize],
+        live_mask: u64,
+        seqs: &mut [&mut SequenceState],
+        stream: u64,
+    ) -> Result<Vec<u32>> {
+        let _ = live_mask;
+        self.decode_verify_batched(tokens, ks, seqs, stream)
+    }
+
     /// Whether [`Self::decode_verify_glm_long_owner_rows`] can verify `owners`
     /// long-context sequences of `rows` rows each in one target traversal:
     /// K3 on the repaired MTP lane, a 2..=8 row block on the GLM DFlash lane.

@@ -18,7 +18,7 @@ use spark_runtime::kernel_args::KernelLaunch;
 
 use super::block::Block;
 use super::hc;
-use super::l3::L3_DECODE_MAX_M;
+use super::l3::{L3_DECODE_MAX_M, L3_WIDE_L1_MAX_M};
 use super::parts;
 
 /// Byte offset inside `sc.l3.ks_counters` (1024 B) reserved for `hc_mix_fused`.
@@ -38,11 +38,11 @@ fn l2pf_cfg() -> L2pfCfg {
     static CFG: OnceLock<L2pfCfg> = OnceLock::new();
     *CFG.get_or_init(|| {
         let def = L2pfCfg {
-            qk_gather: 440,
+            qk_gather: 1024,
             sparse_attn: 0,
-            attn_ar: 320,
-            ffn_ar: 420,
-            ns_chunk: 41,
+            attn_ar: 1024,
+            ffn_ar: 1024,
+            ns_chunk: 28,
         };
         let raw = std::env::var("ATLAS_DSV41_L2PF").ok();
         match raw.as_deref().map(str::trim) {
@@ -176,7 +176,7 @@ impl Block {
         stream: u64,
     ) -> Result<()> {
         let cfg = l2pf_cfg();
-        if rows <= L3_DECODE_MAX_M && cfg.sparse_attn > 0 && !self.attn_l2pf[2].0.is_null() {
+        if rows <= L3_WIDE_L1_MAX_M && cfg.sparse_attn > 0 && !self.attn_l2pf[2].0.is_null() {
             let ranges = if rows == 1 {
                 [
                     self.attn_l2pf[1],
@@ -280,7 +280,7 @@ impl Block {
             parts::all_reduce_bf16(comm, held, sc.attn_out, rows * s.hidden * 2, bs)
         })?;
         let cfg = l2pf_cfg();
-        if rows <= L3_DECODE_MAX_M
+        if rows <= L3_WIDE_L1_MAX_M
             && cfg.attn_ar > 0
             && let Some((finished, arrived)) = comm.and_then(|c| c.collective_progress_ptrs())
         {
@@ -364,7 +364,7 @@ impl Block {
             parts::all_reduce_bf16(comm, held, sc.moe_out, rows * s.hidden * 2, bs)
         })?;
         let cfg = l2pf_cfg();
-        if rows <= L3_DECODE_MAX_M
+        if rows <= L3_WIDE_L1_MAX_M
             && cfg.ffn_ar > 0
             && let Some((finished, arrived)) = comm.and_then(|c| c.collective_progress_ptrs())
         {

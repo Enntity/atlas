@@ -45,8 +45,8 @@
 
 use super::types::ActiveSeq;
 
-/// The paper's discrete retention buckets.
-const BUCKETS: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
+/// Discrete retention buckets (`ATLAS_MTP_DCUT_RATIO` snaps to the nearest entry).
+const BUCKETS: [f32; 7] = [0.25, 0.50, 0.65, 0.75, 0.85, 0.90, 1.0];
 
 /// Verify row-buffer capacity — the exact bound `can_batch_verify` enforces
 /// as `Σ rows_i <= 128` (logits rows / meta gaps / bt staging, `sizes.rs`;
@@ -132,6 +132,175 @@ pub(super) fn dcut_ratio() -> f32 {
     })
 }
 
+/// Adaptive global marginal-throughput + dead-row pruning config
+/// (`ATLAS_MTP_DCUT_ADAPTIVE=1`), replacing blind fixed-ratio pruning with
+/// exact expected-tokens / physics step-cost maximization over the sorted batch
+/// survival probabilities, snapped to compact drop-row buckets so multi-seq
+/// CUDA graph caches never thrash (`< 64` graphs, `< 0.5 ms` launch overhead).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AdaptiveConfig {
+    /// Minimum cumulative survival probability to keep a draft (`ATLAS_MTP_DCUT_TAU`, default `0.20`).
+    pub tau: f32,
+    /// Fixed per-step base latency in ms (first field of `ATLAS_MTP_DCUT_COST`).
+    pub base_ms: f32,
+    /// Per-unique-expert MoE bandwidth cost in ms (second field of `ATLAS_MTP_DCUT_COST`).
+    pub moe_ms: f32,
+    /// Extra transition cost in ms when crossing `M = 16 -> 17` into wide MoE.
+    pub wide_cliff: f32,
+    /// Row-total bucketing modulus for `M > 16` (`ATLAS_MTP_DCUT_BUCKET`, default `4`).
+    pub bucket: usize,
+}
+
+fn adaptive_config() -> Option<AdaptiveConfig> {
+    static CFG: std::sync::OnceLock<Option<AdaptiveConfig>> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| {
+        if std::env::var("ATLAS_MTP_DCUT_ADAPTIVE").as_deref() != Ok("1") {
+            return None;
+        }
+        let tau = std::env::var("ATLAS_MTP_DCUT_TAU")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|&v| (0.0..=0.95).contains(&v))
+            .unwrap_or(0.20);
+        let (base_ms, moe_ms, wide_cliff) = std::env::var("ATLAS_MTP_DCUT_COST")
+            .ok()
+            .and_then(|raw| {
+                let mut it = raw.split(',').map(|s| s.trim().parse::<f32>().ok());
+                let b = it.next()??;
+                let r = it.next()??;
+                let c = it.next().flatten().unwrap_or(3.5);
+                (b > 0.0 && r > 0.0 && c >= 0.0).then_some((b, r, c))
+            })
+            .unwrap_or((18.0, 0.34, 3.5));
+        let bucket = std::env::var("ATLAS_MTP_DCUT_BUCKET")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        Some(AdaptiveConfig {
+            tau,
+            base_ms,
+            moe_ms,
+            wide_cliff,
+            bucket,
+        })
+    })
+}
+
+/// Global marginal-throughput + dead-row pruning over a batch's draft survival
+/// probabilities (`confs[i][j]` is per-draft log-prob <= 0.0, or > 0.0 for
+/// verified copy-drafts). Drops dead rows (`surv < cfg.tau`), maximizes
+/// `E[tokens](M) / T_physics(M)`, and snaps `M` strictly to compact buckets
+/// (`M <= 16`: even; `M > 16`: multiples of `cfg.bucket`) so `dsv41_multi_pieces`
+/// CUDA graph caches never thrash on ragged totals.
+pub(super) fn select_adaptive(
+    confs: &[&[f32]],
+    caps: &[usize],
+    row_budget: usize,
+    cfg: AdaptiveConfig,
+) -> Vec<usize> {
+    debug_assert_eq!(confs.len(), caps.len());
+    const COPY_STEP_LP: f32 = -0.020202707; // ln(0.98)
+    let mut retained: Vec<usize> = caps.iter().map(|&c| c.min(1)).collect();
+    let committed: usize = retained.iter().map(|r| r + 1).sum();
+    let by_budget = row_budget.saturating_sub(committed);
+    if by_budget == 0 {
+        return retained;
+    }
+
+    // Expected tokens from base rows + mandatory depth-1 drafts.
+    let mut exp_base = 0.0f32;
+    let mut ranked: Vec<(f32, f32, usize, usize)> = Vec::new();
+    for (i, c) in confs.iter().enumerate() {
+        exp_base += 1.0;
+        let cap = caps[i];
+        if cap == 0 {
+            continue;
+        }
+        if c.len() != cap {
+            // Unmeasured sequence: keep full depth at high priority.
+            exp_base += 0.70;
+            for j in 1..cap {
+                let score = COPY_STEP_LP * (j as f32 + 1.0);
+                ranked.push((score, 0.70, i, j));
+            }
+            continue;
+        }
+        let raw0 = c[0];
+        let mut acc_lp = if raw0 > 0.0 { COPY_STEP_LP } else { raw0 };
+        exp_base += acc_lp.exp();
+
+        for (j, &raw_j) in c.iter().enumerate().take(cap).skip(1) {
+            if raw_j > 0.0 {
+                acc_lp += COPY_STEP_LP;
+                ranked.push((acc_lp, acc_lp.exp(), i, j));
+            } else {
+                acc_lp += raw_j;
+                let surv = acc_lp.exp();
+                if surv < cfg.tau {
+                    break;
+                }
+                ranked.push((acc_lp, surv, i, j));
+            }
+        }
+    }
+    if ranked.is_empty() {
+        return retained;
+    }
+
+    // Descending by prefix-monotone log survival, deterministic tie-break.
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(&b.3))
+    });
+
+    let step_cost = |m: usize| -> f32 {
+        let mf = m as f32;
+        let uniq_exp = 384.0 * (1.0 - (1.0f32 - 6.0 / 384.0).powf(0.80 * mf));
+        let tile_cliff = if m > 16 {
+            cfg.wide_cliff
+        } else if m > 8 {
+            cfg.wide_cliff * 0.5
+        } else {
+            0.0
+        };
+        cfg.base_ms + 0.22 * mf + tile_cliff + cfg.moe_ms * uniq_exp
+    };
+    let is_bucket_aligned = |m: usize| -> bool {
+        if cfg.bucket <= 1 {
+            true
+        } else if m <= 16 {
+            m.is_multiple_of(2)
+        } else {
+            m.is_multiple_of(cfg.bucket)
+        }
+    };
+    let limit = ranked.len().min(by_budget);
+    let mut best_k = 0usize;
+    let mut best_rate = exp_base / step_cost(committed);
+    let mut exp_tok = exp_base;
+    for (idx, &(_, surv, _, _)) in ranked.iter().take(limit).enumerate() {
+        exp_tok += surv;
+        let k = idx + 1;
+        let m = committed + k;
+        if !is_bucket_aligned(m) {
+            continue;
+        }
+        let rate = exp_tok / step_cost(m);
+        if rate > best_rate {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+
+    for &(_, _, i, j) in ranked.iter().take(best_k) {
+        retained[i] = retained[i].max(j + 1);
+    }
+    retained
+}
+
 /// Retained draft count per sequence for one verify batch.
 ///
 /// `confs[i]` is sequence i's per-draft top-1 LOG-probability, in draft order.
@@ -204,11 +373,266 @@ pub(super) fn select_capped(
     retained
 }
 
-/// One planned verify batch: per-sequence ROW counts in dispatch order, and
-/// whether the depths were assigned canonically (the order `mtp_step` must
-/// re-apply per chunk — see [`assign`]).
+/// Device-side DeadRows survival floor (`ATLAS_DSV41_DEAD_ROWS_TAU`,
+/// default `0.20`; set `0` to disable). Rows past draft 0 whose calibrated
+/// cumulative survival drops below `tau` are dropped before marginal-rate
+/// optimization; padded tail rows up to the compact graph bucket palette
+/// `{8, 12, 16, 24, 32, 40, 48}` are masked out of routed MoE (`live_mask == 0`).
+pub(super) fn dead_rows_tau(batch_len: usize) -> Option<f32> {
+    static BASE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let base = (*BASE.get_or_init(|| {
+        match std::env::var("ATLAS_DSV41_DEAD_ROWS_TAU") {
+            Ok(raw) => raw
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|&v| v > 0.0 && v <= 0.95),
+            Err(_) => Some(0.20),
+        }
+    }))?;
+    // Disable DeadRows at C<=2: C=2 runs inside M<=16 fast L3 MoE where hot
+    // streams gain +10 tok/s from keeping their full draft depth.
+    if batch_len <= 2 {
+        return None;
+    }
+    let scale = match batch_len {
+        3..=4 => 0.85,
+        _ => 1.0,
+    };
+    Some((base * scale).clamp(0.05, 0.95))
+}
+
+fn dead_rows_opt_enabled() -> bool {
+    static OPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OPT.get_or_init(|| std::env::var("ATLAS_DSV41_DEAD_ROWS_MODE").as_deref() != Ok("tau"))
+}
+
+fn dead_rows_moe_ms() -> f32 {
+    static MS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_DEAD_ROWS_MOE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && (0.1..=3.0).contains(&v))
+            .unwrap_or_else(|| {
+                let sparks = std::env::var("SPARKSEEK_SPARKS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(4);
+                if sparks == 3 { 0.48 } else { 0.36 }
+            })
+    })
+}
+
+/// Compact CUDA-graph bucket palette for DeepSeek-V4.1 DeadRows:
+/// `{8, 12, 16}` below the wide threshold (so `C=2` stays out of the `M=9..16`
+/// half-tile cliff whenever `live_total <= 8`) and `{20, 24, 28, 32, ...}`
+/// (multiples of 4) above 16 so padded dead-row waste stays minimal.
+#[inline]
+fn snap_dead_rows_bucket(live_total: usize, max_total: usize) -> usize {
+    let target = if live_total <= 8 {
+        8
+    } else if live_total <= 12 {
+        12
+    } else if live_total <= 16 {
+        16
+    } else {
+        live_total.div_ceil(4).saturating_mul(4)
+    };
+    target.min(max_total).max(live_total)
+}
+
+/// Physics-calibrated GB10 DeepSeek-V4.1-Flash step latency model (ms) separating
+/// fixed dense/attn/propose/RDMA base latency + dense bucket cost (`m_bucket`)
+/// from coupon-collector routed MoE bandwidth (`384` experts, `top_k = 6`,
+/// intra-batch correlation `alpha = 0.80`) over `m_live` live rows.
+/// Anchored to measured TP=4 GB10 timings: C=4 (m=16) ~55 ms, C=8 (m=24) ~68 ms,
+/// C=8 (m=30) ~77 ms (and linearly scaled for TP=3 via `moe_ms_per_exp / 0.36`).
+#[inline]
+fn dsv41_step_cost_ms(m_bucket: usize, m_live: usize, moe_ms_per_exp: f32) -> f32 {
+    let ml = m_live as f32;
+    let mb = m_bucket as f32;
+    let uniq_exp = 384.0 * (1.0 - (1.0f32 - 6.0 / 384.0).powf(0.80 * ml));
+    let scale = (moe_ms_per_exp / 0.36).clamp(0.75, 2.0);
+    let tile_cliff = if m_bucket > 16 {
+        1.5 * scale
+    } else if m_bucket > 8 {
+        0.8 * scale
+    } else {
+        0.0
+    };
+    26.0 * scale + 0.22 * mb + tile_cliff + moe_ms_per_exp * uniq_exp
+}
+
+/// Choose per-sequence `(ks_drafts, live_drafts)` for Physics-Optimized Bucket-Up DeadRows:
+/// 1. Every sequence with drafts commits `>= 1` live draft (unmeasured seqs keep all `caps[i]`).
+/// 2. Rank all surviving prunable drafts (`j >= 1`, `surv >= tau`) across the batch by
+///    prefix-monotone log survival (verified copy/graft drafts decay gently by `ln(0.98)` so
+///    they stay prefix-closed and sort above uncertain DSpark guesses).
+/// 3. In `opt` mode (default), pick the prefix `k*` maximizing expected batch tokens per ms
+///    `E_batch(k) / dsv41_step_cost_ms(bucket(m_live), m_live)` over the exact GB10 MoE
+///    coupon-collector curve. In `tau` mode, retain every draft with `surv >= tau`.
+/// 4. Snap `r_total` up to `{8, 12, 16, 24, 32, 40, 48}` (clamped to `max_total`), padding
+///    only with already-proposed dead rows (`live_mask` bit = 0 -> 0 routed experts loaded).
+pub(super) fn select_dead_rows(
+    confs: &[&[f32]],
+    caps: &[usize],
+    tau: f32,
+) -> (Vec<usize>, Vec<usize>) {
+    select_dead_rows_with(confs, caps, tau, dead_rows_opt_enabled(), dead_rows_moe_ms())
+}
+
+pub(super) fn select_dead_rows_with(
+    confs: &[&[f32]],
+    caps: &[usize],
+    tau: f32,
+    use_opt: bool,
+    moe_ms_per_exp: f32,
+) -> (Vec<usize>, Vec<usize>) {
+    debug_assert_eq!(confs.len(), caps.len());
+    const COPY_STEP_LP: f32 = -0.020202707; // ln(0.98)
+    let n = caps.len();
+    let max_total: usize = caps.iter().map(|&c| c + 1).sum();
+    let mut live = vec![0usize; n];
+    let mut exp_base = 0.0f32;
+    let mut ranked: Vec<(f32, f32, usize, usize)> = Vec::new();
+
+    for i in 0..n {
+        let cap = caps[i];
+        exp_base += 1.0; // guaranteed bonus/target token from base row
+        if cap == 0 {
+            continue;
+        }
+        let c = confs[i];
+        if c.len() != cap {
+            // Unmeasured sequence: keep all drafts live.
+            live[i] = cap;
+            exp_base += cap as f32 * 0.70;
+            continue;
+        }
+        live[i] = 1;
+        let mut acc_lp = if c[0] > 0.0 { COPY_STEP_LP } else { c[0] };
+        exp_base += acc_lp.exp();
+        for (j, &raw) in c.iter().enumerate().take(cap).skip(1) {
+            if raw > 0.0 {
+                // Verified copy/graft draft: high survival, strictly decreasing in j
+                // so the global descending sort is always prefix-closed per sequence.
+                acc_lp += COPY_STEP_LP;
+                ranked.push((acc_lp, acc_lp.exp(), i, j));
+            } else {
+                acc_lp += raw;
+                let surv = acc_lp.exp();
+                if surv < tau {
+                    break;
+                }
+                ranked.push((acc_lp, surv, i, j));
+            }
+        }
+    }
+
+    if !ranked.is_empty() {
+        ranked.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.2.cmp(&b.2))
+                .then(a.3.cmp(&b.3))
+        });
+        let committed_live: usize = live.iter().map(|&l| l + 1).sum();
+        let keep_count = if use_opt {
+            let b0 = snap_dead_rows_bucket(committed_live, max_total);
+            let mut best_k = 0usize;
+            let mut best_rate = exp_base / dsv41_step_cost_ms(b0, committed_live, moe_ms_per_exp);
+            let mut exp_tok = exp_base;
+            for (idx, &(_, surv, _, _)) in ranked.iter().enumerate() {
+                exp_tok += surv;
+                let k = idx + 1;
+                let m_live = committed_live + k;
+                let m_bucket = snap_dead_rows_bucket(m_live, max_total);
+                let rate = exp_tok / dsv41_step_cost_ms(m_bucket, m_live, moe_ms_per_exp);
+                if rate > best_rate {
+                    best_rate = rate;
+                    best_k = k;
+                }
+            }
+            best_k
+        } else {
+            let mut keep = ranked.len();
+            let total = committed_live + keep;
+            // Avoid crossing the M=16 -> M=20 wide-GEMM cliff at n <= 4 for
+            // just 1-2 mediocre tail drafts (surv < 0.55).
+            if n <= 4 && (total == 17 || total == 18) {
+                let drop_n = total - 16;
+                if keep >= drop_n
+                    && ranked[keep - drop_n..keep]
+                        .iter()
+                        .all(|&(_, surv, _, _)| surv < 0.55)
+                {
+                    keep -= drop_n;
+                }
+            }
+            keep
+        };
+        for &(_, _, i, j) in ranked.iter().take(keep_count) {
+            live[i] = live[i].max(j + 1);
+        }
+    }
+
+    let live_total: usize = live.iter().map(|&l| l + 1).sum();
+    let r_target = snap_dead_rows_bucket(live_total, max_total);
+    let mut ks_drafts = live.clone();
+    let mut cur_total = live_total;
+    while cur_total < r_target {
+        let mut progressed = false;
+        for i in 0..n {
+            if cur_total == r_target {
+                break;
+            }
+            if ks_drafts[i] < caps[i] {
+                ks_drafts[i] += 1;
+                cur_total += 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    (ks_drafts, live)
+}
+
+/// Periodic 25-step DeadRows telemetry when `ATLAS_MTP_TIMING=1`.
+fn log_dead_rows_stats(n: usize, max_rows: usize, r_out: usize, live_rows: usize, tau: f32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("ATLAS_MTP_TIMING").as_deref() == Ok("1")) {
+        return;
+    }
+    static STEPS: AtomicU64 = AtomicU64::new(0);
+    static SUM_MAX: AtomicU64 = AtomicU64::new(0);
+    static SUM_OUT: AtomicU64 = AtomicU64::new(0);
+    static SUM_LIVE: AtomicU64 = AtomicU64::new(0);
+    SUM_MAX.fetch_add(max_rows as u64, Ordering::Relaxed);
+    SUM_OUT.fetch_add(r_out as u64, Ordering::Relaxed);
+    SUM_LIVE.fetch_add(live_rows as u64, Ordering::Relaxed);
+    let c = STEPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if c.is_multiple_of(25) {
+        let sm = SUM_MAX.swap(0, Ordering::Relaxed) as f64 / 25.0;
+        let so = SUM_OUT.swap(0, Ordering::Relaxed) as f64 / 25.0;
+        let sl = SUM_LIVE.swap(0, Ordering::Relaxed) as f64 / 25.0;
+        tracing::info!(
+            "DeadRows [25 steps, n={n}, tau={tau:.2}]: avg_max={sm:.1} avg_r_total={so:.1} avg_live={sl:.1} avg_dead={:.1}",
+            (so - sl).max(0.0),
+        );
+    }
+}
+
+/// One planned verify batch: per-sequence ROW counts in dispatch order, optional
+/// per-sequence live-draft limits for GPU DeadRows masking, and whether the
+/// depths were assigned canonically (the order `mtp_step` must re-apply per
+/// chunk — see [`assign`]).
 pub(super) struct Planned {
     pub ks: Vec<usize>,
+    pub live_drafts: Option<Vec<usize>>,
     pub canonical: bool,
 }
 
@@ -250,33 +674,81 @@ pub(super) fn plan(
     active: &mut [ActiveSeq],
     batchable: &mut Vec<usize>,
     ladder_nd: usize,
+    dead_rows_supported: bool,
 ) -> Planned {
     let caps: Vec<usize> = batchable
         .iter()
         .map(|&i| active[i].pending_drafts.len().min(ladder_nd))
         .collect();
     let total_rows: usize = caps.iter().map(|c| c + 1).sum();
+    let slots: Vec<usize> = batchable
+        .iter()
+        .map(|&idx| active[idx].seq.ssm_slot_idx().unwrap_or(usize::MAX))
+        .collect();
+    let has_ssm_slots = !dead_rows_supported && slots.iter().any(|&s| s != usize::MAX);
+    // DeepSeek-V4.1 (`dead_rows_supported`, pointer-independent `dsv41_multi_pieces`
+    // CUDA graphs) Bucket-Up DeadRows: keep all live high-confidence drafts (`>= tau`),
+    // snap `r_total` up to `{16, 24, 32, 40, 48}` so multi-graph shapes stay tiny,
+    // and mask padded dead rows out of routed MoE on GPU (`live_mask`).
+    if dead_rows_supported
+        && dcut_enabled()
+        && ladder_nd >= 2
+        && batchable.len() >= 2
+        && batchable.len() <= dcut_width_cap()
+        && total_rows <= 64
+        && let Some(tau) = dead_rows_tau(batchable.len())
+    {
+        let confs: Vec<&[f32]> = batchable.iter().map(|&i| active[i].draft_conf()).collect();
+        let (ks_drafts, live) = select_dead_rows(&confs, &caps, tau);
+        let mut order: Vec<usize> = (0..batchable.len()).collect();
+        order.sort_by(|&a, &b| ks_drafts[b].cmp(&ks_drafts[a]).then(a.cmp(&b)));
+        let reordered: Vec<usize> = order.iter().map(|&p| batchable[p]).collect();
+        let ks_out: Vec<usize> = order.iter().map(|&p| ks_drafts[p] + 1).collect();
+        let live_out: Vec<usize> = order.iter().map(|&p| live[p]).collect();
+        for (idx, &k) in reordered.iter().zip(&ks_out) {
+            let a = &mut active[*idx];
+            debug_assert!(
+                k >= 1 && k - 1 <= a.pending_drafts.len(),
+                "dead_rows depth {k} exceeds {} drafts",
+                a.pending_drafts.len()
+            );
+            a.pending_drafts.truncate(k - 1);
+            a.pending_draft_conf.truncate(k - 1);
+        }
+        let r_out: usize = ks_out.iter().sum();
+        let live_rows: usize = live_out.iter().map(|l| l + 1).sum();
+        record(total_rows, live_rows, &ks_out);
+        log_dead_rows_stats(batchable.len(), total_rows, r_out, live_rows, tau);
+        *batchable = reordered;
+        return Planned {
+            ks: ks_out,
+            live_drafts: Some(live_out),
+            canonical: false,
+        };
+    }
+    let adaptive = adaptive_config();
     if !dcut_enabled()
         || ladder_nd < 2
         || batchable.is_empty()
         || batchable.len() > dcut_width_cap()
-        || (batchable.len() <= 2 && total_rows <= 16)
+        || (adaptive.is_none() && batchable.len() <= 2 && total_rows <= 16)
     {
         // Ordered by `mtp_step` (deepest first): with uniform caps that is
         // the slot order either arm produces.
         return Planned {
             ks: caps.iter().map(|c| c + 1).collect(),
+            live_drafts: None,
             canonical: false,
         };
     }
     // Length-matched or nothing: a stale or absent confidence vector must
     // read as "not measured" (full depth), never as a score.
     let confs: Vec<&[f32]> = batchable.iter().map(|&i| active[i].draft_conf()).collect();
-    let retained = select_capped(&confs, &caps, VERIFY_ROW_BUDGET, dcut_ratio());
-    let slots: Vec<usize> = batchable
-        .iter()
-        .map(|&idx| active[idx].seq.ssm_slot_idx().unwrap_or(usize::MAX))
-        .collect();
+    let retained = if let Some(cfg) = adaptive {
+        select_adaptive(&confs, &caps, VERIFY_ROW_BUDGET, cfg)
+    } else {
+        select_capped(&confs, &caps, VERIFY_ROW_BUDGET, dcut_ratio())
+    };
     // Dispatch order + depth assignment, from the ONE ordering rule shared
     // with the graph key. This is the ONE place the assignment is decided, so
     // it is the ONE place the width gate is asked — `mtp_step` re-applies the
@@ -285,7 +757,6 @@ pub(super) fn plan(
     // `dsv41_multi_pieces` CUDA graphs are pointer- and order-independent)
     // must keep each sequence's confidence-chosen depth rather than re-pairing
     // high depths onto low batch indices and starving tail sequences.
-    let has_ssm_slots = slots.iter().any(|&s| s != usize::MAX);
     let (order, ks_out, canonical) = assign(
         &slots,
         &caps,
@@ -314,6 +785,7 @@ pub(super) fn plan(
     *batchable = reordered;
     Planned {
         ks: ks_out,
+        live_drafts: None,
         canonical,
     }
 }

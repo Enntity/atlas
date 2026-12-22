@@ -136,9 +136,10 @@ impl Layer {
         let shared = &self.block.shared;
         let mut whole = tail::whole_here();
         let mut after = tail::after_here();
+        let mut inpass_cut = tail::inpass_cut_here().unwrap_or(0);
         if let Some(comm) = ctx.comm.filter(|_| ctx.config.ep_world_size > 1) {
-            if comm.command_words_max() >= 2 {
-                let mut words = [u32::from(whole), after as u32];
+            if comm.command_words_max() >= 3 {
+                let mut words = [u32::from(whole), after as u32, inpass_cut as u32];
                 if comm.rank() == 0 {
                     comm.send_command_words(&words)?;
                 } else {
@@ -146,22 +147,27 @@ impl Layer {
                 }
                 whole = words[0] != 0;
                 after = words[1] as usize;
+                inpass_cut = words[2] as usize;
             } else {
                 let word = shared.scratch.word;
                 let mut bytes = [0u8; 16];
                 bytes[0..4].copy_from_slice(&u32::from(whole).to_le_bytes());
                 bytes[4..8].copy_from_slice(&(after as u32).to_le_bytes());
+                bytes[8..12].copy_from_slice(&(inpass_cut as u32).to_le_bytes());
                 ctx.gpu.synchronize(stream)?;
                 ctx.gpu.copy_h2d(&bytes, word)?;
                 comm.broadcast(word.0, bytes.len(), 0)?;
                 ctx.gpu.copy_d2h(word, &mut bytes)?;
                 whole = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 0;
                 after = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+                inpass_cut =
+                    u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
             }
         }
         let mut handoff = shared.handoff.lock().expect("handoff");
         handoff.whole = whole;
         handoff.after = after;
+        handoff.inpass_cut = (inpass_cut > 0).then_some(inpass_cut);
         Ok(())
     }
 }

@@ -395,6 +395,7 @@ pub struct Handoff {
     /// tokens follow this chunk, as rank 0 said at its first layer (`tail.rs`).
     pub(super) whole: bool,
     pub(super) after: usize,
+    pub(super) inpass_cut: Option<usize>,
     pub(super) pending_expand: Option<PendingExpand>,
 }
 
@@ -409,6 +410,7 @@ impl Default for Handoff {
             flag_base: usize::MAX,
             whole: true,
             after: 0,
+            inpass_cut: None,
             pending_expand: None,
         }
     }

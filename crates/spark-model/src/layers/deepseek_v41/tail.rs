@@ -34,6 +34,30 @@ use super::cache_recipe::WINDOW;
 thread_local! {
     static WHOLE: Cell<bool> = const { Cell::new(false) };
     static AFTER: Cell<usize> = const { Cell::new(0) };
+    static INPASS_CUT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Captures an in-pass `tail_cut` window ring at `cut` during a single
+/// unsplit DeepSeek-V4.1 prefill pass until dropped.
+pub struct InpassCut {
+    was: usize,
+}
+
+pub fn inpass_cut(cut: usize) -> InpassCut {
+    InpassCut {
+        was: INPASS_CUT.with(|c| c.replace(cut)),
+    }
+}
+
+impl Drop for InpassCut {
+    fn drop(&mut self) {
+        INPASS_CUT.with(|c| c.set(self.was));
+    }
+}
+
+pub fn inpass_cut_here() -> Option<usize> {
+    let c = INPASS_CUT.with(Cell::get);
+    (c > 0).then_some(c)
 }
 
 /// Says how much of a prompt comes after the chunk until dropped.

@@ -47,6 +47,8 @@ impl Draft {
         let forgotten = draft_seq::drain_forgotten_ids();
         if !forgotten.is_empty() {
             self.graphs.evict(gpu, |&(id, _)| forgotten.contains(&id));
+            self.tree_head_graphs
+                .evict(gpu, |&(id, _)| forgotten.contains(&id));
         }
         let mut pos_bytes = [0u8; 64];
         for r in 0..rows {
@@ -121,7 +123,7 @@ impl Draft {
             stream,
         )?;
         self.norm(gpu, b.x, self.norm, b.normed, rows, stream)?;
-        let (m, bytes) = (&self.markov, self.markov.max_bytes(self.held));
+        let (m, bytes) = (&self.markov, self.markov.max_bytes_top2(self.held));
         let logits = |part: usize| self.part_logits(part, rows);
         let m_fp8 = self
             .markov_head_fp8
@@ -139,14 +141,15 @@ impl Draft {
         )?;
         self.project_head_l3(gpu, rows, logits, stream)?;
         let total_parts = self.held.total;
-        let winner = |row: usize| b.winners.offset(row * total_parts * 8);
+        let winner = |row: usize| b.winners.offset(row * total_parts * 16);
         let none = DevicePtr::NULL;
         for row in 0..rows {
-            let (before, chosen, before_count, tok_ptr) = match row {
-                0 => (none, none, 0, b.step_token),
+            let (before, chosen, margin_out, before_count, tok_ptr) = match row {
+                0 => (none, none, none, 0, b.step_token),
                 _ => (
                     winner(row - 1),
                     b.drafts.offset((row - 1) * 4),
+                    b.margins.offset((row - 1) * 4),
                     total_parts,
                     none,
                 ),
@@ -159,45 +162,62 @@ impl Draft {
                     b.found.offset(i * bytes),
                 );
                 let at = self.part_vocab_offset(part) * m.rank;
-                draft_ops::markov_round_fp8_ptr_range(
+                draft_ops::markov_round_fp8_top2_ptr_range(
                     gpu,
                     &self.own,
                     m,
-                    range,
+                    range.clone(),
                     m_fp8.data.offset(at),
                     m_fp8.scales.offset(at / 32),
                     of_row,
                     before,
                     mine,
                     chosen,
+                    margin_out,
                     before_count,
                     0,
                     tok_ptr,
                     stream,
                 )?;
-                draft_ops::markov_reduce(
+                let last_tok_ptr = if row == 0 {
+                    b.step_token
+                } else {
+                    b.drafts.offset((row - 1) * 4)
+                };
+                draft_ops::markov_reduce_top2(
                     gpu,
                     &self.own,
                     mine,
-                    winner(row).offset(part * 8),
+                    winner(row).offset(part * 16),
                     m.candidates_for(part_n),
+                    b.normed.offset(row * hidden * 2),
+                    self.head_bf16.offset(range.start * hidden * 2),
+                    m.head.offset(range.start * m.rank * 2),
+                    m.embed,
+                    last_tok_ptr,
+                    0,
+                    range,
+                    hidden,
+                    m.rank,
+                    m.vocab,
+                    draft_ops::markov_rescore_k(),
                     stream,
                 )?;
             }
-            parts::gather(gpu, comm, self.held, winner(row), b.recv, 8, 8, stream)?;
+            parts::gather(gpu, comm, self.held, winner(row), b.recv, 16, 16, stream)?;
         }
         let last = b.drafts.offset((rows - 1) * 4);
-        draft_ops::markov_close_count(
+        draft_ops::markov_close_top2(
             gpu,
             &self.own,
-            m,
             winner(rows - 1),
             total_parts,
             last,
+            b.margins.offset((rows - 1) * 4),
             stream,
         )?;
         if let Some(conf_w) = self.conf_w {
-            draft_ops::draft_confidence_ptr(
+            draft_ops::draft_confidence_ptr_margin(
                 gpu,
                 &self.own,
                 b.x,
@@ -211,6 +231,8 @@ impl Draft {
                 hidden,
                 m.rank,
                 m.vocab,
+                b.margins,
+                super::super::draft_head::margin_gain(),
                 stream,
             )?;
         }

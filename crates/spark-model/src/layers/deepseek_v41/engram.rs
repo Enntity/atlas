@@ -147,7 +147,10 @@ impl EngramWeights {
                 }
             }
         } else {
-            // 1/2/4-rank row-split: a rank keeps the rows of its parts.
+            // 1/2/4-rank row-split for decode (`tokens <= 64`), plus Token-Owner
+            // `gemm_whole` on TP=4 (`held.count == 1 && !held.is_whole()`) so
+            // prefill uses 1 raw-FP8 `owned::to_owners` collective instead of
+            // AllGather + 4x unpack + second AlltoAll (~90 ms faster at 32k!).
             let part_rows = rows / PARTS;
             let l3_k = if l3::enabled() && part_rows.is_multiple_of(8) && k.is_multiple_of(64) {
                 Some(L3Kernels::load(gpu)?)
@@ -155,6 +158,9 @@ impl EngramWeights {
                 None
             };
             gpu.synchronize(stream)?;
+            if gemms() && held.count == 1 && !held.is_whole() {
+                gemm_whole = Some(operand(gpu, whole.rows_from(0), rows, k, stream)?);
+            }
             for at in held.range() {
                 let from = whole.rows_from(at * part_rows);
                 let slice = Slice {
@@ -626,8 +632,8 @@ impl Engram {
         }
         if use_l1 || use_gemm {
             // Fast raw-FP8 path (decode, multi-seq, AND prefill): pack 264 B/col
-            // (256 FP8 + 8 E8M0) directly, gather HALF the RDMA bytes, and unpack
-            // straight into (act_q, act_sf) with zero BF16 conversion or mx_quant.
+            // (256 FP8 + 8 E8M0) directly, routing only owned rows on TP=4 prefill
+            // when `gemm_whole` is present (1 collective vs 2, 4x fewer unpacks).
             const REC_BYTES: usize = ENGRAM_DIM + ENGRAM_DIM / ENGRAM_SCALE_GROUP;
             let raw_bytes = tokens * per * REC_BYTES;
             for part in self.held.range() {
@@ -646,6 +652,56 @@ impl Engram {
             }
             if let Some(ev) = after_rows {
                 gpu.record_event(ev, stream)?;
+            }
+            if use_gemm
+                && self.held.count == 1
+                && let Some(whole_op) = w.gemm_whole.as_ref()
+                && let Some(oc) = owned.filter(|oc| {
+                    tokens.is_multiple_of(self.held.total) && oc.each * self.held.total == tokens
+                })
+            {
+                owned::to_owners(
+                    gpu,
+                    comm,
+                    self.held,
+                    oc,
+                    b.values,
+                    b.gather_recv,
+                    tokens,
+                    per * REC_BYTES,
+                    stream,
+                )?;
+                side::engram_unpack_fp8_strided(
+                    gpu,
+                    k.side.engram_unpack_fp8_strided,
+                    b.values,
+                    b.act_q,
+                    b.act_sf,
+                    oc.count,
+                    tokens,
+                    oc.first,
+                    self.held.total,
+                    per,
+                    stream,
+                )?;
+                let act = scratch.coded(gpu, b.act_q, b.act_sf, oc.count, w.k, stream)?;
+                whole_op.gemm(act, b.kv, oc.count, stream)?;
+                return side::engram_gate_slice(
+                    gpu,
+                    k.side.engram_gate,
+                    streams,
+                    b.kv,
+                    w.weight,
+                    token_ids.unwrap_or(DevicePtr::NULL),
+                    s.image_token_id,
+                    oc.count,
+                    0,
+                    0,
+                    s.hidden,
+                    s.hc.copies,
+                    s.norm_eps,
+                    stream,
+                );
             }
             parts::gather(
                 gpu,

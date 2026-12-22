@@ -25,14 +25,11 @@ const fn align256(n: usize) -> usize {
 }
 
 /// Slice count for pipelined CQSP-64 output + FFN site + MoE input AllGather.
-/// 8 eighths (1024 rows each at 32K, fitting `beside::SENDS = 8`) halves both the
-/// initial pre-gather latency and the final exposed AllGather tail vs 4 quarters.
-fn pipe_slices(each: usize) -> usize {
-    if each >= 2048 && ((each / 8) & !127) >= 256 {
-        8
-    } else {
-        4
-    }
+/// Always 4 quarters (`q_rows = 2048` at 32K TP=4, `1024` at 16K/C4): halves
+/// `wo_a`/`wo_b`/site/route launch & cold-weight overhead and halves RDMA
+/// gather collectives from 32 to 16 per layer while hiding 75% of wire time.
+fn pipe_slices(_each: usize) -> usize {
+    4
 }
 
 /// Rows per leading slice (multiple of 128). Rounds UP when all remaining rows
@@ -118,8 +115,14 @@ impl Block {
         let part_n = s.hidden / PARTS;
         let bias_vl = w.moe.bias_vl.unwrap_or(DevicePtr::NULL);
         let gate_l2 = w.l1.as_ref().and_then(|l1| l1.gate_l2);
-        let can_wo_a_grouped =
-            k.cqsp64.is_some() && s.o_groups == CQ_GROUPS && s.o_rank == 256 && group_in == 4096;
+        static WO_A_CUBLAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let force_wo_a_cublas = *WO_A_CUBLAS
+            .get_or_init(|| std::env::var("ATLAS_DSV41_WO_A_CUBLAS").as_deref() == Ok("1"));
+        let can_wo_a_grouped = !force_wo_a_cublas
+            && k.cqsp64.is_some()
+            && s.o_groups == CQ_GROUPS
+            && s.o_rank == 256
+            && group_in == 4096;
         let use_wo_b_whole =
             g.wo_b_whole.is_some() && s.hc.copies == 4 && s.hidden.is_multiple_of(64);
 

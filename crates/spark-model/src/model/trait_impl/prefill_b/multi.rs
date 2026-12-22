@@ -388,7 +388,9 @@ impl TransformerModel {
         let t_fwd = began.elapsed();
         // Every sequence's logits in one pass over the head, when it can.
         let last: Vec<usize> = picked.iter().map(|&k| row0[k] + rows[k] - 1).collect();
-        let batched = self.prefill_multi_lm_head(rows_base, rows_cap, &last, stream)?;
+        let all_multi = picked.len() == seqs.len();
+        let batched_base =
+            self.prefill_multi_lm_head(rows_base, rows_cap, &last, all_multi, stream)?;
 
         // Finish each sequence as its single prefill does.
         for (i, &k) in picked.iter().enumerate() {
@@ -405,7 +407,7 @@ impl TransformerModel {
             self.kv_window
                 .trim(seq, &mut kv, self.gpu.as_ref(), stream)?;
             seq.last_decode_ckpt_block = len / bs;
-            let row = self.prefill_multi_logits_row(rows_base, i);
+            let row = self.prefill_multi_logits_row(batched_base.unwrap_or(rows_base), i);
             let out = self.prefill_b_finalize_last_at(
                 tokens,
                 seq,
@@ -415,7 +417,7 @@ impl TransformerModel {
                 count,
                 row0[k],
                 0,
-                batched.then_some(row),
+                batched_base.map(|_| row),
                 stream,
             )?;
             drop(kv);
@@ -427,7 +429,7 @@ impl TransformerModel {
                 t_fwd,
             ];
             self.warm_trace_chunk(seq, len, began, (0, count), pre, marks, Some(out), stream)?;
-            if !batched {
+            if batched_base.is_none() {
                 self.gpu
                     .copy_d2d_async(out, row, self.config.vocab_size * 2, stream)?;
             }

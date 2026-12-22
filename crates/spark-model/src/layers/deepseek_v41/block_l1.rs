@@ -60,7 +60,10 @@ impl Block {
                 stream,
             )?;
         }
-        if l1.tp_split && comm.is_some() {
+        let use_tp_split = l1.tp_split
+            && comm.is_some()
+            && (rows <= L3_DECODE_MAX_M || l1.wq_a_full.is_none() || l1.wkv_full.is_none());
+        if use_tp_split {
             let qa_p = l1.wq_a_rows;
             let kv_p = l1.wkv_rows;
             let sum_p = qa_p + kv_p;
@@ -100,16 +103,21 @@ impl Block {
                 rows,
                 qa_p,
                 kv_p,
+                self.shared.held.total,
+                s.q_rank,
+                HEAD_DIM,
                 stream,
             )
         } else {
+            let wq_a = l1.wq_a_full.unwrap_or(l1.wq_a);
+            let wkv = l1.wkv_full.unwrap_or(l1.wkv);
             l3::fp8_gemv_two_mx(
                 gpu,
                 k,
                 sc.l3.act_q,
                 sc.l3.act_sf,
-                (l1.wq_a, sc.q_low, s.q_rank, s.q_rank),
-                (l1.wkv, sc.key, HEAD_DIM, HEAD_DIM),
+                (wq_a, sc.q_low, s.q_rank, s.q_rank),
+                (wkv, sc.key, HEAD_DIM, HEAD_DIM),
                 rows,
                 s.hidden,
                 stream,

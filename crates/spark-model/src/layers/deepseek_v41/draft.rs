@@ -38,9 +38,10 @@ use crate::weight_map::{DenseWeight, Mxfp8Weight};
 pub(super) const BLOCK_ROOM: usize = 128;
 /// Maximum sequences proposed in one batched DSpark pass (`16 * 5 = 80`).
 pub(super) const MAX_BATCH: usize = 16;
-/// Maximum rows proposed in a dynamic single-sequence draft pass (5 native ->
-/// 7 hot streak, keeping verify M <= 8 inside L3's fast `hi_m == false` tier).
-pub(super) const MAX_SINGLE_ROWS: usize = 7;
+/// Maximum rows proposed in a dynamic single-sequence draft pass (up to 3
+/// chained in-distribution 5-row passes: 5 -> 10 -> 15, keeping verify M <= 16
+/// inside CUDA-graphed L3 decode).
+pub(super) const MAX_SINGLE_ROWS: usize = 15;
 /// Maximum rows proposed per sequence in a small-batch (`B <= 3`) draft pass.
 pub(super) const MAX_BATCH_WIDE_ROWS: usize = 7;
 /// Bytes of the agreement buffer the ranks exchange pass metadata with (`1 + 3*16 = 49` u32s).
@@ -88,12 +89,18 @@ pub(super) struct Buffers {
     pub(super) logits: DevicePtr,
     pub(super) found: DevicePtr,
     pub(super) winners: DevicePtr,
+    /// `[max_rows]` f32 exact full-vocab top-2 Markov logit margins (`top1 - top2`).
+    pub(super) margins: DevicePtr,
     pub(super) drafts: DevicePtr,
     pub(super) conf: DevicePtr,
     /// Scratch buffers (`21 KiB` total) for exact full-vocab DSpark tree Markov.
     pub(super) tree_found: DevicePtr,
     pub(super) tree_winners: Seen,
     pub(super) tree_parents: DevicePtr,
+    /// `[held.total, max_rows, 32]` `(f32_bits, tok)` gathered candidates for 1-gather local Markov.
+    pub(super) local_cands: DevicePtr,
+    /// `1.5 KiB` readback buffer for 1-CTA GPU-resident `dsv41_markov_tree_local`.
+    pub(super) tree_local_out: Seen,
     /// `drafts` (`rows * 4`) + `conf` (`rows * 4`) = 40 B GPU->CPU readback.
     pub(super) read: Seen,
 }
@@ -120,6 +127,8 @@ pub struct Draft {
     /// its head this rank holds, in FP8: a draft is checked, not kept, and
     /// the head is a third of what a pass reads.
     pub(super) embed: DevicePtr,
+    /// Full `[vocab, hidden]` BF16 LM head on GPU (used for exact Top-16 draft rescore).
+    pub(super) head_bf16: DevicePtr,
     head: Mxfp8Weight,
     /// Shared MXFP6 E2M3 LM head (`131 MB/rank`, passed to lossless `HeadPick`).
     pub(super) head_fp6: Option<HeadFp6>,
@@ -138,10 +147,16 @@ pub struct Draft {
     pub(super) graphs: Pieces<(u64, usize)>,
     /// Per-sequence CUDA graph cache for the pre-Markov tree head body.
     pub(super) tree_head_graphs: Pieces<(u64, usize)>,
-    /// Per-`rows` CUDA graph cache for the fast linear Markov tail (`p0 >= 0.85`).
+    /// Per-`rows` CUDA graph cache for the fast linear Markov tail (`p0 >= escape`).
     pub(super) tree_tail_graphs: Pieces<usize>,
+    /// Per-`(start_row, total_rows)` CUDA graph cache for chained Pass #2/#3 Markov tails.
+    pub(super) chain_tail_graphs: Pieces<(usize, usize)>,
+    /// Pointer-independent `(batch, rows, m_rounds)` CUDA graph cache for batched `pass_batch`.
+    pub(super) batch_graphs: Pieces<(usize, usize, usize)>,
     /// Stashed dynamic speculative tree from the last single-sequence `propose()`.
     pub(super) last_tree: std::sync::Mutex<Option<crate::speculative::draft_tree::DraftTree>>,
+    /// Stashed raw confidence features from the last single-sequence linear tail (for online IRLS).
+    pub(super) last_linear_feats: std::sync::Mutex<Vec<f32>>,
 }
 
 impl Draft {
@@ -200,33 +215,53 @@ impl Draft {
     }
 
     /// The word of a pass, which the rank that serves the request says and
-    /// the others hear: the token the block starts from, the sequence's
-    /// length, optional batch index (`go == 1` -> `current()`, `go >= 2` ->
-    /// `batch_at(go - 2)`), and dynamic draft row count (`5` or `7`), or no pass.
+    /// the others hear: `(token, len, batch_idx, pass1_rows, max_total_rows, max_passes)`.
     pub(super) fn agree(
         &self,
         gpu: &dyn GpuBackend,
         comm: Option<&dyn CommBackend>,
-        said: Option<Option<(u32, usize, Option<usize>, usize)>>,
+        said: Option<Option<(u32, usize, Option<usize>, usize, usize, usize)>>,
         stream: u64,
-    ) -> Result<Option<(u32, usize, Option<usize>, usize)>> {
+    ) -> Result<Option<(u32, usize, Option<usize>, usize, usize, usize)>> {
         let Some(comm) = comm.filter(|_| !self.held.is_whole()) else {
             return Ok(said.flatten());
         };
-        let encode = |v: Option<(u32, usize, Option<usize>, usize)>| -> [u32; 4] {
+        let pack_meta = |rows: usize, max_total: usize, max_passes: usize| -> u32 {
+            (rows as u32 & 0xFF)
+                | ((max_total as u32 & 0xFF) << 8)
+                | ((max_passes as u32 & 0xFF) << 16)
+        };
+        let encode = |v: Option<(u32, usize, Option<usize>, usize, usize, usize)>| -> [u32; 4] {
             match v {
-                Some((token, len, None, rows)) => [1u32, token, len as u32, rows as u32],
-                Some((token, len, Some(idx), rows)) => {
-                    [2u32 + idx as u32, token, len as u32, rows as u32]
+                Some((token, len, None, rows, max_total, max_passes)) => {
+                    [1u32, token, len as u32, pack_meta(rows, max_total, max_passes)]
                 }
+                Some((token, len, Some(idx), rows, max_total, max_passes)) => [
+                    2u32 + idx as u32,
+                    token,
+                    len as u32,
+                    pack_meta(rows, max_total, max_passes),
+                ],
                 None => [0, 0, 0, 0],
             }
         };
-        let decode = |w: [u32; 4]| -> Option<(u32, usize, Option<usize>, usize)> {
+        let decode = |w: [u32; 4]| -> Option<(u32, usize, Option<usize>, usize, usize, usize)> {
+            let rows = (w[3] & 0xFF) as usize;
+            let mt = ((w[3] >> 8) & 0xFF) as usize;
+            let mp = ((w[3] >> 16) & 0xFF) as usize;
+            let max_total = if mt == 0 { rows } else { mt };
+            let max_passes = if mp == 0 { 1 } else { mp };
             match w[0] {
                 0 => None,
-                1 => Some((w[1], w[2] as usize, None, w[3] as usize)),
-                go => Some((w[1], w[2] as usize, Some((go - 2) as usize), w[3] as usize)),
+                1 => Some((w[1], w[2] as usize, None, rows, max_total, max_passes)),
+                go => Some((
+                    w[1],
+                    w[2] as usize,
+                    Some((go - 2) as usize),
+                    rows,
+                    max_total,
+                    max_passes,
+                )),
             }
         };
         if comm.command_words_max() >= 4 {
@@ -252,6 +287,67 @@ impl Draft {
         let bytes = self.buffers.word.read(gpu, stream)?;
         let value = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|b| bytes[at * 4 + b]));
         Ok(decode([value(0), value(1), value(2), value(3)]))
+    }
+
+    /// Lockstep agreement across all ranks for a chained in-distribution pass:
+    /// leader sends `Some(Some((rows_next, prefix)))` to run or `Some(None)` to stop.
+    pub(super) fn agree_chain(
+        &self,
+        gpu: &dyn GpuBackend,
+        comm: Option<&dyn CommBackend>,
+        said: Option<Option<(usize, &[u32])>>,
+        stream: u64,
+    ) -> Result<Option<(usize, Vec<u32>)>> {
+        let Some(comm) = comm.filter(|_| !self.held.is_whole()) else {
+            return Ok(said.flatten().map(|(r, p)| (r, p.to_vec())));
+        };
+        const CHAIN_WORDS: usize = 16; // [k, rows_next, prefix[0..14]]
+        let encode = |v: Option<(usize, &[u32])>| -> [u32; CHAIN_WORDS] {
+            let mut w = [0u32; CHAIN_WORDS];
+            if let Some((rows_next, prefix)) = v {
+                let k = prefix.len().min(CHAIN_WORDS - 2);
+                w[0] = k as u32;
+                w[1] = rows_next as u32;
+                for (i, &tok) in prefix[..k].iter().enumerate() {
+                    w[2 + i] = tok;
+                }
+            }
+            w
+        };
+        let decode = |w: [u32; CHAIN_WORDS]| -> Option<(usize, Vec<u32>)> {
+            let k = w[0] as usize;
+            if k == 0 || k > CHAIN_WORDS - 2 {
+                return None;
+            }
+            let rows_next = w[1] as usize;
+            Some((rows_next, w[2..2 + k].to_vec()))
+        };
+        if comm.command_words_max() >= CHAIN_WORDS {
+            let mut words = [0u32; CHAIN_WORDS];
+            if let Some(said) = said {
+                words = encode(said);
+                comm.send_command_words(&words)?;
+            } else {
+                comm.recv_command_words(&mut words)?;
+            }
+            return Ok(decode(words));
+        }
+        let word = self.buffers.word.at;
+        let mut bytes = [0u8; WORD];
+        gpu.synchronize(stream)?;
+        if let Some(said) = said {
+            for (at, value) in encode(said).into_iter().enumerate() {
+                bytes[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            gpu.copy_h2d(&bytes, word)?;
+        }
+        comm.broadcast(word.0, bytes.len(), 0)?;
+        let bytes = self.buffers.word.read(gpu, stream)?;
+        let mut words = [0u32; CHAIN_WORDS];
+        for (at, slot) in words.iter_mut().enumerate() {
+            *slot = u32::from_le_bytes([0, 1, 2, 3].map(|b| bytes[at * 4 + b]));
+        }
+        Ok(decode(words))
     }
 
     /// This rank's part of a pass for a sequence of `len` tokens whose next
@@ -375,36 +471,73 @@ impl Draft {
             }
         }
         let total_parts = self.held.total;
-        let winner = |row: usize| b.winners.offset(row * total_parts * 8);
+        let use_top2 = self.markov_head_fp8.is_some();
+        let rec_b = if use_top2 { 16 } else { 8 };
+        let m_bytes = if use_top2 {
+            m.max_bytes_top2(self.held)
+        } else {
+            bytes
+        };
+        let winner = |row: usize| b.winners.offset(row * total_parts * rec_b);
         let none = DevicePtr::NULL;
         for row in 0..rows {
-            let (before, chosen, before_count) = match row {
-                0 => (none, none, 0),
-                _ => (winner(row - 1), b.drafts.offset((row - 1) * 4), total_parts),
+            let (before, chosen, margin_out, before_count) = match row {
+                0 => (none, none, none, 0),
+                _ => (
+                    winner(row - 1),
+                    b.drafts.offset((row - 1) * 4),
+                    b.margins.offset((row - 1) * 4),
+                    total_parts,
+                ),
             };
             for (i, part) in self.held.range().enumerate() {
                 let range = m.part_range(self.held, part);
                 let part_n = range.len();
                 let (of_row, mine) = (
                     logits(part).offset(row * part_n * 4),
-                    b.found.offset(i * bytes),
+                    b.found.offset(i * m_bytes),
                 );
                 if let Some(m_fp8) = self.markov_head_fp8 {
                     let at = self.part_vocab_offset(part) * m.rank;
-                    draft_ops::markov_round_fp8_ptr_range(
+                    draft_ops::markov_round_fp8_top2_ptr_range(
                         gpu,
                         &self.own,
                         m,
-                        range,
+                        range.clone(),
                         m_fp8.data.offset(at),
                         m_fp8.scales.offset(at / 32),
                         of_row,
                         before,
                         mine,
                         chosen,
+                        margin_out,
                         before_count,
                         token,
                         DevicePtr::NULL,
+                        stream,
+                    )?;
+                    let last_tok_ptr = if row == 0 {
+                        DevicePtr::NULL
+                    } else {
+                        b.drafts.offset((row - 1) * 4)
+                    };
+                    draft_ops::markov_reduce_top2(
+                        gpu,
+                        &self.own,
+                        mine,
+                        winner(row).offset(part * 16),
+                        m.candidates_for(part_n),
+                        b.normed.offset(row * hidden * 2),
+                        self.head_bf16.offset(range.start * hidden * 2),
+                        m.head.offset(range.start * m.rank * 2),
+                        m.embed,
+                        last_tok_ptr,
+                        token,
+                        range,
+                        hidden,
+                        m.rank,
+                        m.vocab,
+                        draft_ops::markov_rescore_k(),
                         stream,
                     )?;
                 } else {
@@ -421,32 +554,72 @@ impl Draft {
                         token,
                         stream,
                     )?;
+                    draft_ops::markov_reduce(
+                        gpu,
+                        &self.own,
+                        mine,
+                        winner(row).offset(part * 8),
+                        m.candidates_for(part_n),
+                        stream,
+                    )?;
                 }
-                draft_ops::markov_reduce(
-                    gpu,
-                    &self.own,
-                    mine,
-                    winner(row).offset(part * 8),
-                    m.candidates_for(part_n),
-                    stream,
-                )?;
             }
-            parts::gather(gpu, comm, self.held, winner(row), b.recv, 8, 8, stream)?;
+            parts::gather(
+                gpu,
+                comm,
+                self.held,
+                winner(row),
+                b.recv,
+                rec_b,
+                rec_b,
+                stream,
+            )?;
         }
         let last = b.drafts.offset((rows - 1) * 4);
-        draft_ops::markov_close_count(
-            gpu,
-            &self.own,
-            m,
-            winner(rows - 1),
-            total_parts,
-            last,
-            stream,
-        )?;
+        if use_top2 {
+            draft_ops::markov_close_top2(
+                gpu,
+                &self.own,
+                winner(rows - 1),
+                total_parts,
+                last,
+                b.margins.offset((rows - 1) * 4),
+                stream,
+            )?;
+        } else {
+            draft_ops::markov_close_count(
+                gpu,
+                &self.own,
+                m,
+                winner(rows - 1),
+                total_parts,
+                last,
+                stream,
+            )?;
+        }
         if let Some(conf_w) = self.conf_w {
-            draft_ops::draft_confidence(
-                gpu, &self.own, b.x, m.embed, conf_w, b.drafts, b.conf, rows, token, hidden,
-                m.rank, m.vocab, stream,
+            let (m_ptr, m_gain) = if use_top2 {
+                (b.margins, super::draft_head::margin_gain())
+            } else {
+                (DevicePtr::NULL, 0.0)
+            };
+            draft_ops::draft_confidence_ptr_margin(
+                gpu,
+                &self.own,
+                b.x,
+                m.embed,
+                conf_w,
+                b.drafts,
+                b.conf,
+                rows,
+                token,
+                DevicePtr::NULL,
+                hidden,
+                m.rank,
+                m.vocab,
+                m_ptr,
+                m_gain,
+                stream,
             )?;
         }
         Ok(())

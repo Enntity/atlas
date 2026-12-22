@@ -42,12 +42,13 @@ pub(super) fn run(
     let Some(mut chunk_len) = p.queued_first_chunk.take() else {
         return false;
     };
+    let total = p.prompt_tokens.len();
     if p.paused.is_none()
-        && let Some(cap) = super::decode_share::max_chunk_while_decoding(!active.is_empty())
+        && let Some(cap) =
+            super::decode_share::max_chunk_while_decoding_for(!active.is_empty(), total)
     {
         chunk_len = chunk_len.min(cap);
     }
-    let total = p.prompt_tokens.len();
     let is_last = chunk_len >= total;
     if p.paused.is_none() {
         tracing::info!(

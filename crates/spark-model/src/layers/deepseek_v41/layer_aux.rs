@@ -234,6 +234,98 @@ impl Layer {
     }
 }
 
+/// Synthesize a valid `DV42` aux blob at block-aligned `cut` (`cut <= exact_len`)
+/// from an `exact_leaf` aux blob already in CPU RAM plus the 128-row BF16
+/// `tail_window` captured in-pass at `cut`. Zero GPU D2H for compressed KV.
+pub fn slice_aux_to_cut(
+    exact_blob: &[u8],
+    cut: usize,
+    tail_window: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    ensure!(
+        tail_window.len() == WINDOW_BYTES,
+        "deepseek_v41 slice_aux_to_cut: bad tail_window len {}",
+        tail_window.len()
+    );
+    let mut cur = 0usize;
+    let take = |cur: &mut usize, n: usize| -> Result<&[u8]> {
+        ensure!(*cur + n <= exact_blob.len(), "deepseek_v41 aux blob truncated");
+        let s = &exact_blob[*cur..*cur + n];
+        *cur += n;
+        Ok(s)
+    };
+    ensure!(take(&mut cur, 4)? == MAGIC, "deepseek_v41 aux bad magic");
+    let exact_len = u64::from_le_bytes(take(&mut cur, 8)?.try_into().unwrap()) as usize;
+    ensure!(
+        cut <= exact_len,
+        "deepseek_v41 slice_aux_to_cut: cut {cut} > exact_len {exact_len}"
+    );
+    let _exact_win = take(&mut cur, WINDOW_BYTES)?;
+    let has_comp = take(&mut cur, 1)?[0];
+
+    let comp_parts = if has_comp != 0 {
+        let ratio = u32::from_le_bytes(take(&mut cur, 4)?.try_into().unwrap()) as usize;
+        let open = u32::from_le_bytes(take(&mut cur, 4)?.try_into().unwrap()) as usize;
+        let groups = u64::from_le_bytes(take(&mut cur, 8)?.try_into().unwrap()) as usize;
+        ensure!(
+            ratio > 0 && cut.is_multiple_of(ratio),
+            "deepseek_v41 slice_aux_to_cut: cut {cut} not divisible by ratio {ratio}"
+        );
+        let keys = take(&mut cur, groups * FP4_KV_BYTES)?;
+        let ik_data = take(&mut cur, groups * IK_DATA_BYTES)?;
+        let ik_scales = take(&mut cur, groups * IK_SCALE_BYTES)?;
+        let open_b = open * HEAD_DIM * 4;
+        let _kv_st = take(&mut cur, open_b)?;
+        let _sc_st = take(&mut cur, open_b)?;
+        let cut_groups = cut / ratio;
+        ensure!(
+            cut_groups <= groups,
+            "deepseek_v41 slice_aux_to_cut: cut_groups {cut_groups} > groups {groups}"
+        );
+        Some((
+            ratio,
+            cut_groups,
+            &keys[..cut_groups * FP4_KV_BYTES],
+            &ik_data[..cut_groups * IK_DATA_BYTES],
+            &ik_scales[..cut_groups * IK_SCALE_BYTES],
+        ))
+    } else {
+        None
+    };
+
+    let hist_len = u64::from_le_bytes(take(&mut cur, 8)?.try_into().unwrap()) as usize;
+    let hist_bytes = take(&mut cur, hist_len * 4)?;
+    ensure!(cur == exact_blob.len(), "deepseek_v41 aux trailing bytes");
+    let cut_hist_len = hist_len.min(cut);
+    let cut_hist_bytes = &hist_bytes[..cut_hist_len * 4];
+
+    let comp_total = comp_parts
+        .map_or(0, |(_, _, k, d, s)| 16 + k.len() + d.len() + s.len());
+    let needed = 4 + 8 + WINDOW_BYTES + 1 + comp_total + 8 + cut_hist_bytes.len();
+    out.clear();
+    if out.capacity() < needed {
+        out.reserve_exact(needed);
+    } else if out.capacity() > needed + needed / 4 {
+        out.shrink_to(needed);
+    }
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&(cut as u64).to_le_bytes());
+    out.extend_from_slice(tail_window);
+    out.push(has_comp);
+    if let Some((ratio, cut_groups, k, d, s)) = comp_parts {
+        out.extend_from_slice(&(ratio as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(cut_groups as u64).to_le_bytes());
+        out.extend_from_slice(k);
+        out.extend_from_slice(d);
+        out.extend_from_slice(s);
+    }
+    out.extend_from_slice(&(cut_hist_len as u64).to_le_bytes());
+    out.extend_from_slice(cut_hist_bytes);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::super::state::next_compressed_capacity;

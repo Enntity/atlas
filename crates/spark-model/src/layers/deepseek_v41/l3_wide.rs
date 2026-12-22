@@ -16,10 +16,26 @@ use super::weights::{ExpertSlab, Slice};
 pub const L3_WIDE_L1_MAX_M: usize = 64;
 
 /// Maximum row count served by the 100% GPU-resident Wide L3 MoE kernels.
-pub const L3_WIDE_MAX_M: usize = 128;
+/// Covers C=1..C=4 short prefill bursts (148..640 tokens, beating bulk prefill
+/// by -51 ms at M=593), while handing C=8 (1192 tokens) to `PREFILL_FAST` +
+/// `w1w3_ef` (-219 ms vs L3_WIDE at M=1192).
+pub const L3_WIDE_MAX_M: usize = 640;
 
-/// Maximum `(row, chosen_expert)` pairs supported by `Dsv41MoeWideUnion` (`128 * 8`).
-pub const L3_WIDE_MAX_PAIRS: usize = 1024;
+/// Maximum `(row, chosen_expert)` pairs supported by `Dsv41MoeWideUnion` (`640 * 6 = 3840 <= 4096`).
+pub const L3_WIDE_MAX_PAIRS: usize = 4096;
+
+/// Minimum row count `M` in `17..=64` to prefer expert-major W2 (`dsv41_moe_down_wide_mx`,
+/// 271.5 GB/s contiguous DRAM streaming) over N-major fused W2 (`dsv41_moe_down_w9_wide_mx`).
+/// Override with `ATLAS_DSV41_WIDE_EM_MIN_M` (default `17` = expert-major wins across all 17..=64 on both TP=4 and TP=3).
+pub fn wide_em_min_m() -> usize {
+    static MIN_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_M.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_WIDE_EM_MIN_M")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(17)
+    })
+}
 
 /// Maximum experts supported by `Dsv41MoeWideUnion`.
 pub const L3_WIDE_MAX_EXPERTS: usize = 512;
@@ -74,6 +90,7 @@ pub fn moe_wide_mx(
         .arg_u32(m as u32)
         .arg_u32(s.top_k as u32)
         .arg_u32(s.experts as u32)
+        .arg_ptr(sc.live_mask)
         .launch(stream)?;
     let max_active = pairs.min(s.experts);
     let null = DevicePtr::NULL;
@@ -103,9 +120,14 @@ pub fn moe_wide_mx(
         .arg_u32(slab.code_mat_stride as u32)
         .arg_ptr(slab.scale_exc)
         .launch(stream)?;
-    KernelLaunch::new(gpu, k.moe_down_wide_mx)
+    let (down_kern, down_blk) = if inter_part == 768 {
+        (k.moe_down_wide_k12_mx, 256u32)
+    } else {
+        (k.moe_down_wide_mx, 192u32)
+    };
+    KernelLaunch::new(gpu, down_kern)
         .grid([(s.hidden / 32) as u32, max_active as u32, 1])
-        .block([192, 1, 1])
+        .block([down_blk, 1, 1])
         .arg_ptr(sc.inner_q)
         .arg_ptr(sc.inner_sf)
         .arg_ptr(slab.base)
@@ -133,9 +155,41 @@ pub fn moe_wide_mx(
         .launch(stream)
 }
 
+    /// Run M-split fused L1 shared-expert gate/up + SwiGLU -> MXFP8 (`17 <= m <= 64`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_shared_up_wide_mx(
+    gpu: &dyn GpuBackend,
+    k: &L3Kernels,
+    sc: &L3Scratch,
+    shared_l1: [Slice; 3],
+    m: usize,
+    inter_part: usize,
+    s: &Shape,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, k.moe_shared_up_mx_wide)
+        .grid([(inter_part / 32) as u32, div_ceil(m as u32, 16), 1])
+        .block([256, 1, 1])
+        .arg_ptr(sc.act_q)
+        .arg_ptr(sc.act_sf)
+        .arg_ptr(shared_l1[0].data)
+        .arg_ptr(shared_l1[0].scales)
+        .arg_ptr(shared_l1[1].data)
+        .arg_ptr(shared_l1[1].scales)
+        .arg_ptr(sc.shared_q)
+        .arg_ptr(sc.shared_sf)
+        .arg_u32(m as u32)
+        .arg_u32(inter_part as u32)
+        .arg_u32(s.hidden as u32)
+        .arg_f32(s.swiglu_limit)
+        .launch(stream)
+}
+
 /// Fused routed (L3 FP4) + shared (L1 FP8) Wide SM121 L3 MoE (`17 <= m <= 64`,
-/// `inter_part == 576`) in 3 launches total: `moe_union_wide` -> fused `moe_up_mx_wide`
-/// -> software-pipelined 9-warp `moe_down_w9_wide_mx` directly into `SublayerParts`.
+/// `inter_part == 576 | 768`) in 4 launches with zero `wide_pair_out` DRAM
+/// traffic: `moe_union_wide` (with `sc.live_mask` DeadRows skipping + `wide_row_pair`)
+/// -> M-split `moe_shared_up_mx_wide` -> pure-routed `moe_up_mx_wide` -> fused
+/// `moe_down_w9_wide_mx` / `moe_down_w12_wide_mx` directly into `SublayerParts`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_wide_fused_mx(
     gpu: &dyn GpuBackend,
@@ -173,23 +227,41 @@ pub fn moe_wide_fused_mx(
         .arg_u32(m as u32)
         .arg_u32(s.top_k as u32)
         .arg_u32(s.experts as u32)
+        .arg_ptr(sc.live_mask)
         .launch(stream)?;
     let max_active = pairs.min(s.experts);
+    let null = DevicePtr::NULL;
+    KernelLaunch::new(gpu, k.moe_shared_up_mx_wide)
+        .grid([(inter_part / 32) as u32, div_ceil(m as u32, 16), 1])
+        .block([256, 1, 1])
+        .arg_ptr(sc.act_q)
+        .arg_ptr(sc.act_sf)
+        .arg_ptr(shared_l1[0].data)
+        .arg_ptr(shared_l1[0].scales)
+        .arg_ptr(shared_l1[1].data)
+        .arg_ptr(shared_l1[1].scales)
+        .arg_ptr(sc.shared_q)
+        .arg_ptr(sc.shared_sf)
+        .arg_u32(m as u32)
+        .arg_u32(inter_part as u32)
+        .arg_u32(s.hidden as u32)
+        .arg_f32(s.swiglu_limit)
+        .launch(stream)?;
     KernelLaunch::new(gpu, k.moe_up_mx_wide)
-        .grid([(inter_part / 32) as u32, (max_active + 1) as u32, 1])
+        .grid([(inter_part / 32) as u32, max_active as u32, 1])
         .block([256, 1, 1])
         .arg_ptr(sc.act_q)
         .arg_ptr(sc.act_sf)
         .arg_ptr(slab.base)
         .arg_ptr(sc.moe_union)
-        .arg_ptr(shared_l1[0].data)
-        .arg_ptr(shared_l1[0].scales)
-        .arg_ptr(shared_l1[1].data)
-        .arg_ptr(shared_l1[1].scales)
+        .arg_ptr(null)
+        .arg_ptr(null)
+        .arg_ptr(null)
+        .arg_ptr(null)
         .arg_ptr(sc.inner_q)
         .arg_ptr(sc.inner_sf)
-        .arg_ptr(sc.shared_q)
-        .arg_ptr(sc.shared_sf)
+        .arg_ptr(null)
+        .arg_ptr(null)
         .arg_u32(m as u32)
         .arg_u32(inter_part as u32)
         .arg_u32(s.hidden as u32)
@@ -251,7 +323,7 @@ pub fn fp8_gemm_mx_wide(
         (1..=L3_WIDE_L1_MAX_M).contains(&m) && n.is_multiple_of(8) && cols.is_multiple_of(64),
         "dsv41_fp8_gemm_mx_wide: m={m} n={n} k={cols}"
     );
-    let (kern, grid_x) = if n >= 2048 && n.is_multiple_of(32) && cols <= 2048 {
+    let (kern, grid_x) = if n >= 2048 && n.is_multiple_of(32) && cols < 1024 {
         (k.fp8_gemm_mx_wide_n32, (n / 32) as u32)
     } else {
         (k.fp8_gemm_mx_wide, (n / 8) as u32)

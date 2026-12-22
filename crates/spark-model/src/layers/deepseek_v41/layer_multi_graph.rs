@@ -179,35 +179,40 @@ impl Layer {
             &self.block.shared.scratch,
         );
         let n = states.len();
-        let mut seq_states: Vec<&mut SeqState> = states
-            .iter_mut()
-            .map(|st| {
+        ensure!(
+            n <= 32 && r_total <= 64,
+            "deepseek_v41: multi_graph stack bounds n={n} r_total={r_total}"
+        );
+        let mut seq_states: Vec<&mut SeqState> = Vec::with_capacity(n);
+        for st in states.iter_mut() {
+            seq_states.push(
                 st.as_any_mut()
                     .downcast_mut::<SeqState>()
-                    .context("deepseek_v41: multi_graph state type mismatch")
-            })
-            .collect::<Result<_>>()?;
+                    .context("deepseek_v41: multi_graph state type mismatch")?,
+            );
+        }
 
         // Check handoff compressed keys & table ptrs left by the preceding key/index source.
-        let (compressed_ptrs, table_base) = {
+        let mut compressed_ptrs = [0u64; 32];
+        let table_base = {
             let handoff = self.block.shared.handoff.lock().expect("handoff");
             if handoff.rows.len() < r_total {
                 return Ok(false);
             }
-            let mut comp = Vec::with_capacity(n);
             for i in 0..n {
                 let ptr = handoff.rows[off[i] + ks[i] - 1].compressed;
                 if ptr.is_null() {
                     return Ok(false);
                 }
-                comp.push(ptr.0);
+                compressed_ptrs[i] = ptr.0;
             }
-            (comp, handoff.table_ptr())
+            handoff.table_ptr()
         };
 
         // Slot 0: front_multi_rows (`slot_ptrs[r_total]`, `row_pos[r_total]`).
-        let mut front_meta = Vec::with_capacity(r_total * 12);
-        let mut row_pos = Vec::with_capacity(r_total);
+        let mut front_buf = [0u8; 64 * 12];
+        let mut row_pos = [0u32; 64];
+        let mut f_pos = 0usize;
         for i in 0..n {
             let (k_rows, row0, pos) = (ks[i], off[i], start_positions[i]);
             seq_states[i].restore_window(gpu, k.cache.window_restore, stream)?;
@@ -218,52 +223,62 @@ impl Layer {
                 } else {
                     sc.key.offset((row0 + r) * HEAD_DIM * 2)
                 };
-                front_meta.extend_from_slice(&slot.0.to_le_bytes());
-                row_pos.push((pos + r) as u32);
+                front_buf[f_pos..f_pos + 8].copy_from_slice(&slot.0.to_le_bytes());
+                f_pos += 8;
+                row_pos[row0 + r] = (pos + r) as u32;
             }
         }
-        for &rp in &row_pos {
-            front_meta.extend_from_slice(&rp.to_le_bytes());
+        for &rp in &row_pos[..r_total] {
+            front_buf[f_pos..f_pos + 4].copy_from_slice(&rp.to_le_bytes());
+            f_pos += 4;
         }
-        sc.stage_multi_meta_bank(gpu, 0, self.block.index, 0, &front_meta, stream)?;
+        sc.stage_multi_meta_bank(gpu, 0, self.block.index, 0, &front_buf[..f_pos], stream)?;
 
         // Slot 1: unroll_windows_multi (always populated when any k > 1).
         if ks.iter().any(|&kr| kr > 1) {
-            let mut unroll_meta = Vec::with_capacity(n * 40);
-            unroll_meta.extend(seq_states.iter().flat_map(|st| st.window.0.to_le_bytes()));
-            unroll_meta.extend((0..n).flat_map(|i| {
-                sc.chunk_keys
-                    .offset(i * slot_stride * HEAD_DIM * 2)
-                    .0
-                    .to_le_bytes()
-            }));
-            unroll_meta.extend(
-                seq_states
-                    .iter()
-                    .flat_map(|st| st.kept_window.0.to_le_bytes()),
-            );
-            unroll_meta.extend(off[..n].iter().flat_map(|&r0| (r0 as u32).to_le_bytes()));
-            unroll_meta.extend(
-                start_positions
-                    .iter()
-                    .flat_map(|&p| (p as u32).to_le_bytes()),
-            );
-            unroll_meta.extend(ks.iter().flat_map(|&kr| (kr as u32).to_le_bytes()));
-            unroll_meta.extend(
-                ks.iter()
-                    .flat_map(|&kr| (if kr <= KEPT_ROWS { kr } else { 0 } as u32).to_le_bytes()),
-            );
-            sc.stage_multi_meta_bank(gpu, 0, self.block.index, 1, &unroll_meta, stream)?;
+            let mut u_buf = [0u8; 32 * 40];
+            let mut u_pos = 0usize;
+            for st in &seq_states {
+                u_buf[u_pos..u_pos + 8].copy_from_slice(&st.window.0.to_le_bytes());
+                u_pos += 8;
+            }
+            for i in 0..n {
+                let ptr = sc.chunk_keys.offset(i * slot_stride * HEAD_DIM * 2).0;
+                u_buf[u_pos..u_pos + 8].copy_from_slice(&ptr.to_le_bytes());
+                u_pos += 8;
+            }
+            for st in &seq_states {
+                u_buf[u_pos..u_pos + 8].copy_from_slice(&st.kept_window.0.to_le_bytes());
+                u_pos += 8;
+            }
+            for &r0 in &off[..n] {
+                u_buf[u_pos..u_pos + 4].copy_from_slice(&(r0 as u32).to_le_bytes());
+                u_pos += 4;
+            }
+            for &p in start_positions {
+                u_buf[u_pos..u_pos + 4].copy_from_slice(&(p as u32).to_le_bytes());
+                u_pos += 4;
+            }
+            for &kr in ks {
+                u_buf[u_pos..u_pos + 4].copy_from_slice(&(kr as u32).to_le_bytes());
+                u_pos += 4;
+            }
+            for &kr in ks {
+                let kp = if kr <= KEPT_ROWS { kr } else { 0 } as u32;
+                u_buf[u_pos..u_pos + 4].copy_from_slice(&kp.to_le_bytes());
+                u_pos += 4;
+            }
+            sc.stage_multi_meta_bank(gpu, 0, self.block.index, 1, &u_buf[..u_pos], stream)?;
         }
 
         // Slot 2: attn_index_multi + launch_multi_attn.
-        let mut ka_ptrs = vec![0u64; r_total];
-        let mut kb_ptrs = vec![0u64; r_total];
-        let mut chosen_ptrs = vec![0u64; n];
-        let mut row_keys = vec![0u32; r_total];
-        let mut row_seq = vec![0u32; r_total];
-        let mut row_local = vec![0u32; r_total];
-        let mut row_is_ring = vec![0u32; r_total];
+        let mut ka_ptrs = [0u64; 64];
+        let mut kb_ptrs = [0u64; 64];
+        let mut chosen_ptrs = [0u64; 32];
+        let mut row_keys = [0u32; 64];
+        let mut row_seq = [0u32; 64];
+        let mut row_local = [0u32; 64];
+        let mut row_is_ring = [0u32; 64];
         for i in 0..n {
             let (k_rows, row0, pos) = (ks[i], off[i], start_positions[i]);
             let window = if k_rows == 1 {
@@ -289,26 +304,49 @@ impl Layer {
             seq_states[i].kept = (k_rows > 1 && k_rows <= KEPT_ROWS).then_some((pos, k_rows));
             seq_states[i].len = pos + k_rows;
         }
-        let mut attn_meta = Vec::with_capacity((r_total * 2 + n) * 8 + (r_total * 5 + n * 2) * 4);
-        attn_meta.extend(ka_ptrs.iter().flat_map(|p| p.to_le_bytes()));
-        attn_meta.extend(kb_ptrs.iter().flat_map(|p| p.to_le_bytes()));
-        attn_meta.extend(chosen_ptrs.iter().flat_map(|p| p.to_le_bytes()));
-        attn_meta.extend(row_keys.iter().flat_map(|v| v.to_le_bytes()));
-        attn_meta.extend(row_pos.iter().flat_map(|v| v.to_le_bytes()));
-        attn_meta.extend(
-            start_positions
-                .iter()
-                .flat_map(|&p| (p as u32).to_le_bytes()),
-        );
-        attn_meta.extend(
-            seq_states
-                .iter()
-                .flat_map(|st| (st.swa_floor as u32).to_le_bytes()),
-        );
-        attn_meta.extend(row_seq.iter().flat_map(|v| v.to_le_bytes()));
-        attn_meta.extend(row_local.iter().flat_map(|v| v.to_le_bytes()));
-        attn_meta.extend(row_is_ring.iter().flat_map(|v| v.to_le_bytes()));
-        sc.stage_multi_meta_bank(gpu, 0, self.block.index, 2, &attn_meta, stream)?;
+        let mut a_buf = [0u8; (64 * 2 + 32) * 8 + (64 * 5 + 32 * 2) * 4];
+        let mut a_pos = 0usize;
+        for &p in &ka_ptrs[..r_total] {
+            a_buf[a_pos..a_pos + 8].copy_from_slice(&p.to_le_bytes());
+            a_pos += 8;
+        }
+        for &p in &kb_ptrs[..r_total] {
+            a_buf[a_pos..a_pos + 8].copy_from_slice(&p.to_le_bytes());
+            a_pos += 8;
+        }
+        for &p in &chosen_ptrs[..n] {
+            a_buf[a_pos..a_pos + 8].copy_from_slice(&p.to_le_bytes());
+            a_pos += 8;
+        }
+        for &v in &row_keys[..r_total] {
+            a_buf[a_pos..a_pos + 4].copy_from_slice(&v.to_le_bytes());
+            a_pos += 4;
+        }
+        for &v in &row_pos[..r_total] {
+            a_buf[a_pos..a_pos + 4].copy_from_slice(&v.to_le_bytes());
+            a_pos += 4;
+        }
+        for &p in start_positions {
+            a_buf[a_pos..a_pos + 4].copy_from_slice(&(p as u32).to_le_bytes());
+            a_pos += 4;
+        }
+        for st in &seq_states {
+            a_buf[a_pos..a_pos + 4].copy_from_slice(&(st.swa_floor as u32).to_le_bytes());
+            a_pos += 4;
+        }
+        for &v in &row_seq[..r_total] {
+            a_buf[a_pos..a_pos + 4].copy_from_slice(&v.to_le_bytes());
+            a_pos += 4;
+        }
+        for &v in &row_local[..r_total] {
+            a_buf[a_pos..a_pos + 4].copy_from_slice(&v.to_le_bytes());
+            a_pos += 4;
+        }
+        for &v in &row_is_ring[..r_total] {
+            a_buf[a_pos..a_pos + 4].copy_from_slice(&v.to_le_bytes());
+            a_pos += 4;
+        }
+        sc.stage_multi_meta_bank(gpu, 0, self.block.index, 2, &a_buf[..a_pos], stream)?;
         Ok(true)
     }
 

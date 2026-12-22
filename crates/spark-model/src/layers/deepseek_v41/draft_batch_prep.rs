@@ -134,8 +134,8 @@ impl Draft {
         for part in self.held.range() {
             let w_l1 = self.main_proj_l1[part].expect("held L1 main_proj");
             let r = self.held.padded_row_range(hidden, 16, part);
-            for row0 in (0..total).step_by(l3::L3_DECODE_MAX_M) {
-                let sub = (total - row0).min(l3::L3_DECODE_MAX_M);
+            for row0 in (0..total).step_by(l3::L3_WIDE_L1_MAX_M) {
+                let sub = (total - row0).min(l3::L3_WIDE_L1_MAX_M);
                 let out = b.projected.offset((part * total + row0) * stride_n * 2);
                 l3::fp8_gemv_mx(
                     gpu,
@@ -180,7 +180,7 @@ impl Draft {
             draft_ops::rows_of_parts(gpu, &self.own, b.projected, b.main, total, stride_n, stream)?;
         }
         self.norm(gpu, b.main, self.main_norm, b.main_normed, total, stream)?;
-        let use_keys_mx = (1..=l3::L3_DECODE_MAX_M).contains(&total)
+        let use_keys_mx = (1..=l3::L3_WIDE_L1_MAX_M).contains(&total)
             && self.stages.iter().all(|st| st.l1_for(total).is_some());
         if use_keys_mx {
             let sc = &self.stages[0].shared.scratch.l3;

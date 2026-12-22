@@ -341,6 +341,7 @@ impl Block {
             )?;
         }
         if rows <= L3_WIDE_L1_MAX_M
+            && rows < super::l3_wide::wide_em_min_m()
             && matches!(part_rows, 576 | 768)
             && let Some(shared_l1) = self.weights.l1.as_ref().and_then(|l1| l1.shared[part])
         {
@@ -349,45 +350,18 @@ impl Block {
                 stream,
             )?;
         } else {
-            let gate_up = super::moe_grouped::GateUp {
-                base: sc.shared_gate_up,
-                up_offset: rows * part_rows,
-                row_stride: part_rows,
-            };
-            let up = sc.shared_gate_up.offset(rows * part_rows * 2);
             if rows <= L3_WIDE_L1_MAX_M
-                && let Some([sw1_l1, sw3_l1, sw2_l1]) =
-                    self.weights.l1.as_ref().and_then(|l1| l1.shared[part])
+                && let Some(shared_l1) = self.weights.l1.as_ref().and_then(|l1| l1.shared[part])
             {
-                l3::fp8_gemv_two_mx(
-                    gpu,
-                    &k.l3,
-                    sc.l3.act_q,
-                    sc.l3.act_sf,
-                    (sw1_l1, sc.shared_gate_up, part_rows, part_rows),
-                    (sw3_l1, up, part_rows, part_rows),
-                    rows,
-                    s.hidden,
-                    stream,
-                )?;
-                super::moe_grouped::activate_codes(
-                    gpu,
-                    &k.moe,
-                    gate_up,
-                    DevicePtr::NULL,
-                    sc.l3.shared_q,
-                    sc.l3.shared_sf,
-                    rows,
-                    part_rows,
-                    s.swiglu_limit,
-                    stream,
+                super::l3_wide::moe_shared_up_wide_mx(
+                    gpu, &k.l3, &sc.l3, shared_l1, rows, part_rows, s, stream,
                 )?;
                 l3::fp8_gemv_mx(
                     gpu,
                     &k.l3,
                     sc.l3.shared_q,
                     sc.l3.shared_sf,
-                    sw2_l1,
+                    shared_l1[2],
                     sc.shared_out,
                     rows,
                     s.hidden,
@@ -397,6 +371,12 @@ impl Block {
                     stream,
                 )?;
             } else {
+                let gate_up = super::moe_grouped::GateUp {
+                    base: sc.shared_gate_up,
+                    up_offset: rows * part_rows,
+                    row_stride: part_rows,
+                };
+                let up = sc.shared_gate_up.offset(rows * part_rows * 2);
                 let [sw1, sw3, sw2] = self
                     .gemm
                     .as_ref()

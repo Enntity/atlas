@@ -86,7 +86,7 @@ impl Draft {
         };
         // A stage attends over a window only, which is not YaRN-scaled.
         let freqs = ladder(gpu, config, shape.rope, 0, config.window_rope_theta)?;
-        let blocks = (0..stages)
+        let mut blocks = (0..stages)
             .map(|stage| {
                 let name = format!("mtp.{stage}");
                 let weights = BlockWeights::load_named(
@@ -184,7 +184,7 @@ impl Draft {
         let v_range = held.held_vocab_range(vocab);
         let (first_h, rows_h) = (v_range.start, v_range.len());
         let max_cands = markov.candidates_for(markov.max_share(held));
-        let max_m_bytes = max_cands * 8;
+        let max_m_bytes = max_cands * 16;
         let projected_width = held.total * held.padded_row_stride(hidden, 16);
         let (draft_b, conf_b) = Buffers::read_layout(max_rows);
         let read = Seen::alloc(gpu, draft_b + conf_b)?;
@@ -211,7 +211,8 @@ impl Draft {
             normed: bf16(max_rows * hidden)?,
             logits: gpu.alloc(rows_h * max_rows * 4)?,
             found: gpu.alloc(held.count * MAX_BATCH * max_m_bytes)?,
-            winners: gpu.alloc(max_rows * PARTS * 8)?,
+            winners: gpu.alloc(max_rows * PARTS * 16)?,
+            margins: gpu.alloc(max_rows * 4)?,
             drafts: read.at,
             conf: read.at.offset(draft_b),
             tree_found: gpu.alloc(
@@ -227,6 +228,16 @@ impl Draft {
                     * super::super::draft_tree_dsv41::TREE_REC_BYTES,
             )?,
             tree_parents: gpu.alloc(super::super::draft_tree_dsv41::TREE_MAX_PARENTS * 4)?,
+            local_cands: gpu.alloc(
+                held.total
+                    * max_rows
+                    * super::super::draft_ops_batch::MARKOV_LOCAL_K
+                    * 8,
+            )?,
+            tree_local_out: Seen::alloc(
+                gpu,
+                super::super::draft_ops_batch::TREE_LOCAL_OUT_BYTES,
+            )?,
             read,
         };
         // Pre-fill noise token embeddings in rows 1..rows of every batch slot and 1..MAX_SINGLE_ROWS.
@@ -321,6 +332,66 @@ impl Draft {
         } else {
             None
         };
+        // Populate L2 prefetch ranges on the 3 DSpark stages (mirroring `layer_load.rs`)
+        // so DSpark RDMA gathers/AllReduces warm the next projection & draft LM head in L2.
+        {
+            let part = held.first;
+            let part_heads = held.heads_range(shape.heads, shape.o_groups, part).len();
+            let part_groups = held.group_range(shape.o_groups, part).len();
+            let wqb_bytes = part_heads * HEAD_DIM * shape.q_rank;
+            let woa_bytes =
+                part_groups * shape.o_rank * (shape.heads / shape.o_groups * HEAD_DIM);
+            let wob_bytes = shape.hidden * part_groups * shape.o_rank;
+            let gate_bytes = shape.experts * shape.hidden * 2;
+            let sh_bytes = held.part_even(shape.inter) * shape.hidden;
+            for blk in &mut blocks {
+                if let Some(l1) = blk.weights.l1.as_ref() {
+                    let opt = |s: Option<Slice>, n| s.map_or((DevicePtr::NULL, 0), |w| (w.data, n));
+                    blk.attn_l2pf = [
+                        opt(l1.wq_b[part], wqb_bytes),
+                        opt(l1.wo_a[part], woa_bytes),
+                        opt(l1.wo_b_columns[part], wob_bytes),
+                        (DevicePtr::NULL, 0),
+                    ];
+                    let gate = l1.gate_l2.unwrap_or(blk.weights.moe.gate);
+                    let [s1, s3, s2] = l1.shared[part].map_or([(DevicePtr::NULL, 0); 3], |sh| {
+                        [
+                            (sh[0].data, sh_bytes),
+                            (sh[1].data, sh_bytes),
+                            (sh[2].data, sh_bytes),
+                        ]
+                    });
+                    blk.ffn_l2pf = [(gate, gate_bytes), s1, s3, s2];
+                }
+            }
+            for i in 0..blocks.len().saturating_sub(1) {
+                let next = blocks[i + 1].weights.l1.as_ref().map(|l1| {
+                    let wqa_bytes = l1.wq_a_rows * shape.hidden;
+                    let wkv_bytes = l1.wkv_rows * shape.hidden;
+                    let wqb = l1.wq_b[part].map_or((DevicePtr::NULL, 0), |w| (w.data, wqb_bytes));
+                    [
+                        (l1.wq_a.data, wqa_bytes),
+                        (l1.wkv.data, wkv_bytes),
+                        wqb,
+                        (DevicePtr::NULL, 0),
+                    ]
+                });
+                if let Some(ranges) = next {
+                    blocks[i].next_l2pf = ranges;
+                }
+            }
+            if let Some(last_blk) = blocks.last_mut() {
+                let tiles = (rows_h / 16) * (hidden / 64);
+                let head_pf = if let Some(fp4) = head_fp4 {
+                    (fp4.data, (tiles * 512).min(8 * 1024 * 1024))
+                } else if let Some(fp6) = head_fp6 {
+                    (fp6.lo, (tiles * 512).min(8 * 1024 * 1024))
+                } else {
+                    (DevicePtr::NULL, 0)
+                };
+                last_blk.next_l2pf = [head_pf, (DevicePtr::NULL, 0), (DevicePtr::NULL, 0), (DevicePtr::NULL, 0)];
+            }
+        }
         Ok(Self {
             shape,
             held,
@@ -332,6 +403,7 @@ impl Draft {
             main_norm: tensor(store, "mtp.0.main_norm.weight", WeightDtype::BF16)?,
             norm: tensor(store, &format!("{last}.norm.weight"), WeightDtype::BF16)?,
             embed,
+            head_bf16: head,
             head: head_fp8,
             head_fp6,
             head_fp4,
@@ -359,12 +431,46 @@ impl Draft {
                 8,
                 true,
             ),
+            chain_tail_graphs: crate::model::verify_pieces::Pieces::new(
+                "dsv41_draft_chain_tail",
+                "(start, rows)",
+                8,
+                true,
+            ),
+            batch_graphs: crate::model::verify_pieces::Pieces::new(
+                "dsv41_draft_batch",
+                "(batch, rows, m_rounds)",
+                32,
+                true,
+            ),
             last_tree: std::sync::Mutex::new(None),
+            last_linear_feats: std::sync::Mutex::new(Vec::new()),
         })
     }
 
+    /// Draft LM-head precision policy (`ATLAS_DSV41_DRAFT_HEAD`: `fp4` default,
+    /// `tree_fp6` for FP6 on single-seq tree + FP4 on batch, `fp6` everywhere).
+    fn prefer_fp6_head(is_tree: bool) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            Fp4,
+            TreeFp6,
+            Fp6,
+        }
+        static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+        match *MODE.get_or_init(|| match std::env::var("ATLAS_DSV41_DRAFT_HEAD").as_deref() {
+            Ok("fp6") => Mode::Fp6,
+            Ok("tree_fp6") => Mode::TreeFp6,
+            _ => Mode::Fp4,
+        }) {
+            Mode::Fp4 => false,
+            Mode::TreeFp6 => is_tree,
+            Mode::Fp6 => true,
+        }
+    }
+
     /// Project `sc.act_q/act_sf` (`[rows, hidden]`) through fast MXFP4 draft head
-    /// (`84 MB/rank`, falling back to shared `head_fp6`).
+    /// (`84 MB/rank`, falling back to shared `head_fp6`), honoring `ATLAS_DSV41_DRAFT_HEAD`.
     pub(in super::super) fn project_head_l3(
         &self,
         gpu: &dyn GpuBackend,
@@ -372,10 +478,23 @@ impl Draft {
         logits: impl Fn(usize) -> DevicePtr,
         stream: u64,
     ) -> Result<()> {
+        self.project_head_l3_mode(gpu, rows, false, logits, stream)
+    }
+
+    /// Like [`Self::project_head_l3`] with explicit `is_tree` selector.
+    pub(in super::super) fn project_head_l3_mode(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: usize,
+        is_tree: bool,
+        logits: impl Fn(usize) -> DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
         let hidden = self.shape.hidden;
         let sc = &self.stages[0].shared.scratch.l3;
         let mut tile_off = 0usize;
-        if let Some(fp4) = self.head_fp4 {
+        let use_fp6 = Self::prefer_fp6_head(is_tree) && self.head_fp6.is_some();
+        if !use_fp6 && let Some(fp4) = self.head_fp4 {
             for part in self.held.range() {
                 let part_n = self.held.vocab_range(self.markov.vocab, part).len();
                 let part_tiles = (part_n / 16) * (hidden / 64);

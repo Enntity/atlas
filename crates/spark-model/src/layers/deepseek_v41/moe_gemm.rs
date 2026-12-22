@@ -31,7 +31,7 @@ use super::weights::ExpertSlab;
 
 /// The fewest rows a batch's routed experts go through these with, unless
 /// `ATLAS_DSV41_EXPERT_GEMM_ROWS` names another (0 for never).
-const EXPERT_GEMM_ROWS: usize = 256;
+const EXPERT_GEMM_ROWS: usize = 129;
 
 /// A tile's pairs, a block's threads and its shared memory
 /// (`MXG_THREADS`, `MXG_SHARED` in `dsv41_mxg.cu`).

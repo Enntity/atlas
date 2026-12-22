@@ -276,6 +276,91 @@ impl Index {
         }
         best_full.or(best_short).map(|(_, at)| at)
     }
+
+    /// Like [`Self::find`], matching the suffix of `[ctx..., extra...]` against
+    /// ONLY the committed prefix `ctx` (never indexing speculative `extra`),
+    /// requiring `prompt_match` tokens in the prompt or `reply_match` in the reply.
+    fn find_ext(
+        &mut self,
+        ctx: Context,
+        extra: &[u32],
+        k: usize,
+        prompt_match: usize,
+        reply_match: usize,
+    ) -> Option<usize> {
+        let ctx_len = ctx.len();
+        let ext_len = ctx_len + extra.len();
+        if k == 0 || ctx_len <= self.n || ext_len < self.n {
+            return None;
+        }
+        self.sync(ctx);
+        let ext_at = |i: usize| -> u32 {
+            if i < ctx_len {
+                ctx.at(i)
+            } else {
+                extra[i - ctx_len]
+            }
+        };
+        let tail = ext_len - 1;
+        let h = crate::ngram::hash_tokens((tail + 1 - self.n..=tail).map(ext_at));
+        let key = (h ^ (h >> 32)) as u32;
+        let mut e = self.head.get(&key).copied().unwrap_or(NONE);
+        let mut best_full: Option<(usize, usize)> = None;
+        let mut best_short: Option<(usize, usize)> = None;
+        for _ in 0..MAX_HOPS {
+            if e == NONE {
+                break;
+            }
+            let at = e as usize;
+            let req = if reply_match > prompt_match && self.in_reply(at) {
+                reply_match
+            } else {
+                prompt_match
+            }
+            .max(self.n);
+            if at + 1 >= req
+                && ext_len >= req
+                && (0..req).all(|i| ctx.at(at - i) == ext_at(tail - i))
+            {
+                let mut mlen = req;
+                let max_ext = at.min(tail).min(MAX_SUFFIX_EXTEND);
+                while mlen < max_ext && ctx.at(at - mlen) == ext_at(tail - mlen) {
+                    mlen += 1;
+                }
+                if at + k < ctx_len {
+                    if best_full.is_none_or(|(best_len, _)| mlen > best_len) {
+                        best_full = Some((mlen, at));
+                        if mlen >= MAX_SUFFIX_EXTEND {
+                            break;
+                        }
+                    }
+                } else if best_short.is_none_or(|(best_len, _)| mlen > best_len) {
+                    best_short = Some((mlen, at));
+                }
+            }
+            e = self.prev[at];
+        }
+        best_full.or(best_short).map(|(_, at)| at)
+    }
+}
+
+/// Like [`copy_after`], reading `k` continuation tokens after `e` over
+/// `[ctx..., extra...]` (and continuing over the copy itself if needed).
+fn copy_after_ext(ctx: Context, extra: &[u32], e: usize, k: usize) -> Vec<u32> {
+    let ctx_len = ctx.len();
+    let ext_len = ctx_len + extra.len();
+    let mut out = Vec::with_capacity(k);
+    for p in e + 1..e + 1 + k {
+        let token = if p < ctx_len {
+            ctx.at(p)
+        } else if p < ext_len {
+            extra[p - ctx_len]
+        } else {
+            out[p - ext_len]
+        };
+        out.push(token);
+    }
+    out
 }
 
 /// The `k` tokens after position `e`, continuing over the copy itself past
@@ -308,6 +393,8 @@ fn merge(copy: &[u32], copy_conf: f32, drafts: &mut Vec<u32>, conf: &mut Vec<f32
 #[derive(Debug, Default)]
 pub(crate) struct CopyState {
     index: Option<Index>,
+    /// Dedicated n=4 index for zero-downside DeepSeek-V4.1 tail & tree grafting.
+    graft_index: Option<Index>,
     /// Context length of the last offer (one offer a round).
     offered: usize,
     /// The last settled copy round kept fewer than all of its drafts.
@@ -324,6 +411,11 @@ pub(crate) struct CopyState {
     rounds: [u64; 2],
     drafted: [u64; 2],
     accepted: [u64; 2],
+    /// DeepSeek-V4.1 hybrid copy-grafting counters (tail extensions & tree branches).
+    pub(super) graft_tail_rounds: u64,
+    pub(super) graft_tail_tokens: u64,
+    pub(super) graft_tree_rounds: u64,
+    pub(super) graft_tree_nodes: u64,
 }
 
 impl CopyState {
@@ -427,18 +519,25 @@ pub(super) fn settle(state: &mut CopyState, conf: &[f32], drafted: usize, accept
     state.accepted[source] += accepted as u64;
 }
 
-/// The request's copy line after its `Done:` line (copy rounds only).
+/// The request's copy line after its `Done:` line (copy rounds or grafts).
 pub(super) fn log_done(state: &CopyState) {
-    if state.rounds.iter().any(|&r| r > 0) {
+    if state.rounds.iter().any(|&r| r > 0)
+        || state.graft_tail_rounds > 0
+        || state.graft_tree_rounds > 0
+    {
         let [p, r] = [0, 1].map(|i| (state.rounds[i], state.drafted[i], state.accepted[i]));
         tracing::info!(
-            "COPY DRAFTS prompt rounds={} drafted={} accepted={} reply rounds={} drafted={} accepted={}",
+            "COPY DRAFTS prompt rounds={} drafted={} accepted={} reply rounds={} drafted={} accepted={} graft_tail={}/{} graft_tree={}/{}",
             p.0,
             p.1,
             p.2,
             r.0,
             r.1,
-            r.2
+            r.2,
+            state.graft_tail_rounds,
+            state.graft_tail_tokens,
+            state.graft_tree_rounds,
+            state.graft_tree_nodes,
         );
     }
 }

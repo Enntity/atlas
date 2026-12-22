@@ -489,16 +489,6 @@ static __device__ __forceinline__ void cq_attn_halfregq_impl(
     const float sink0 = __ldg(attn_sink + h_base + g) * kLog2E;
     const float sink1 = __ldg(attn_sink + h_base + g + 8) * kLog2E;
 
-    const int q_ld_row = h_base + (lane & 15), q_ld_swz = q_ld_row & 7, q_ld_c1 = (lane >> 4);
-    const int k_ld_r0 = ((lane >> 4) * 8) + (lane & 7);
-    const int k_ld_r1 = 16 + k_ld_r0;
-    const int k_ld_swz0 = k_ld_r0 & 7;
-    const int k_ld_c1 = (lane >> 3) & 1;
-    const int v_ld_row0 = (lane & 15), v_ld_swz = v_ld_row0 & 7, v_ld_c1 = (lane >> 4);
-    const int d_warp_c = sw * 32;
-    float* r0p = &smRed[(h_base + g) * 2];
-    float* r1p = &smRed[(h_base + g + 8) * 2];
-
     #pragma unroll 1
     for (int m = m0; m < m_end; ++m) {
         if (m > m0) __syncthreads();
@@ -560,11 +550,14 @@ static __device__ __forceinline__ void cq_attn_halfregq_impl(
         }
 
         unsigned int q0[8], q1[8], q2[8], q3[8];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int dc = k * 4 + sw * 2;
-            cq_ldm_x4(q0[k], q1[k], q2[k], q3[k],
-                      &smKV0[q_ld_row * 32 + ((dc + q_ld_c1) ^ q_ld_swz)]);
+        {
+            const int q_ld_row = h_base + (lane & 15), q_ld_swz = q_ld_row & 7, q_ld_c1 = (lane >> 4);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int dc = k * 4 + sw * 2;
+                cq_ldm_x4(q0[k], q1[k], q2[k], q3[k],
+                          &smKV0[q_ld_row * 32 + ((dc + q_ld_c1) ^ q_ld_swz)]);
+            }
         }
         __syncthreads();
 
@@ -705,6 +698,11 @@ static __device__ __forceinline__ void cq_attn_halfregq_impl(
             float sc_0 = 0.0f, sc_1 = 0.0f, sc_2 = 0.0f, sc_3 = 0.0f;
             float sd0 = 0.0f, sd1 = 0.0f, sd2 = 0.0f, sd3 = 0.0f;
             {
+                const int k_ld_r0 = ((lane >> 4) * 8) + (lane & 7);
+                const int k_ld_r1 = 16 + k_ld_r0;
+                const int k_ld_swz0 = k_ld_r0 & 7;
+                const int k_ld_c1 = (lane >> 3) & 1;
+                const int q_ld_row = h_base + (lane & 15), q_ld_swz = q_ld_row & 7, q_ld_c1 = (lane >> 4);
                 unsigned int b0, b1, b2, b3, b4, b5, b6, b7;
                 cq_ldm_x4(b0, b1, b2, b3,
                           &smKV_cur[k_ld_r0 * 64 + ((sw * 2 + k_ld_c1) ^ k_ld_swz0)]);
@@ -788,6 +786,8 @@ static __device__ __forceinline__ void cq_attn_halfregq_impl(
             float m1_w = fmaxf(fmaxf(la10, la11), fmaxf(lb10, lb11));
             m1_w = fmaxf(m1_w, __shfl_xor_sync(0xffffffffu, m1_w, 1));
             m1_w = fmaxf(m1_w, __shfl_xor_sync(0xffffffffu, m1_w, 2));
+            float* r0p = &smRed[(h_base + g) * 2];
+            float* r1p = &smRed[(h_base + g + 8) * 2];
             if (t == 0) { r0p[sw] = m0_w; r1p[sw] = m1_w; }
             cq_bar_hg(hg);
 
@@ -859,6 +859,8 @@ static __device__ __forceinline__ void cq_attn_halfregq_impl(
             }
 
             {
+                const int v_ld_row0 = (lane & 15), v_ld_swz = v_ld_row0 & 7, v_ld_c1 = (lane >> 4);
+                const int d_warp_c = sw * 32;
                 unsigned int bl0, bl1, br0, br1;
                 cq_ldm_x4_t(bl0, bl1, br0, br1,
                             &smKV_cur[v_ld_row0 * 64 + ((d_warp_c + v_ld_c1) ^ v_ld_swz)]);
@@ -889,6 +891,8 @@ static __device__ __forceinline__ void cq_attn_halfregq_impl(
             }
 
             {
+                const int v_ld_row0 = (lane & 15), v_ld_swz = v_ld_row0 & 7, v_ld_c1 = (lane >> 4);
+                const int d_warp_c = sw * 32;
                 unsigned int bl0, bl1, br0, br1;
                 cq_ldm_x4_t(bl0, bl1, br0, br1,
                             &smKV_cur[(16 + v_ld_row0) * 64 + ((d_warp_c + v_ld_c1) ^ v_ld_swz)]);
@@ -923,6 +927,8 @@ static __device__ __forceinline__ void cq_attn_halfregq_impl(
         // Epilogue: normalize + inverse RoPE (d=448..511) + direct Atlas Coded MXFP8
         // emission for all 8 wo_a groups (2 exact groups per hg!).
         cq_bar_hg(hg);
+        float* r0p = &smRed[(h_base + g) * 2];
+        float* r1p = &smRed[(h_base + g + 8) * 2];
         if (t == 0) {
             r0p[sw] = row_la0 + row_lb0;
             r1p[sw] = row_la1 + row_lb1;

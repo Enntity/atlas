@@ -139,16 +139,71 @@ impl Block {
             kept,
             stream,
         )?;
-        owned::gather_rows(
-            gpu,
-            comm,
-            self.shared.held,
-            own,
-            sc.chunk_keys,
-            sc.gather_recv,
-            CQ_WIN_BYTES,
-            stream,
-        )?;
+        // Boundary-only SWA gather: each rank's CQSP-64 attention only reads
+        // `[own.first - 127 .. own.first + own.count)` (its own rows plus left
+        // neighbor's tail), and `commit_win_ring` only reads `[rows - 128 ..
+        // rows)` (or `[cut - 128 .. rows)` when in-pass `tail_cut` capture is
+        // active). Gathering only each rank's last `tail_gather` rows (67.6–84.5
+        // KB/rank vs 5.76 MB/rank at 32K) cuts encoder SWA RoCE traffic by
+        // 64-85x across all 20 encoder layers with 0-ULP parity.
+        let held = self.shared.held;
+        let inpass_cut = self.shared.handoff.lock().expect("handoff").inpass_cut;
+        let cut_extra = inpass_cut
+            .filter(|&c| c >= position + WINDOW && c < position + rows)
+            .map_or(0, |c| (position + rows) - c);
+        let tail_gather = WINDOW + cut_extra;
+        let win_bytes = tail_gather * CQ_WIN_BYTES;
+        if comm.is_some()
+            && !held.is_whole()
+            && held.count == 1
+            && own.each >= tail_gather
+            && held.total * win_bytes <= sc.q_bytes
+        {
+            gpu.copy_d2d_async(
+                sc.chunk_keys
+                    .offset((at + kept - tail_gather) * CQ_WIN_BYTES),
+                sc.q.offset(held.first * win_bytes),
+                win_bytes,
+                stream,
+            )?;
+            super::parts::gather(
+                gpu,
+                comm,
+                held,
+                sc.q,
+                sc.gather_recv,
+                win_bytes,
+                win_bytes,
+                stream,
+            )?;
+            if held.first > 0 {
+                gpu.copy_d2d_async(
+                    sc.q.offset((held.first - 1) * win_bytes + cut_extra * CQ_WIN_BYTES),
+                    sc.chunk_keys.offset((at - WINDOW) * CQ_WIN_BYTES),
+                    WINDOW * CQ_WIN_BYTES,
+                    stream,
+                )?;
+            }
+            if held.first + 1 < held.total {
+                gpu.copy_d2d_async(
+                    sc.q.offset((held.total - 1) * win_bytes),
+                    sc.chunk_keys.offset((rows - tail_gather) * CQ_WIN_BYTES),
+                    win_bytes,
+                    stream,
+                )?;
+            }
+        } else {
+            owned::gather_rows(
+                gpu,
+                comm,
+                held,
+                own,
+                sc.chunk_keys,
+                sc.gather_recv,
+                CQ_WIN_BYTES,
+                stream,
+            )?;
+        }
         state.kept = None;
         profile::end(gpu, stream, "query and window key", began)?;
 
@@ -202,6 +257,18 @@ impl Block {
             cq.attn_csa2(gpu, &args, comp_fp4, table_mine, self.ratio, stream)?;
         }
         cq.commit_win_ring(gpu, sc.chunk_keys, state.window, position, rows, stream)?;
+        if let Some(cut) = inpass_cut.filter(|&c| c >= position + WINDOW && c <= position + rows)
+            && let Some(tail_win) = sc.tail_window(self.index)
+        {
+            cq.commit_win_ring(
+                gpu,
+                sc.chunk_keys,
+                tail_win,
+                position,
+                cut - position,
+                stream,
+            )?;
+        }
         profile::end(gpu, stream, "sparse attention", began)?;
         if !run_output_proj {
             return Ok(());

@@ -189,6 +189,29 @@ impl Block {
         self.gather_q_and_key(gpu, comm, own, gemm.is_some(), at, kept, slot, stream)?;
         if rows > 1 {
             self.unroll_window(gpu, state, position, rows, stream)?;
+            let inpass_cut = self.shared.handoff.lock().expect("handoff").inpass_cut;
+            if let Some(cut) = inpass_cut.filter(|&c| c > position && c <= position + rows)
+                && let Some(tail_win) = sc.tail_window(self.index)
+            {
+                let row_b = HEAD_DIM * 2;
+                let src_start = cut - position;
+                let split = cut % WINDOW;
+                let first_part = WINDOW - split;
+                gpu.copy_d2d_async(
+                    sc.chunk_keys.offset(src_start * row_b),
+                    tail_win.offset(split * row_b),
+                    first_part * row_b,
+                    stream,
+                )?;
+                if split > 0 {
+                    gpu.copy_d2d_async(
+                        sc.chunk_keys.offset((src_start + first_part) * row_b),
+                        tail_win,
+                        split * row_b,
+                        stream,
+                    )?;
+                }
+            }
         }
         state.kept = (rows > 1 && rows <= KEPT_ROWS).then_some((position, rows));
         profile::end(gpu, stream, "query and window key", began)?;
