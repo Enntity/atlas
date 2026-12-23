@@ -4,7 +4,7 @@
 use super::*;
 mod quant;
 use memmap2::MmapOptions;
-use quant::{finalize_mx, pack_mx, quantize_mxfp8, quantize_nv4_mse};
+use quant::{finalize_mx, pack_mx, quantize_mxfp8, quantize_nv4_dual_mx, quantize_nv4_mse};
 use safetensors::{Dtype, SafeTensors};
 use std::{collections::HashMap, fs::File, path::Path};
 pub struct Weights {
@@ -16,6 +16,7 @@ pub struct Weights {
     pub nv4: HashMap<String, P>,
     pub nv4_scale: HashMap<String, f32>,
     pub nv4_tiled: HashMap<String, (P, P)>,
+    pub nv4_col: HashMap<String, (P, P)>,
     pub w4a4_gdp: bool,
     pub w4a4_gdp_min_layer: usize,
     pub w4a4_ffn: u8,
@@ -267,6 +268,9 @@ impl Weights {
     pub fn at(&self, k: &str) -> P {
         self.ptrs[k]
     }
+    pub fn has(&self, k: &str) -> bool {
+        self.ptrs.contains_key(k)
+    }
     pub fn load(
         gpu: &dyn GpuBackend,
         root: &Path,
@@ -299,16 +303,17 @@ impl Weights {
                 nv4: HashMap::new(),
                 nv4_scale: HashMap::new(),
                 nv4_tiled: HashMap::new(),
+                nv4_col: HashMap::new(),
                 w4a4_gdp: options.nv4 && std::env::var("NANO_W4A4_GDP").as_deref() != Ok("0"),
                 w4a4_gdp_min_layer: std::env::var("NANO_W4A4_GDP_MIN_LAYER")
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(10),
+                    .unwrap_or(0),
                 w4a4_ffn: if options.nv4 {
                     std::env::var("NANO_NV4_W4A4_FFN")
                         .ok()
                         .and_then(|v| v.parse::<u8>().ok())
-                        .unwrap_or(0)
+                        .unwrap_or(2)
                 } else {
                     0
                 },
@@ -316,7 +321,7 @@ impl Weights {
                     std::env::var("NANO_W4A4_2TERM")
                         .ok()
                         .and_then(|v| v.parse::<u8>().ok())
-                        .unwrap_or(2)
+                        .unwrap_or(3)
                 } else {
                     0
                 },
@@ -363,19 +368,56 @@ impl Weights {
             l.slots.keys().take(4).collect::<Vec<_>>()
         );
         let mut weights = l.weights;
+        // Pack fused [w_beta (72x3072); w_decay (24x3072)] = [96, 3072] BF16 per GDP layer (~18.8 MB total)
+        // so prefill reads t(2) ONCE instead of TWICE per GDP layer (-30 ms at 32K, -240 ms at 262K).
+        if options.width > 8 {
+            let stream = gpu.default_stream();
+            for b in blocks.iter().filter(|b| !b.sparse) {
+                let wb = weights.at(&format!("layers.{}.attention.w_beta.weight", b.idx));
+                let wd = weights.at(&format!("layers.{}.attention.w_decay.weight", b.idx));
+                let wbd = gpu.alloc(96 * 3072 * 2)?;
+                gpu.copy_d2d_async(wb, wbd, 72 * 3072 * 2, stream)?;
+                gpu.copy_d2d_async(wd, wbd.offset(72 * 3072 * 2), 24 * 3072 * 2, stream)?;
+                weights
+                    .ptrs
+                    .insert(format!("layers.{}.attention.w_bd.weight", b.idx), wbd);
+            }
+            gpu.synchronize(stream)?;
+        }
         if options.nv4 {
-            // Hybrid Spark mode: 32 GDP layers (and NANO_NV4_EXT bitmask: 1=shared_experts,
-            // 2=all dense ffn.ffn, 4=routed_proj, 8=layers.2..3 ffn.ffn) plus draft-only MTP
-            // (when NANO_MTP_NV4 != 0) use MSE-NVFP4 + Frobenius norm compensation + tiled twins.
+            // Hybrid Spark v0.6.0 mode:
+            // Decode/verify uses pure chunk-tiled MSE-NVFP4 across ALL 32 GDP layers,
+            // ALL 4 Dense FFNs, ALL 36 Shared Experts, ALL 36 Routed Bottlenecks, and MTP
+            // (zero decode MXFP8 tax on non-attention layers; 8 sparse attention layers stay MXFP8).
+            // Wide prefill / Prompt NLL uses dual-resident MXFP8 on the NLL-sensitive layers
+            // selected by NANO_PREFILL_MX (default 7 = 32 gdp.wo + 4 dense FFNs + 36 routed proj;
+            // bit 3 = all 36 shared experts, bit 4 = shared experts < 10, bit 5 = GDP qkv < 6).
             let nv4_ext: u8 = std::env::var("NANO_NV4_EXT")
                 .ok()
                 .and_then(|v| v.parse::<u8>().ok())
-                .unwrap_or(0);
+                .unwrap_or(7);
+            let prefill_mx: u8 = std::env::var("NANO_PREFILL_MX")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(7);
             let shared_min_layer: usize = std::env::var("NANO_NV4_SHARED_MIN_LAYER")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0);
-            let mtp_nv4 = draft && std::env::var("NANO_MTP_NV4").as_deref() != Ok("0");
+            let prefill_mx_sh_max: usize = std::env::var("NANO_PREFILL_MX_SH_MAX")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(99);
+            let prefill_mx_wo_max: usize = std::env::var("NANO_PREFILL_MX_WO_MAX")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(99);
+            let prefill_mx_rt_max: usize = std::env::var("NANO_PREFILL_MX_RT_MAX")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(99);
+            let nv4_sparse_attn = std::env::var("NANO_NV4_SPARSE_ATTN").as_deref() == Ok("1");
+            let mtp_nv4 = draft && std::env::var("NANO_MTP_NV4").as_deref() == Ok("1");
             let mut mx_shapes = Vec::new();
             for (base, blocks_cnt) in scales {
                 let key = format!("{base}.weight");
@@ -389,20 +431,35 @@ impl Weights {
                     .and_then(|rest| rest.split('.').next())
                     .and_then(|n| n.parse::<usize>().ok())
                     .unwrap_or(0);
+                let is_shared = key.starts_with("layers.") && key.contains(".shared_experts.");
+                let is_dense_ffn = key.starts_with("layers.") && key.contains(".ffn.ffn.");
+                let is_sparse_attn = key.starts_with("layers.")
+                    && key.contains(".attention.")
+                    && !key.contains(".indexer.");
                 let use_nv4 = (is_mtp && mtp_nv4)
-                    || (key.starts_with("layers.")
-                        && (((nv4_ext & 1) != 0
-                            && key.contains(".shared_experts.")
-                            && layer_idx >= shared_min_layer)
-                            || ((nv4_ext & 2) != 0 && key.contains(".ffn.ffn."))
-                            || ((nv4_ext & 8) != 0
-                                && (key.starts_with("layers.2.ffn.ffn.")
-                                    || key.starts_with("layers.3.ffn.ffn.")))
-                            || ((nv4_ext & 16) != 0
-                                && (key.starts_with("layers.1.ffn.ffn.")
-                                    || key.starts_with("layers.2.ffn.ffn.")
-                                    || key.starts_with("layers.3.ffn.ffn.")))));
-                if use_nv4 {
+                    || (is_sparse_attn && nv4_sparse_attn)
+                    || (is_shared && (nv4_ext & 1) != 0 && layer_idx >= shared_min_layer)
+                    || (is_dense_ffn && (nv4_ext & 2) != 0)
+                    || ((nv4_ext & 8) != 0
+                        && (key.starts_with("layers.2.ffn.ffn.")
+                            || key.starts_with("layers.3.ffn.ffn.")))
+                    || ((nv4_ext & 16) != 0
+                        && (key.starts_with("layers.1.ffn.ffn.")
+                            || key.starts_with("layers.2.ffn.ffn.")
+                            || key.starts_with("layers.3.ffn.ffn.")));
+                let dual_mx = !is_mtp
+                    && ((is_sparse_attn && nv4_sparse_attn)
+                        || (is_dense_ffn && (prefill_mx & 2) != 0)
+                        || (is_shared
+                            && ((prefill_mx & 8) != 0
+                                || ((prefill_mx & 16) != 0 && layer_idx < 10)
+                                || ((prefill_mx & 64) != 0
+                                    && key.ends_with(".w1.weight")
+                                    && layer_idx < prefill_mx_sh_max))));
+                if use_nv4 && dual_mx {
+                    let (n, k) = weights.shapes[&key];
+                    quantize_nv4_dual_mx(gpu, &mut weights, key, n, k, Some((s, blocks_cnt)))?;
+                } else if use_nv4 {
                     let (n, k) = weights.shapes[&key];
                     quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
                 } else {
@@ -415,14 +472,27 @@ impl Weights {
                 if !b.sparse {
                     for (name, n, k) in GDP_PROJ {
                         let key = format!("layers.{}.attention.{name}.weight", b.idx);
-                        quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
+                        let dual_mx = (name == "wo"
+                            && (prefill_mx & 1) != 0
+                            && b.idx < prefill_mx_wo_max)
+                            || (name != "wo" && (prefill_mx & 32) != 0 && b.idx < 6);
+                        if dual_mx {
+                            quantize_nv4_dual_mx(gpu, &mut weights, key, n, k, None)?;
+                        } else {
+                            quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
+                        }
                     }
                 }
                 if b.ffn == Some(b'E') {
                     let f = b.ffn_key();
                     for (name, n, k) in ROUTED_PROJ {
                         let key = format!("layers.{f}.{name}.weight");
-                        if (nv4_ext & 4) != 0 {
+                        if (nv4_ext & 4) != 0
+                            && (prefill_mx & 4) != 0
+                            && b.idx < prefill_mx_rt_max
+                        {
+                            quantize_nv4_dual_mx(gpu, &mut weights, key, n, k, None)?;
+                        } else if (nv4_ext & 4) != 0 {
                             quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
                         } else {
                             quantize_mxfp8(gpu, &mut weights, key.clone(), n, k)?;

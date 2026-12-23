@@ -43,13 +43,18 @@ pub struct Engine<'a> {
     pub hist_toks: P,
     pub hist_lens: P,
     pub cap: u32,
+    pub fp8_kv: bool,
     pub scores: P,
+    pub score_count: usize,
+    pub blk_max: P,
     pub codes: P,
     pub scales: P,
     pub cert_q: P,
     pub cert_scale: P,
     pub cert_err: P,
     pub cert_q4: bool,
+    pub q2_greedy: bool,
+    pub skip_last_ffn: bool,
     pub cert_i8_q: P,
     pub cert_i8_scale: P,
     pub cert_i8_err: P,
@@ -82,6 +87,16 @@ impl Engine<'_> {
             32
         } else {
             prompt::tile(left, self.width)
+        }
+    }
+    pub fn kv_row_bytes(&self) -> usize {
+        if self.fp8_kv { 768 } else { 1280 }
+    }
+    pub fn kv_copy_bytes(&self, n: usize) -> usize {
+        if self.fp8_kv {
+            n.next_multiple_of(64) * 768
+        } else {
+            n * 1280
         }
     }
     pub fn slot(&self, i: usize) -> P {
@@ -118,9 +133,11 @@ impl Engine<'_> {
         } else {
             capacity
         };
+        let fp8_kv = !w.nv4.is_empty() && std::env::var("NANO_FP8_KV").as_deref() != Ok("0");
+        let kv_row = if fp8_kv { 768 } else { 1280 };
         let pool = if dynamic {
             ensure!(draft, "dynamic KV requires MTP");
-            Some(pages::Pool::new(cap as usize, banks)?)
+            Some(pages::Pool::new(cap as usize, banks, kv_row)?)
         } else {
             None
         };
@@ -139,6 +156,9 @@ impl Engine<'_> {
         // (0.0% overflow at T=1.0, min_p=0.005). Explicit NANO_CERT_Q4=0|1 always overrides.
         let cert_mode = screen
             && (w.nv4.is_empty() || std::env::var("NANO_CERT_HEAD").as_deref() != Ok("0"));
+        let q2_greedy = screen
+            && !w.nv4.is_empty()
+            && std::env::var("NANO_Q2_GREEDY").as_deref() != Ok("0");
         let cert_q4 = cert_mode && std::env::var("NANO_CERT_Q4").as_deref() != Ok("0");
         let cert_dual = cert_mode
             && cert_q4
@@ -146,19 +166,26 @@ impl Engine<'_> {
             && (has_df2_env || capacity > 1);
         let cap = if dynamic {
             pages::rounded(cap as usize) as u32
+        } else if fp8_kv {
+            (cap as usize).next_multiple_of(64) as u32
         } else {
             cap
         };
         let kv = if let Some(p) = &pool {
             p.base
         } else {
-            gpu.alloc(capacity * (8 + usize::from(draft)) * cap as usize * 640 * 2)?
+            gpu.alloc(capacity * (8 + usize::from(draft)) * cap as usize * kv_row)?
         };
         let recurrent = gpu.alloc(banks * REC)?;
         let score_count = (width * cap as usize)
             .min(32 << 20)
             .max(capacity.clamp(4, 16) * 2 * cap as usize);
         let scores = gpu.alloc(score_count * 4)?;
+        let blk_max = if fp8_kv {
+            gpu.alloc(((score_count * 2).div_ceil(64) + 1024) * 2)?
+        } else {
+            P::NULL
+        };
         let (offsets, bytes) = prompt::layout(width, !w.nv4.is_empty(), cert_mode);
         let base = gpu.alloc(bytes)?;
         let nv_scratch = if !w.nv4.is_empty() {
@@ -200,6 +227,7 @@ impl Engine<'_> {
                 cert_mode,
                 cert_q4,
                 cert_dual,
+                q2_greedy,
             )?;
         let dflash2 = match std::env::var("NANO_DFLASH2") {
             Ok(dir) if !dir.trim().is_empty() => Some(dflash2::DFlash2::load(
@@ -214,7 +242,7 @@ impl Engine<'_> {
         let (tree_meta, tree_kv, win_path, mtp_tree_buf) = if draft || dflash2.is_some() {
             (
                 gpu.alloc(2048)?,
-                gpu.alloc(9 * 16 * 640 * 2)?,
+                gpu.alloc(if fp8_kv { 9 * 64 * 768 } else { 9 * 16 * 640 * 2 })?,
                 gpu.alloc(128)?,
                 gpu.alloc(4096)?,
             )
@@ -250,6 +278,7 @@ impl Engine<'_> {
             w,
             blocks,
             cap,
+            fp8_kv,
             kv,
             recurrent,
             saved: if draft {
@@ -261,6 +290,8 @@ impl Engine<'_> {
             hist_toks,
             hist_lens,
             scores,
+            score_count,
+            blk_max,
             base,
             offsets,
             width,
@@ -278,6 +309,8 @@ impl Engine<'_> {
             cert_scale,
             cert_err,
             cert_q4,
+            q2_greedy,
+            skip_last_ffn: false,
             cert_i8_q,
             cert_i8_scale,
             cert_i8_err,
@@ -313,15 +346,16 @@ impl Engine<'_> {
         profile::mark(name)?;
         launch(self.gpu, "nano", name, [x, y, z], n, ptrs, args)
     }
-    fn routed(&self, f: &str, m: u32) -> Result<()> {
+    fn routed(&self, f: &str, m: u32, out: P) -> Result<()> {
         let t = |i| self.slot(i);
         let w = |k: &str| self.w.at(&format!("{f}.{k}"));
+        let rbuf = if self.wide(m) { t(19) } else { t(5) };
         profile::mark("router_proj")?;
         if self.wide(m) {
             spark_runtime::cublaslt::bf16_gemm_act_weight_t_f32out(
                 t(3).0,
                 w("gate.weight").0,
-                t(5).0,
+                rbuf.0,
                 m,
                 512,
                 3072,
@@ -374,7 +408,7 @@ impl Engine<'_> {
             1,
             1,
             512,
-            &[t(5), w("router_biases"), t(6), t(7)],
+            &[rbuf, w("router_biases"), t(6), t(7)],
             &[],
         )?;
         self.proj(
@@ -398,7 +432,7 @@ impl Engine<'_> {
         self.proj(
             &format!("{f}.routed_expert_up_proj.weight"),
             t(11),
-            t(18),
+            out,
             m,
             3072,
             768,
@@ -516,71 +550,217 @@ impl Engine<'_> {
                     Ok(None)
                 }
             };
-            read(pending, &a, "attention", moe)?;
+            let w4_min_m = std::env::var("NANO_W4A4_MIN_M")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(1024);
             let key = format!("{a}.attention");
+            let wq_key = format!("{key}.wq.weight");
+            let m_pad = m.next_multiple_of(128);
+            let fuse_gdp_q = !b.sparse
+                && pending.is_some()
+                && !self.gpu.debug_sync_kernels()
+                && self.wide(m)
+                && self.w.w4a4_gdp
+                && b.idx >= self.w.w4a4_gdp_min_layer
+                && (self.w.w4a4_2term == 0 || (self.w.w4a4_2term == 3 && m >= w4_min_m))
+                && self.w.nv4.contains_key(&wq_key)
+                && !self.w.fp8.contains_key(&wq_key);
+            if fuse_gdp_q {
+                let [extra, wr, keep] = pending.unwrap();
+                let (r2, w2) = if moe {
+                    (
+                        w(&format!("{f}.shortcut_moe_reader.read_logit")),
+                        w(&format!("{f}.shortcut_moe_pre_norm.weight")),
+                    )
+                } else {
+                    (P::NULL, P::NULL)
+                };
+                self.op(
+                    "nano_transition_nvfp4",
+                    m_pad,
+                    1,
+                    1,
+                    256,
+                    &[
+                        t(1),
+                        t(4),
+                        extra,
+                        wr,
+                        keep,
+                        w(&format!("{a}.attention_connection.reader.read_logit")),
+                        w(&format!("{a}.attention_norm.weight")),
+                        t(2),
+                        t(14),
+                        t(16),
+                        r2,
+                        w2,
+                        t(3),
+                    ],
+                    &[m],
+                )?;
+            } else {
+                read(pending, &a, "attention", moe)?;
+            }
             self.probe(&format!("{key}.input"), t(2), m as usize * 3072)?;
             if b.sparse {
                 self.sparse(&key, m, s, indexed)?;
                 s += 1;
             } else {
-                self.gdp(&key, m, g)?;
+                self.gdp_prequant(&key, m, g, fuse_gdp_q)?;
                 g += 1;
             }
             self.probe(&key, t(4), m as usize * 3072)?;
             pending = write(&a, "attention", P::NULL)?;
+            if self.skip_last_ffn && bi + 1 == self.blocks.len() && !self.capture_taps {
+                return Ok(());
+            }
             if b.ffn.is_some() {
-                read(pending, &f, "ffn", false)?;
                 let (path, n) = if moe {
-                    self.routed(&f, m)?;
-                    // Optional diagnostic only. The Lt scratch is unused by
-                    // the pair graph. Keep the IDs in original slot order.
-                    if m == 2 && self.count_routes {
-                        self.gpu.copy_d2d_async(
-                            t(6),
-                            t(16).offset(layer * 80),
-                            80,
-                            self.gpu.default_stream(),
-                        )?;
-                        layer += 1;
-                    }
-                    self.probe(&format!("{f}.routed"), t(18), m as usize * 3072)?;
                     ("shared_experts", 4096)
                 } else {
                     ("ffn.ffn", 12288)
                 };
-                self.proj(&format!("{f}.{path}.w1.weight"), t(2), t(5), m, n, 3072)?;
+                let w1_key = format!("{f}.{path}.w1.weight");
                 let w2_key = format!("{f}.{path}.w2.weight");
-                if self.wide(m)
+                let fuse_moe_sum = moe
+                    && self.wide(m)
+                    && !self.w.fp8.contains_key(&w2_key)
+                    && self.w.nv4.contains_key(&w2_key)
+                    && (self.w.w4a4_2term >= 1 || self.w.w4a4_ffn >= 2);
+                let fuse_ffn_mx = pending.is_some()
+                    && !self.gpu.debug_sync_kernels()
+                    && self.wide(m)
+                    && self.w.fp8.contains_key(&w1_key);
+                let fuse_ffn_nv4 = !fuse_ffn_mx
+                    && pending.is_some()
+                    && !self.gpu.debug_sync_kernels()
+                    && self.wide(m)
+                    && self.w.nv4.contains_key(&w1_key)
+                    && ((self.w.w4a4_2term == 3 && m >= w4_min_m)
+                        || (self.w.w4a4_2term == 0 && self.w.w4a4_ffn >= 1));
+                if fuse_ffn_mx {
+                    let [extra, wr, keep] = pending.unwrap();
+                    self.op(
+                        "nano_transition_mxfp8",
+                        m_pad,
+                        1,
+                        1,
+                        256,
+                        &[
+                            t(1),
+                            t(4),
+                            extra,
+                            wr,
+                            keep,
+                            w(&format!("{f}.ffn_connection.reader.read_logit")),
+                            w(&format!("{f}.ffn_norm.weight")),
+                            t(14),
+                            t(15),
+                            P::NULL,
+                            P::NULL,
+                            t(3),
+                        ],
+                        &[m],
+                    )?;
+                    profile::mark("mx_proj")?;
+                    self.mx_product(self.w.fp8[&w1_key], t(5), [m, n, 3072])?;
+                    if moe {
+                        let r_dst = if fuse_moe_sum { t(4) } else { t(18) };
+                        self.routed(&f, m, r_dst)?;
+                    }
+                } else if fuse_ffn_nv4 {
+                    let [extra, wr, keep] = pending.unwrap();
+                    self.op(
+                        "nano_transition_nvfp4",
+                        m_pad,
+                        1,
+                        1,
+                        256,
+                        &[
+                            t(1),
+                            t(4),
+                            extra,
+                            wr,
+                            keep,
+                            w(&format!("{f}.ffn_connection.reader.read_logit")),
+                            w(&format!("{f}.ffn_norm.weight")),
+                            P::NULL,
+                            t(14),
+                            t(16),
+                            P::NULL,
+                            P::NULL,
+                            t(3),
+                        ],
+                        &[m],
+                    )?;
+                    profile::mark("nvfp4_proj")?;
+                    let s2 = self.w.nv4_scale.get(&w1_key).copied().unwrap_or(1. / 256.);
+                    self.nv_w4a4_gemm(
+                        self.w.at(&w1_key),
+                        self.w.nv4[&w1_key],
+                        s2,
+                        t(5),
+                        [m, n, 3072],
+                    )?;
+                    if moe {
+                        let r_dst = if fuse_moe_sum { t(4) } else { t(18) };
+                        self.routed(&f, m, r_dst)?;
+                    }
+                } else {
+                    read(pending, &f, "ffn", false)?;
+                    if moe {
+                        let r_dst = if fuse_moe_sum { t(4) } else { t(18) };
+                        self.routed(&f, m, r_dst)?;
+                        if m == 2 && self.count_routes {
+                            self.gpu.copy_d2d_async(
+                                t(6),
+                                t(16).offset(layer * 80),
+                                80,
+                                self.gpu.default_stream(),
+                            )?;
+                            layer += 1;
+                        }
+                        self.probe(&format!("{f}.routed"), r_dst, m as usize * 3072)?;
+                    }
+                    self.proj(&w1_key, t(2), t(5), m, n, 3072)?;
+                }
+                if self.wide(m) && self.w.fp8.contains_key(&w2_key) {
+                    profile::mark("mx_proj")?;
+                    self.relu_quant_lt(t(5), m, n)?;
+                    self.mx_product(self.w.fp8[&w2_key], t(4), [m, 3072, n])?;
+                } else if self.wide(m)
                     && self.w.nv4.contains_key(&w2_key)
                     && (self.w.w4a4_2term >= 1 || self.w.w4a4_ffn >= 2)
                 {
                     profile::mark("nvfp4_proj")?;
                     let s2 = self.w.nv4_scale.get(&w2_key).copied().unwrap_or(1. / 256.);
-                    let two_term = self.w.w4a4_2term == 1 || self.w.w4a4_2term == 2;
+                    let w4_min_m = std::env::var("NANO_W4A4_MIN_M")
+                        .ok()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(1024);
+                    let two_term = self.w.w4a4_2term == 1
+                        || self.w.w4a4_2term == 2
+                        || (self.w.w4a4_2term == 3 && m < w4_min_m);
                     self.nv_relu_w2(
                         [t(5), self.w.at(&w2_key), self.w.nv4[&w2_key], t(4)],
                         s2,
                         [m, 3072, n],
                         two_term,
+                        if fuse_moe_sum { 1.0 } else { 0.0 },
                     )?;
-                } else if self.wide(m)
-                    && (self.w.fp8.contains_key(&w2_key) || self.w.nv4.contains_key(&w2_key))
-                {
+                } else if self.wide(m) && self.w.nv4.contains_key(&w2_key) {
                     profile::mark("mx_proj")?;
                     self.relu_quant_lt(t(5), m, n)?;
-                    let wt = if let Some(&sf) = self.w.nv4.get(&w2_key) {
-                        let s2 = self.w.nv4_scale.get(&w2_key).copied().unwrap_or(1. / 256.);
-                        self.nv_to_mxfp8(self.w.at(&w2_key), sf, s2, 3072, n)?
-                    } else {
-                        self.w.fp8[&w2_key]
-                    };
+                    let s2 = self.w.nv4_scale.get(&w2_key).copied().unwrap_or(1. / 256.);
+                    let wt = self.nv_to_mxfp8(self.w.at(&w2_key), self.w.nv4[&w2_key], s2, 3072, n)?;
                     self.mx_product(wt, t(4), [m, 3072, n])?;
                 } else {
                     self.op("nano_relu", m * n / 256, 1, 1, 256, &[t(5)], &[])?;
                     self.proj(&w2_key, t(5), t(4), m, 3072, n)?;
                 }
                 self.probe(&format!("{f}.ffn"), t(4), m as usize * 3072)?;
-                pending = write(&f, "ffn", if moe { t(18) } else { P::NULL })?;
+                pending = write(&f, "ffn", if moe && !fuse_moe_sum { t(18) } else { P::NULL })?;
             }
             if self.capture_taps
                 && (self.capture_tap_cnt > 0 || !self.capture_tap_spans.is_empty())

@@ -15,17 +15,9 @@
 static constexpr unsigned Q2_CAND_STRIDE = 2048u;
 static constexpr unsigned Q2_BUCKET0_CAP = 512u;
 static constexpr unsigned Q2_BUCKET1_CAP = 1536u;
-static constexpr float Q2_MARGIN_HI = 3.5f;
-static constexpr float Q2_MARGIN_LO = 7.5f;
-
-// Pre-encoded __half2 pairs for every 4-bit pair of 2-bit codes (lo, hi) in {0,1,2,3}:
-// 0.0h = 0x0000, 1.0h = 0x3C00, 2.0h = 0x4000, 3.0h = 0x4200.
-__constant__ uint32_t Q2_H2_LUT[16] = {
-    0x00000000u, 0x00003C00u, 0x00004000u, 0x00004200u,
-    0x3C000000u, 0x3C003C00u, 0x3C004000u, 0x3C004200u,
-    0x40000000u, 0x40003C00u, 0x40004000u, 0x40004200u,
-    0x42000000u, 0x42003C00u, 0x42004000u, 0x42004200u,
-};
+static constexpr float Q2_MARGIN_HI = 4.0f;
+static constexpr float Q2_MARGIN_LO = 8.5f;
+static constexpr unsigned Q2_OVERFLOW_SENTINEL = 0xFFFFFFFFu;
 
 __device__ __forceinline__ int q2_float_to_ordered(float f) {
     int bits = __float_as_int(f);
@@ -36,8 +28,11 @@ __device__ __forceinline__ float q2_ordered_to_float(int u) {
     return __int_as_float((u >= 0) ? u : (u ^ 0x7FFFFFFF));
 }
 
-__device__ __forceinline__ unsigned q2_deq2(unsigned nib4, __half2 sc, __half2 mn, const uint32_t* s_lut) {
-    const uint32_t raw = s_lut[nib4];
+__device__ __forceinline__ unsigned q2_deq2(unsigned nib4, __half2 sc, __half2 mn) {
+    // Zero-SMEM register LUT: upper FP16 bytes for {0.0, 1.0, 2.0, 3.0} are {0x00, 0x3C, 0x40, 0x42}.
+    const unsigned lo = (0x42403C00u >> ((nib4 & 3u) << 3)) & 0xFFu;
+    const unsigned hi = (0x42403C00u >> (((nib4 >> 2) & 3u) << 3)) & 0xFFu;
+    const unsigned raw = (lo << 8) | (hi << 24);
     const __half2 h = __hfma2(*reinterpret_cast<const __half2*>(&raw), sc, mn);
     return *reinterpret_cast<const unsigned*>(&h);
 }
@@ -51,10 +46,11 @@ __device__ __forceinline__ void q2_mma_f16(
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// Grid: (ceil(N / 16), K / 32, 1), Block: (32, 1, 1).
-// Quantizes one 16-row x 32-col tile into warp-coalesced m16n8k16 layout:
-//   codes[(tile * G + grp) * 32 + lane]  (32 lanes x 4 B = 128 B contiguous)
-//   scales[(tile * G + grp) * 16 + row]  (16 rows x 4 B = 64 B contiguous)
+// Grid: (ceil(N / 16), K / 64, 1), Block: (32, 1, 1).
+// Quantizes one 16-row x 64-col tile (G=64 -> halves scale DRAM/VRAM vs G=32!) into
+// warp-coalesced m16n8k16 layout:
+//   codes[(tile * G32 + 2*grp + h) * 32 + lane]  (32 lanes x 4 B = 128 B contiguous)
+//   scales[(tile * G64 + grp) * 16 + row]        (16 rows x 4 B = 64 B contiguous)
 extern "C" __global__ void lm_head_q2_quantize(
     const __nv_bfloat16* __restrict__ W,
     uint32_t* __restrict__ codes,
@@ -65,19 +61,21 @@ extern "C" __global__ void lm_head_q2_quantize(
     const unsigned tile = blockIdx.x;
     const unsigned grp = blockIdx.y;
     const unsigned lane = threadIdx.x;
-    const unsigned G = K >> 5;
-    if (grp >= G) return;
+    const unsigned G64 = K >> 6;
+    const unsigned G32 = K >> 5;
+    if (grp >= G64) return;
 
-    __shared__ uint8_t s_c[16][32];
-    const size_t sc_base = ((size_t)tile * G + grp) * 16u;
+    __shared__ uint8_t s_c[2][16][32];
+    const size_t sc_base = ((size_t)tile * G64 + grp) * 16u;
 
     for (unsigned r = 0u; r < 16u; ++r) {
         const unsigned n = tile * 16u + r;
-        float v = 0.0f;
+        float v0 = 0.0f, v1 = 0.0f;
         if (n < N) {
-            v = __bfloat162float(W[(size_t)n * K + grp * 32u + lane]);
+            v0 = __bfloat162float(W[(size_t)n * K + grp * 64u + lane]);
+            v1 = __bfloat162float(W[(size_t)n * K + grp * 64u + 32u + lane]);
         }
-        float mn = v, mx = v;
+        float mn = fminf(v0, v1), mx = fmaxf(v0, v1);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, off));
@@ -87,9 +85,12 @@ extern "C" __global__ void lm_head_q2_quantize(
         const float scale = (n < N) ? (span * (1.0f / 3.0f)) : 0.0f;
         const float mn_out = (n < N) ? mn : 0.0f;
         const float inv = (n < N && span > 1e-12f) ? (3.0f / span) : 0.0f;
-        int c = __float2int_rn((v - mn) * inv);
-        c = (n < N) ? (c < 0 ? 0 : (c > 3 ? 3 : c)) : 0;
-        s_c[r][lane] = static_cast<uint8_t>(c);
+        int c0 = __float2int_rn((v0 - mn) * inv);
+        int c1 = __float2int_rn((v1 - mn) * inv);
+        c0 = (n < N) ? (c0 < 0 ? 0 : (c0 > 3 ? 3 : c0)) : 0;
+        c1 = (n < N) ? (c1 < 0 ? 0 : (c1 > 3 ? 3 : c1)) : 0;
+        s_c[0][r][lane] = static_cast<uint8_t>(c0);
+        s_c[1][r][lane] = static_cast<uint8_t>(c1);
         if (lane == 0u) {
             scales[sc_base + r] = __floats2half2_rn(scale, mn_out);
         }
@@ -103,25 +104,27 @@ extern "C" __global__ void lm_head_q2_quantize(
     const unsigned k2 = 16u + 2u * q;
     const unsigned k3 = 16u + 2u * q + 8u;
 
-    uint32_t packed = 0u;
-    packed |= static_cast<uint32_t>(s_c[g][k0]) << 0u;
-    packed |= static_cast<uint32_t>(s_c[g][k0 + 1u]) << 2u;
-    packed |= static_cast<uint32_t>(s_c[g + 8u][k0]) << 4u;
-    packed |= static_cast<uint32_t>(s_c[g + 8u][k0 + 1u]) << 6u;
-    packed |= static_cast<uint32_t>(s_c[g][k1]) << 8u;
-    packed |= static_cast<uint32_t>(s_c[g][k1 + 1u]) << 10u;
-    packed |= static_cast<uint32_t>(s_c[g + 8u][k1]) << 12u;
-    packed |= static_cast<uint32_t>(s_c[g + 8u][k1 + 1u]) << 14u;
-    packed |= static_cast<uint32_t>(s_c[g][k2]) << 16u;
-    packed |= static_cast<uint32_t>(s_c[g][k2 + 1u]) << 18u;
-    packed |= static_cast<uint32_t>(s_c[g + 8u][k2]) << 20u;
-    packed |= static_cast<uint32_t>(s_c[g + 8u][k2 + 1u]) << 22u;
-    packed |= static_cast<uint32_t>(s_c[g][k3]) << 24u;
-    packed |= static_cast<uint32_t>(s_c[g][k3 + 1u]) << 26u;
-    packed |= static_cast<uint32_t>(s_c[g + 8u][k3]) << 28u;
-    packed |= static_cast<uint32_t>(s_c[g + 8u][k3 + 1u]) << 30u;
-
-    codes[((size_t)tile * G + grp) * 32u + lane] = packed;
+    #pragma unroll
+    for (unsigned h = 0u; h < 2u; ++h) {
+        uint32_t packed = 0u;
+        packed |= static_cast<uint32_t>(s_c[h][g][k0]) << 0u;
+        packed |= static_cast<uint32_t>(s_c[h][g][k0 + 1u]) << 2u;
+        packed |= static_cast<uint32_t>(s_c[h][g + 8u][k0]) << 4u;
+        packed |= static_cast<uint32_t>(s_c[h][g + 8u][k0 + 1u]) << 6u;
+        packed |= static_cast<uint32_t>(s_c[h][g][k1]) << 8u;
+        packed |= static_cast<uint32_t>(s_c[h][g][k1 + 1u]) << 10u;
+        packed |= static_cast<uint32_t>(s_c[h][g + 8u][k1]) << 12u;
+        packed |= static_cast<uint32_t>(s_c[h][g + 8u][k1 + 1u]) << 14u;
+        packed |= static_cast<uint32_t>(s_c[h][g][k2]) << 16u;
+        packed |= static_cast<uint32_t>(s_c[h][g][k2 + 1u]) << 18u;
+        packed |= static_cast<uint32_t>(s_c[h][g + 8u][k2]) << 20u;
+        packed |= static_cast<uint32_t>(s_c[h][g + 8u][k2 + 1u]) << 22u;
+        packed |= static_cast<uint32_t>(s_c[h][g][k3]) << 24u;
+        packed |= static_cast<uint32_t>(s_c[h][g][k3 + 1u]) << 26u;
+        packed |= static_cast<uint32_t>(s_c[h][g + 8u][k3]) << 28u;
+        packed |= static_cast<uint32_t>(s_c[h][g + 8u][k3 + 1u]) << 30u;
+        codes[((size_t)tile * G32 + grp * 2u + h) * 32u + lane] = packed;
+    }
 }
 
 // Grid: (1, 1, 1), Block: (64, 1, 1).
@@ -156,17 +159,16 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
     constexpr unsigned XSTRIDE = 520u;  // 512 + 8 padding -> zero SMEM bank conflicts
     __shared__ __align__(16) __half s_x[RCAP][XSTRIDE];
     __shared__ float s_bmax[RCAP][8];
-    __shared__ uint32_t s_lut[16];
 
     const unsigned tid = threadIdx.x;
-    if (tid < 16u) s_lut[tid] = Q2_H2_LUT[tid];
     const unsigned warp = tid >> 5;
     const unsigned lane = tid & 31u;
     const unsigned g = lane >> 2;
     const unsigned q = lane & 3u;
     const unsigned tile = blockIdx.x * 8u + warp;
     const unsigned ntiles = (N + 15u) >> 4;
-    const unsigned G = K >> 5;
+    const unsigned G32 = K >> 5;
+    const unsigned G64 = K >> 6;
     const unsigned n_steps = K >> 9;  // K / 512
 
     float acc[NT][4];
@@ -179,6 +181,7 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
     for (unsigned step = 0u; step < n_steps; ++step) {
         const unsigned k0 = step * 512u;
         const unsigned g0 = step * 16u;
+        const unsigned gs0 = step * 8u;
         for (unsigned idx = tid; idx < total_u4; idx += 256u) {
             const unsigned rr = idx >> 6;
             const unsigned c8 = idx & 63u;
@@ -198,43 +201,51 @@ __device__ __forceinline__ void lm_head_q2_screen_tc(
         __syncthreads();
 
         if (tile < ntiles) {
-            const uint32_t* c_ptr = codes + ((size_t)tile * G + g0) * 32u + lane;
-            const __half2* s_ptr = scales + ((size_t)tile * G + g0) * 16u;
-            uint32_t w = __ldcs(c_ptr);
+            const uint32_t* c_ptr = codes + ((size_t)tile * G32 + g0) * 32u + lane;
+            const __half2* s_ptr = scales + ((size_t)tile * G64 + gs0) * 16u;
+            uint32_t w0 = __ldcs(c_ptr);
+            uint32_t w1 = __ldcs(c_ptr + 32u);
             __half2 s0 = __ldcs(s_ptr + g);
             __half2 s1 = __ldcs(s_ptr + g + 8u);
             #pragma unroll
-            for (unsigned lg = 0u; lg < 16u; ++lg) {
-                uint32_t wn = 0u;
+            for (unsigned lg64 = 0u; lg64 < 8u; ++lg64) {
+                uint32_t w0n = 0u, w1n = 0u;
                 __half2 s0n = s0, s1n = s1;
-                if (lg + 1u < 16u) {
-                    wn = __ldcs(c_ptr + (size_t)(lg + 1u) * 32u);
-                    s0n = __ldcs(s_ptr + (size_t)(lg + 1u) * 16u + g);
-                    s1n = __ldcs(s_ptr + (size_t)(lg + 1u) * 16u + g + 8u);
+                if (lg64 + 1u < 8u) {
+                    w0n = __ldcs(c_ptr + (size_t)(2u * (lg64 + 1u)) * 32u);
+                    w1n = __ldcs(c_ptr + (size_t)(2u * (lg64 + 1u) + 1u) * 32u);
+                    s0n = __ldcs(s_ptr + (size_t)(lg64 + 1u) * 16u + g);
+                    s1n = __ldcs(s_ptr + (size_t)(lg64 + 1u) * 16u + g + 8u);
                 }
                 const __half2 sc0 = __low2half2(s0);
                 const __half2 mn0 = __high2half2(s0);
                 const __half2 sc1 = __low2half2(s1);
                 const __half2 mn1 = __high2half2(s1);
 
+                const uint32_t ws[2] = {w0, w1};
                 #pragma unroll
-                for (unsigned half_k = 0u; half_k < 2u; ++half_k) {
-                    const unsigned wh = (half_k == 0u) ? w : (w >> 16u);
-                    const unsigned a[4] = {
-                        q2_deq2(wh & 0xFu, sc0, mn0, s_lut),
-                        q2_deq2((wh >> 4u) & 0xFu, sc1, mn1, s_lut),
-                        q2_deq2((wh >> 8u) & 0xFu, sc0, mn0, s_lut),
-                        q2_deq2((wh >> 12u) & 0xFu, sc1, mn1, s_lut),
-                    };
-                    const unsigned ks = lg * 32u + half_k * 16u;
+                for (unsigned sub = 0u; sub < 2u; ++sub) {
+                    const uint32_t w = ws[sub];
                     #pragma unroll
-                    for (unsigned nt = 0u; nt < NT; ++nt) {
-                        const unsigned b0 = *reinterpret_cast<const unsigned*>(&s_x[nt * 8u + g][ks + 2u * q]);
-                        const unsigned b1 = *reinterpret_cast<const unsigned*>(&s_x[nt * 8u + g][ks + 8u + 2u * q]);
-                        q2_mma_f16(acc[nt], a, b0, b1);
+                    for (unsigned half_k = 0u; half_k < 2u; ++half_k) {
+                        const unsigned wh = (half_k == 0u) ? w : (w >> 16u);
+                        const unsigned a[4] = {
+                            q2_deq2(wh & 0xFu, sc0, mn0),
+                            q2_deq2((wh >> 4u) & 0xFu, sc1, mn1),
+                            q2_deq2((wh >> 8u) & 0xFu, sc0, mn0),
+                            q2_deq2((wh >> 12u) & 0xFu, sc1, mn1),
+                        };
+                        const unsigned ks = (lg64 * 2u + sub) * 32u + half_k * 16u;
+                        #pragma unroll
+                        for (unsigned nt = 0u; nt < NT; ++nt) {
+                            const unsigned b0 = *reinterpret_cast<const unsigned*>(&s_x[nt * 8u + g][ks + 2u * q]);
+                            const unsigned b1 = *reinterpret_cast<const unsigned*>(&s_x[nt * 8u + g][ks + 8u + 2u * q]);
+                            q2_mma_f16(acc[nt], a, b0, b1);
+                        }
                     }
                 }
-                w = wn;
+                w0 = w0n;
+                w1 = w1n;
                 s0 = s0n;
                 s1 = s1n;
             }
@@ -381,6 +392,25 @@ extern "C" __global__ void lm_head_q2_filter(
     } else {
         for (unsigned i = 0u; base + i < N && i < 8u; ++i) {
             check(base + i, __bfloat162float(row_ptr[base + i]));
+        }
+    }
+}
+
+// Marks any Q2 row whose primary bucket overflowed (>512) or had non-finite max
+// so lm_head_cert_q4_overflow_* falls back to exact full-vocab BF16 in-graph.
+// Grid: (1, 1, 1), Block: (64, 1, 1).
+extern "C" __global__ void lm_head_q2_check_overflow(
+    const int* __restrict__ row_max,
+    unsigned* __restrict__ cand_count,
+    const unsigned rows
+) {
+    const unsigned r = threadIdx.x;
+    if (r < rows) {
+        const float mx = q2_ordered_to_float(row_max[r]);
+        const unsigned c0 = cand_count[2u * r];
+        if (!isfinite(mx) || c0 == 0u || c0 > Q2_BUCKET0_CAP) {
+            cand_count[2u * r] = Q2_CAND_STRIDE + 1u;
+            cand_count[2u * r + 1u] = Q2_OVERFLOW_SENTINEL;
         }
     }
 }

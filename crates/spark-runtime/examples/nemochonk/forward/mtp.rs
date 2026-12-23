@@ -44,8 +44,17 @@ impl Engine<'_> {
     pub fn prime(&self, m: u32) -> Result<()> {
         let t = |i| self.slot(i);
         self.mtp_input(m)?;
-        for (name, n, i) in [("wk", 256, 6), ("wv", 256, 7), ("indexer.wk", 128, 8)] {
-            self.proj(&format!("{A}.{name}.weight"), t(2), t(i), m, n, 3072)?;
+        let wk_k = format!("{A}.wk.weight");
+        let wv_k = format!("{A}.wv.weight");
+        if self.wide(m) && self.w.fp8.contains_key(&wk_k) && self.w.fp8.contains_key(&wv_k) {
+            self.quantize_input(t(2), m, 3072)?;
+            self.mx_product(self.w.fp8[&wk_k], t(6), [m, 256, 3072])?;
+            self.mx_product(self.w.fp8[&wv_k], t(7), [m, 256, 3072])?;
+            self.proj(&format!("{A}.indexer.wk.weight"), t(2), t(8), m, 128, 3072)?;
+        } else {
+            for (name, n, i) in [("wk", 256, 6), ("wv", 256, 7), ("indexer.wk", 128, 8)] {
+                self.proj(&format!("{A}.{name}.weight"), t(2), t(i), m, n, 3072)?;
+            }
         }
         self.op(
             "nano_ln",
@@ -62,7 +71,11 @@ impl Engine<'_> {
             &[128],
         )?;
         self.op(
-            "nano_cache",
+            if self.fp8_kv {
+                "nano_cache_fp8"
+            } else {
+                "nano_cache"
+            },
             m,
             1,
             1,
@@ -71,7 +84,7 @@ impl Engine<'_> {
                 t(6),
                 t(7),
                 t(8),
-                self.kv.offset(8 * self.cap as usize * 1280),
+                self.kv.offset(8 * self.cap as usize * self.kv_row_bytes()),
                 self.pos(),
             ],
             &[],
@@ -136,7 +149,7 @@ impl Engine<'_> {
             ],
             &[],
         )?;
-        self.routed(F, rows)?;
+        self.routed(F, rows, self.slot(18))?;
         self.proj(
             "mtp_layers.0.shared_experts.w1.weight",
             t(2),
@@ -170,9 +183,14 @@ impl Engine<'_> {
             ],
             &[],
         )?;
-        // Draft-only hot vocabulary: 131K on step 0 (tunable via NANO_DRAFT_VOCAB0),
-        // 65K on deeper steps to keep multi-step structured decoding fast.
+        // Draft-only hot vocabulary: Tekken CDF shows 99% < 196K, 96% < 131K, only 88-91% < 65K.
+        // Using 196K step-0 / 131K deeper steps with G64 Q2 avoids ~10% forced misses on code/prose.
         let step0_vocab = std::env::var("NANO_DRAFT_VOCAB0")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| matches!(v, 32768 | 65536 | 131072 | 196608 | 262144))
+            .unwrap_or(196608);
+        let step1_vocab = std::env::var("NANO_DRAFT_VOCAB1")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&v| matches!(v, 32768 | 65536 | 131072 | 196608 | 262144))
@@ -180,7 +198,7 @@ impl Engine<'_> {
         let base_vocab = if default_vocab == 196608 {
             step0_vocab
         } else {
-            default_vocab
+            step1_vocab
         };
         let draft_vocab = std::env::var("NANO_DRAFT_VOCAB")
             .ok()

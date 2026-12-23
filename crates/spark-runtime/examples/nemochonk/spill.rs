@@ -54,8 +54,10 @@ fn name(scope: &[u8; 32], ids: &[u32]) -> String {
     format!("{}-{:x}.kv", ids.len(), h.finalize())
 }
 fn segments(e: &Engine<'_>, i: usize, snap: P, n: usize) -> impl Iterator<Item = (P, usize)> {
+    let row = e.kv_row_bytes();
+    let copy = e.kv_copy_bytes(n);
     std::iter::once((snap, REC))
-        .chain((0..9).map(move |j| (e.kv.offset((i * 9 + j) * e.cap as usize * 1280), n * 1280)))
+        .chain((0..9).map(move |j| (e.kv.offset((i * 9 + j) * e.cap as usize * row), copy)))
 }
 fn files(root: &Path) -> Result<Vec<(std::time::SystemTime, PathBuf, u64)>> {
     let mut rows = Vec::new();
@@ -122,7 +124,7 @@ impl Disk {
     }
     pub fn save(&self, e: &Engine<'_>, i: usize, snap: P, k: &Key) -> Result<()> {
         let n = k.ids.len() - 1;
-        let size = (REC + 9 * n * 1280 + 32) as u64;
+        let size = (REC + 9 * e.kv_copy_bytes(n) + 32) as u64;
         if n == 0 || size > self.budget {
             return Ok(());
         }
@@ -142,6 +144,9 @@ impl Disk {
         let mut buf = vec![0; CHUNK];
         let mut hash = Sha256::new();
         hash.update(&key);
+        if e.fp8_kv {
+            hash.update(b"fp8kv1");
+        }
         let mut off = 0;
         let result = (|| -> Result<()> {
             for (ptr, len) in segments(e, i, snap, n) {
@@ -185,8 +190,11 @@ impl Disk {
             let mut buf = vec![0; CHUNK];
             let mut hash = Sha256::new();
             hash.update(key);
+            if e.fp8_kv {
+                hash.update(b"fp8kv1");
+            }
             let mut off = 0;
-            if f.metadata()?.len() != (REC + 9 * n * 1280 + 32) as u64 {
+            if f.metadata()?.len() != (REC + 9 * e.kv_copy_bytes(n) + 32) as u64 {
                 fs::remove_file(path)?;
                 bail!("wrong checkpoint length");
             }

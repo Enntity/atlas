@@ -311,7 +311,10 @@ impl Session<'_> {
                 self.upload(&r.ids[pos..pos + m])?;
             }
             let head = pos + m >= n;
-            self.step(pos, m as u32, head.then_some(r.screen), r.serial)?;
+            self.engine.skip_last_ffn = !head && m > 64;
+            let step_res = self.step(pos, m as u32, head.then_some(r.screen), r.serial);
+            self.engine.skip_last_ffn = false;
+            step_res?;
             pos += m;
             if !head {
                 continue;
@@ -486,10 +489,11 @@ fn main() -> Result<()> {
     session.execute(8.min(cap), None, cap > 2048)?;
     gpu.synchronize(gpu.default_stream())?;
     driver.prepare(&mut session)?;
+    let kv_per_tok = 9 * session.engine.kv_row_bytes();
     if let Some(pool) = &mut session.engine.pool {
         pool.resize(&gpu, 0, 0)?;
         let req = std::env::var("NANO_KV_POOL")?.parse::<usize>()?;
-        let safe = gpu.free_memory()?.saturating_sub(5 << 30) / 11520;
+        let safe = gpu.free_memory()?.saturating_sub(5 << 30) / kv_per_tok;
         let budget = if req == 0 { safe } else { req.min(safe) };
         pool.limit = pool.limit.min(budget / 16384 * 16384);
         ensure!(
@@ -505,7 +509,7 @@ fn main() -> Result<()> {
     }
     println!(
         "{}",
-        json!({"ready":true,"lanes":lanes,"mode":args[3],"head_profile":profile,"tile":opts.width,"tiled_mx":opts.tiled,"short_graphs":true,"w8a8":opts.fp8,"nvfp4":opts.nv4,"dflash2":session.engine.dflash2.is_some(),"context":cap,"load_s":start.elapsed().as_secs_f64(),
+        json!({"ready":true,"lanes":lanes,"mode":args[3],"head_profile":profile,"tile":opts.width,"tiled_mx":opts.tiled,"short_graphs":true,"w8a8":opts.fp8,"nvfp4":opts.nv4,"fp8_kv":session.engine.fp8_kv,"dflash2":session.engine.dflash2.is_some(),"context":cap,"load_s":start.elapsed().as_secs_f64(),
     "session_slots":session.engine.banks,"kv_pool_tokens":session.engine.pool.as_ref().map(|p|p.limit),"free_bytes":gpu.free_memory()?,"start_bytes":free})
     );
     driver.serve(&mut session)

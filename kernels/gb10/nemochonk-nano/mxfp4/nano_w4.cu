@@ -523,10 +523,17 @@ __device__ __forceinline__ unsigned int ld_cs_u32(const void* p) {
     asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
 }
-__device__ __forceinline__ __nv_bfloat162 sc_bf2(unsigned int byte) {
-    __nv_fp8_e4m3 f;
-    *(unsigned char*)&f = (unsigned char)byte;
-    return __float2bfloat162_rn((float)f);
+__device__ __forceinline__ void e2m1x4_to_f16x2x2(
+    unsigned int u16, unsigned int& h0, unsigned int& h1
+) {
+    asm("{ .reg .b8 b0, b1, b2, b3; mov.b32 {b0, b1, b2, b3}, %2; "
+        "cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; }"
+        : "=r"(h0), "=r"(h1) : "r"(u16));
+}
+__device__ __forceinline__ unsigned int bf16x2_to_f16x2(unsigned int bf) {
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bf));
+    const __half2 h = __floats2half2_rn(f.x, f.y);
+    return *reinterpret_cast<const unsigned int*>(&h);
 }
 __device__ __forceinline__ void load_chunk(
     Chunk& dst, const uint4* w_tile, const unsigned int* s_tile, unsigned int ch, unsigned int lane
@@ -535,40 +542,56 @@ __device__ __forceinline__ void load_chunk(
     dst.w1 = ld_cs_u4(w_tile + (size_t)ch * 64u + 32u + lane);
     dst.sc = ld_cs_u32(s_tile + (size_t)ch * 32u + lane);
 }
-__device__ __forceinline__ void mma_chunk(
-    float (&acc)[4], const Chunk& cur, const uint4 (&x)[4], const unsigned int* s_pair
+template <int NT>
+__device__ __forceinline__ void mma_chunk_nt(
+    float (&acc)[NT][4], const Chunk& cur, const NVB* __restrict__ A,
+    unsigned int kb, unsigned int g, unsigned int M, unsigned int K
 ) {
     const unsigned int wb0[4] = {cur.w0.x, cur.w0.y, cur.w0.z, cur.w0.w};
     const unsigned int wb1[4] = {cur.w1.x, cur.w1.y, cur.w1.z, cur.w1.w};
-    const unsigned int xw[16] = {
-        x[0].x, x[0].y, x[0].z, x[0].w, x[1].x, x[1].y, x[1].z, x[1].w,
-        x[2].x, x[2].y, x[2].z, x[2].w, x[3].x, x[3].y, x[3].z, x[3].w
-    };
-    const unsigned int s0 = cur.sc & 0xFFFFu, s1 = cur.sc >> 16;
+    unsigned int hs0_u, hs1_u;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hs0_u) : "h"((unsigned short)(cur.sc & 0xFFFFu)));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hs1_u) : "h"((unsigned short)(cur.sc >> 16)));
+    const __half2 hs0 = *reinterpret_cast<const __half2*>(&hs0_u);
+    const __half2 hs1 = *reinterpret_cast<const __half2*>(&hs1_u);
+
     #pragma unroll
     for (int half = 0; half < 2; ++half) {
-        const __nv_bfloat162 sc0 = sc_bf2(s0 >> (8 * half));
-        const __nv_bfloat162 sc1 = sc_bf2(s1 >> (8 * half));
+        const __half2 sc0 = (half == 0) ? __low2half2(hs0) : __high2half2(hs0);
+        const __half2 sc1 = (half == 0) ? __low2half2(hs1) : __high2half2(hs1);
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
             const int j = half * 4 + jj;
             const unsigned int wd0 = wb0[j >> 1] >> ((j & 1) * 16);
             const unsigned int wd1 = wb1[j >> 1] >> ((j & 1) * 16);
-            unsigned int a[4];
-            __nv_bfloat162 v;
-            v = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&s_pair[wd0 & 0xFFu]), sc0);
-            a[0] = *reinterpret_cast<unsigned int*>(&v);
-            v = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&s_pair[wd1 & 0xFFu]), sc1);
-            a[1] = *reinterpret_cast<unsigned int*>(&v);
-            v = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&s_pair[(wd0 >> 8) & 0xFFu]), sc0);
-            a[2] = *reinterpret_cast<unsigned int*>(&v);
-            v = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&s_pair[(wd1 >> 8) & 0xFFu]), sc1);
-            a[3] = *reinterpret_cast<unsigned int*>(&v);
-            asm volatile(
-                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(xw[2 * j]), "r"(xw[2 * j + 1]));
+            unsigned int h0_lo, h0_hi, h1_lo, h1_hi;
+            e2m1x4_to_f16x2x2(wd0, h0_lo, h0_hi);
+            e2m1x4_to_f16x2x2(wd1, h1_lo, h1_hi);
+            const __half2 v0 = __hmul2(*reinterpret_cast<const __half2*>(&h0_lo), sc0);
+            const __half2 v1 = __hmul2(*reinterpret_cast<const __half2*>(&h1_lo), sc1);
+            const __half2 v2 = __hmul2(*reinterpret_cast<const __half2*>(&h0_hi), sc0);
+            const __half2 v3 = __hmul2(*reinterpret_cast<const __half2*>(&h1_hi), sc1);
+            const unsigned int a[4] = {
+                *reinterpret_cast<const unsigned int*>(&v0),
+                *reinterpret_cast<const unsigned int*>(&v1),
+                *reinterpret_cast<const unsigned int*>(&v2),
+                *reinterpret_cast<const unsigned int*>(&v3),
+            };
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const unsigned int row = 8u * t + g;
+                unsigned int x0 = 0u, x1 = 0u;
+                if (row < M) {
+                    const uint2 xv = *reinterpret_cast<const uint2*>(A + (size_t)row * K + kb + 4u * j);
+                    x0 = bf16x2_to_f16x2(xv.x);
+                    x1 = bf16x2_to_f16x2(xv.y);
+                }
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(acc[t][0]), "+f"(acc[t][1]), "+f"(acc[t][2]), "+f"(acc[t][3])
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(x0), "r"(x1));
+            }
         }
     }
 }
@@ -576,7 +599,7 @@ __device__ __forceinline__ void mma_chunk(
 template <int NT>
 __device__ __forceinline__ void sweep(
     const NVB* __restrict__ A, const uint4* w_tile, const unsigned int* s_tile,
-    const unsigned int* s_pair, float (*s_red)[32][4], NVB* __restrict__ C,
+    float (*s_red)[32][4], NVB* __restrict__ C,
     float scale2, unsigned int r0, unsigned int r1, unsigned int M, unsigned int N, unsigned int K
 ) {
     const unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
@@ -585,7 +608,6 @@ __device__ __forceinline__ void sweep(
     float acc[NT][4];
     #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
-    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
     Chunk cur, nxt;
     unsigned int ch = warp;
     if (ch < chunks) load_chunk(cur, w_tile, s_tile, ch, lane);
@@ -593,16 +615,7 @@ __device__ __forceinline__ void sweep(
         const unsigned int next = ch + 8u;
         if (next < chunks) load_chunk(nxt, w_tile, s_tile, next, lane);
         const unsigned int kb = ch * 128u + 32u * c;
-        #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            const unsigned int row = 8u * t + g;
-            uint4 x[4] = {zero, zero, zero, zero};
-            if (row < M) {
-                const uint4* xp = reinterpret_cast<const uint4*>(A + (size_t)row * K + kb);
-                x[0] = xp[0]; x[1] = xp[1]; x[2] = xp[2]; x[3] = xp[3];
-            }
-            mma_chunk(acc[t], cur, x, s_pair);
-        }
+        mma_chunk_nt<NT>(acc, cur, A, kb, g, M, K);
         cur = nxt;
     }
     #pragma unroll
@@ -625,24 +638,12 @@ __device__ __forceinline__ void sweep(
     }
 }
 
-__device__ __forceinline__ void init_lut(unsigned int* s_pair) {
-    static constexpr float LUT[16] = {
-        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-    };
-    const __nv_bfloat162 pv = __floats2bfloat162_rn(LUT[threadIdx.x & 15u], LUT[threadIdx.x >> 4]);
-    s_pair[threadIdx.x] = *reinterpret_cast<const unsigned int*>(&pv);
-    __syncthreads();
-}
-
 template <int NT>
 __device__ __forceinline__ void impl_tcn(
     const NVB* __restrict__ A, const uint4* __restrict__ Wt, const unsigned int* __restrict__ St,
     float scale2, NVB* __restrict__ C, unsigned int M, unsigned int N, unsigned int K, unsigned int cta
 ) {
-    __shared__ unsigned int s_pair[256];
     __shared__ float s_red[8][32][4];
-    init_lut(s_pair);
 
     const unsigned int lane = threadIdx.x & 31u;
     const unsigned int g = lane >> 2;
@@ -650,7 +651,7 @@ __device__ __forceinline__ void impl_tcn(
     const unsigned int chunks = K >> 7;
     const uint4* w_tile = Wt + (size_t)cta * chunks * 64u;
     const unsigned int* s_tile = St + (size_t)cta * chunks * 32u;
-    sweep<NT>(A, w_tile, s_tile, s_pair, s_red, C, scale2, r0, r1, M, N, K);
+    sweep<NT>(A, w_tile, s_tile, s_red, C, scale2, r0, r1, M, N, K);
 }
 } // namespace nano_w4t
 
