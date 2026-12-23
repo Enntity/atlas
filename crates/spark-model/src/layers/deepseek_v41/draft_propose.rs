@@ -169,9 +169,29 @@ impl DraftProposer for Draft {
         let active_rows = if max_passes >= 2 {
             self.rows
         } else {
-            match last_accepted {
-                0..=2 => self.rows,
-                _ => 7.min(MAX_SINGLE_ROWS),
+            static UPSHIFT_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let upshift_min = *UPSHIFT_MIN.get_or_init(|| {
+                std::env::var("ATLAS_DSV41_UPSHIFT_MIN")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(3)
+            });
+            static HOT_MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let hot_max = *HOT_MAX.get_or_init(|| {
+                std::env::var("ATLAS_DSV41_HOT_MAX_ROWS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .map(|v| v.clamp(5, MAX_SINGLE_ROWS))
+                    .unwrap_or(11)
+            });
+            if last_accepted >= 11 && hot_max >= 15 {
+                15.min(MAX_SINGLE_ROWS)
+            } else if last_accepted >= 7 && hot_max >= 11 {
+                11.min(MAX_SINGLE_ROWS)
+            } else if last_accepted >= upshift_min && hot_max >= 7 {
+                7.min(MAX_SINGLE_ROWS)
+            } else {
+                self.rows
             }
         }
         .min(max_total)

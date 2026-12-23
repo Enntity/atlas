@@ -11,7 +11,7 @@ use super::block_index::Chosen;
 use super::cache_recipe::{WINDOW, visible_groups, window_row, window_slot};
 use super::gemm::{GEMM_ROWS, Input, Sent};
 use super::index;
-use super::l3::{L3_DECODE_MAX_M, L3_WIDE_L1_MAX_M};
+use super::l3::{self, L3_DECODE_MAX_M, L3_WIDE_L1_MAX_M};
 use super::ops::{self, Coded, HEAD_DIM, MAX_KEYS, Turn};
 use super::owned::{self, Owned};
 use super::parts::{self, PARTS};
@@ -346,7 +346,13 @@ impl Block {
             w.wq_b.n,
             w.wq_b.k
         );
+        static NO_DEC_WOA_FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dec_woa_fused_ok = !*NO_DEC_WOA_FUSED.get_or_init(|| {
+            std::env::var("ATLAS_DSV41_NO_DEC_WOA_FUSED").as_deref() == Ok("1")
+                || std::env::var("ATLAS_DSV41_WO_A_CUBLAS").as_deref() == Ok("1")
+        });
         let mut g0_sent = false;
+        let mut wo_a_fused = false;
         for part in held.range() {
             let h_range = held.heads_range(s.heads, s.o_groups, part);
             let g_range = held.group_range(s.o_groups, part);
@@ -356,6 +362,9 @@ impl Block {
             // attended, turned to the position and back inside the kernel.
             let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
             let (q, attended) = (sc.q.offset(of_held), sc.attended.offset(of_held));
+            let allow_qtail =
+                gemm.is_none() && rows <= L3_DECODE_MAX_M && self.tensor_cores;
+            let mut q_tail: Option<(DevicePtr, usize)> = None;
             match gemm {
                 Some(g) => {
                     let wq_b = g.wq_b[part].as_ref().context("a held part of wq_b")?;
@@ -376,7 +385,17 @@ impl Block {
                 }
                 None => match self.l1_for(rows) {
                     Some(l1) => {
-                        self.project_wq_b_l1(gpu, l1, part, q, rows, part != held.first, stream)?
+                        q_tail = self.project_wq_b_l1_qtail(
+                            gpu,
+                            l1,
+                            part,
+                            q,
+                            rows,
+                            part != held.first,
+                            allow_qtail,
+                            comm,
+                            stream,
+                        )?;
                     }
                     None => {
                         let wq = w.wq_b.rows_from(h_range.start * HEAD_DIM);
@@ -418,10 +437,11 @@ impl Block {
                 self.prefetch_attn_out(gpu, rows, stream)?;
             }
             sc.beside.join_idx_if_dirty(gpu, stream)?;
-            ops::sparse_attn_mx(
+            ops::sparse_attn_mx_tail(
                 gpu,
                 &k.cache,
                 q,
+                q_tail,
                 window,
                 others,
                 sc.idx,
@@ -447,7 +467,38 @@ impl Block {
             // Project out through this part's groups of wo_a.
             let low = g_range.start * s.o_rank;
             let o_low = sc.o_low.offset(g_range.start * rows * s.o_rank * 2);
+            let can_fuse_wo_a = dec_woa_fused_ok
+                && held.count == 1
+                && rows >= 256
+                && group_in == 4096
+                && s.o_rank > 0
+                && s.o_rank.is_multiple_of(128)
+                && (held.is_three() || (!w.wo_b_whole && !l3::exact_f32_reduce()))
+                && gemm.is_some_and(|g| g.wo_b_col_stripes[part].is_some());
             match gemm {
+                Some(_) if can_fuse_wo_a && coded.is_some() && k.cqsp64.is_some() => {
+                    let coded = coded.expect("checked coded");
+                    let cq = k.cqsp64.expect("checked cqsp64");
+                    let (act_q, act_sf) = sc.gemm.act_ptrs();
+                    let w_low = w.wo_a.rows_from(low);
+                    cq.wo_a_grouped_n(
+                        gpu,
+                        coded.codes,
+                        coded.scales,
+                        w_low.data,
+                        w_low.scales,
+                        act_q,
+                        act_sf,
+                        0,
+                        rows,
+                        coded.code_stride,
+                        coded.scale_stride,
+                        s.o_rank,
+                        groups,
+                        stream,
+                    )?;
+                    wo_a_fused = true;
+                }
                 Some(g) if held.is_three() => {
                     // On 3-rank (`2 / 3 / 3` groups), keep each rank's `wo_a`
                     // output local in `sc.o_low` so `output_wide_gemm` multiplies
@@ -544,7 +595,9 @@ impl Block {
         }
         // A few rows: each part straight on through its columns of wo_b.
         match gemm {
-            Some(g) => self.output_wide_gemm(gpu, g, rows, comm, own, g0_sent, stream),
+            Some(g) => {
+                self.output_wide_gemm(gpu, g, rows, comm, own, g0_sent, wo_a_fused, stream)
+            }
             None => self.output_few_async(gpu, rows, comm, async_streams, stream),
         }
     }

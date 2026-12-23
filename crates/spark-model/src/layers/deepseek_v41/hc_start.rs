@@ -77,7 +77,9 @@ pub fn mix_fused(
     stream: u64,
 ) -> Result<()> {
     ensure!(
-        shape.hidden.is_multiple_of(128) && shape.copies == 4 && (1..=8).contains(&tokens),
+        shape.hidden.is_multiple_of(128)
+            && shape.copies == 4
+            && (1..=super::super::l3::L3_WIDE_L1_MAX_M).contains(&tokens),
         "dsv41_hc_mix_fused: hidden={} copies={} tokens={tokens}",
         shape.hidden,
         shape.copies
@@ -214,8 +216,8 @@ pub fn split_fn(words: &[f32]) -> Option<Vec<u16>> {
 pub fn pack_split_swz(shares: &[u16], copies: usize, hidden: usize) -> Vec<u16> {
     let mix_rows = (2 + copies) * copies;
     let n_blks = hidden / 64;
-    let mut out = vec![0u16; shares.len()];
     let share_stride = mix_rows * copies * hidden;
+    let mut out = vec![0u16; shares.len()];
     for d_blk in 0..n_blks {
         for r in 0..copies {
             for share in 0..3 {
@@ -272,19 +274,53 @@ pub fn site_rows_fused(
     let (gemm_q, gemm_sf, raw_sf, inner_pad) =
         mx.unwrap_or((DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL, 0));
     let use_scratch = out.collapsed.is_null();
+    static FUSED_NT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let want_nt = *FUSED_NT.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_HC_FUSED_NT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| matches!(v, 1 | 2 | 4))
+            .unwrap_or(1)
+    });
+    static FUSED_MAX_CTAS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cta_cap = *FUSED_MAX_CTAS.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_HC_FUSED_MAX_CTAS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(12, 96))
+            .unwrap_or(48)
+    });
     const M_TILE: usize = 16;
-    let total_tiles = tokens.div_ceil(M_TILE).max(1);
-    let tile_bytes = M_TILE * shape.hidden * 2;
-    // Cap at 48 CTAs (1 CTA/SM on GB10) so `x_scratch` stays 7.7 MiB instead
-    // of 15.4 MiB, preventing L2 eviction against streaming `streams`/`x_parts`
-    // (-26 ms across 40 prefill layers on TP=3).
-    let max_ctas = if use_scratch {
-        (x_scratch_bytes / tile_bytes).clamp(1, 48)
+    let nt = if want_nt == 4
+        && tokens >= 16 * M_TILE * 4
+        && (!use_scratch || x_scratch_bytes >= 24 * M_TILE * 4 * shape.hidden * 2)
+    {
+        4
+    } else if want_nt >= 2
+        && tokens >= 16 * M_TILE * 2
+        && (!use_scratch || x_scratch_bytes >= 24 * M_TILE * 2 * shape.hidden * 2)
+    {
+        2
     } else {
-        48
+        1
+    };
+    let m_super = M_TILE * nt;
+    let total_tiles = tokens.div_ceil(m_super).max(1);
+    let tile_bytes = m_super * shape.hidden * 2;
+    // Cap CTAs so `x_scratch` stays inside L2, preventing eviction against
+    // streaming `streams`/`x_parts`.
+    let max_ctas = if use_scratch {
+        (x_scratch_bytes / tile_bytes).clamp(1, cta_cap)
+    } else {
+        cta_cap
     };
     let grid_x = total_tiles.min(max_ctas) as u32;
-    KernelLaunch::new(gpu, kernels.site_rows_fused)
+    let kern = match nt {
+        4 => kernels.site_rows_fused_nt4,
+        2 => kernels.site_rows_fused_nt2,
+        _ => kernels.site_rows_fused,
+    };
+    KernelLaunch::new(gpu, kern)
         .grid([grid_x, 1, 1])
         .block([128, 1, 1])
         .arg_ptr(streams)

@@ -232,12 +232,13 @@ struct PmW1Work {
     unsigned int n_tile;
 };
 
-// Band size PM_BAND_M = 16512 tokens (= 128 * 129, divisible by 32, 64, 128):
-//   - Two bands cover BOTH 32,768 (TP=4) and 32,784 (TP=3) (`2 * 16512 = 33024`).
-//   - Keeps NT=2 output working set (`16512 * 512 * 2 B = 16.1 MiB`) 100% L2-resident
-//     on GB10 (24 MiB L2) while preserving 2.5x CTA parallelism on skewed real experts.
+// Band size PM_BAND_M = 8320 tokens (= 128 * 65, divisible by 32, 64, 128):
+//   - Four bands cover BOTH 32,768 (TP=4) and 32,784 (TP=3) (`4 * 8320 = 33280`).
+//   - Keeps full NT=5 stripe output (`8320 * 1280 * 2 B = 20.3 MiB`) inside 24 MiB
+//     L2 so `w2_direct_nt5` executes each stripe in 1 pass instead of 3 (3x fewer
+//     `act_codes` reads and zero `scatter_band_ef` DRAM round-trip, -42 ms on 32K).
 #define PM_MAX_EXPERTS 384u
-#define PM_BAND_M 16512u
+#define PM_BAND_M 8320u
 #define PM_MAX_BANDS 4u
 // meta[48] layout:
 //   [0]      = total W1W3 work items
@@ -1520,9 +1521,9 @@ static __device__ __forceinline__ void dsv41_w2_shared_bf16_impl(
         for (unsigned int it = 0u; it < 2u; ++it) {
             const unsigned int u = it * 512u + tid;
             const unsigned int ln = u >> 2, bc = u & 3u;
-            pm_cp16_ef(
+            pm_cp16(
                 dstB + ln * 64u + ((bc ^ (ln & 3u)) << 4),
-                sh_w2_data + (size_t)(col_global + ln) * W2_K + ks64 * 64u + (bc << 4), ef);
+                sh_w2_data + (size_t)(col_global + ln) * W2_K + ks64 * 64u + (bc << 4));
         }
         pm_cp_commit();
     };
@@ -2281,7 +2282,7 @@ extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_pin_nt1(
     const unsigned char* __restrict__ scale_exc,
     unsigned int code_mat_stride,
     unsigned int slab_data) {
-    dsv41_mxg_w2_direct_impl<576u, 1u, true>(
+    dsv41_mxg_w2_direct_impl<576u, 1u, false>(
         act_codes, act_sf, row_of, slab, tiles, d_num_tiles, y_out,
         slab_stride, w2_data_off, w2_sf_off, col_base, col_in_stripe, part_n,
         scale_code, scale_exc, code_mat_stride, slab_data, tok_base);
@@ -2306,7 +2307,7 @@ extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_pin_nt2(
     const unsigned char* __restrict__ scale_exc,
     unsigned int code_mat_stride,
     unsigned int slab_data) {
-    dsv41_mxg_w2_direct_impl<576u, 2u, true>(
+    dsv41_mxg_w2_direct_impl<576u, 2u, false>(
         act_codes, act_sf, row_of, slab, tiles, d_num_tiles, y_out,
         slab_stride, w2_data_off, w2_sf_off, col_base, col_in_stripe, part_n,
         scale_code, scale_exc, code_mat_stride, slab_data, tok_base);
@@ -2331,7 +2332,7 @@ extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_pin_nt1_k768(
     const unsigned char* __restrict__ scale_exc,
     unsigned int code_mat_stride,
     unsigned int slab_data) {
-    dsv41_mxg_w2_direct_impl<768u, 1u, true>(
+    dsv41_mxg_w2_direct_impl<768u, 1u, false>(
         act_codes, act_sf, row_of, slab, tiles, d_num_tiles, y_out,
         slab_stride, w2_data_off, w2_sf_off, col_base, col_in_stripe, part_n,
         scale_code, scale_exc, code_mat_stride, slab_data, tok_base);
@@ -2356,7 +2357,7 @@ extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_pin_nt2_k768(
     const unsigned char* __restrict__ scale_exc,
     unsigned int code_mat_stride,
     unsigned int slab_data) {
-    dsv41_mxg_w2_direct_impl<768u, 2u, true>(
+    dsv41_mxg_w2_direct_impl<768u, 2u, false>(
         act_codes, act_sf, row_of, slab, tiles, d_num_tiles, y_out,
         slab_stride, w2_data_off, w2_sf_off, col_base, col_in_stripe, part_n,
         scale_code, scale_exc, code_mat_stride, slab_data, tok_base);

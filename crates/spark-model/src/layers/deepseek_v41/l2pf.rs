@@ -308,7 +308,7 @@ impl Block {
                 stream,
             )?;
         }
-        if rows <= 8 {
+        if rows <= L3_WIDE_L1_MAX_M {
             hc::mix_fused(
                 gpu,
                 &k.hc,
@@ -380,7 +380,7 @@ impl Block {
                 stream,
             )?;
         }
-        if rows <= 8 {
+        if rows <= L3_WIDE_L1_MAX_M {
             hc::mix_fused(
                 gpu,
                 &k.hc,

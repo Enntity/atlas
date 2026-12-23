@@ -42,6 +42,22 @@ pub fn exact_f32_reduce() -> bool {
     *EXACT.get_or_init(|| std::env::var_os("ATLAS_DSV41_EXACT_F32_REDUCE").is_some())
 }
 
+/// Number of `wq_b` query heads stolen by Rank 0 from EACH of Rank 1 and Rank 2
+/// on 3-rank (`16/24/24`) GB10 deployments (`ATLAS_DSV41_TP3_QTAIL_HEADS`,
+/// `0..=8`, default `7` -> `30/17/17` heads balancing total attention weights
+/// `38.54 vs 39.45 MB/layer` within 2.3%; crediting `knapcio/ds41-fast`
+/// `DS41_TP3_QTAIL_HEADS` for the TP=3 uneven-head rebalancing technique).
+pub fn tp3_qtail_heads() -> usize {
+    static HEADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *HEADS.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_TP3_QTAIL_HEADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|h| h.min(8))
+            .unwrap_or(0)
+    })
+}
+
 /// Output layout mode for `dsv41_fp8_gemv_mx`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -166,6 +182,9 @@ pub struct L3Scratch {
     /// `[512, 64]` u16 lookup `(active_expert, row) -> pair_id` (`64 KiB`, L2-hot).
     pub wide_row_pair: DevicePtr,
     pub qk_parts: DevicePtr,
+    /// TP=3 QTAIL broadcast buffer `[2, L3_WIDE_L1_MAX_M, 8, 512]` BF16 (`1 MiB`)
+    /// carrying Rank 0's stolen `wq_b` tail heads for Ranks 1 and 2.
+    pub q_tail: DevicePtr,
     /// Self-resetting K-split partials (`512 KiB`) & atomic arrival counters (`1 KiB`).
     pub ks_partials: DevicePtr,
     pub ks_counters: DevicePtr,
@@ -199,6 +218,11 @@ impl L3Scratch {
         gpu.memset(ks_counters, 0, 1024)?;
         let live_mask = gpu.alloc(8)?;
         gpu.memset(live_mask, 0xFF, 8)?;
+        let q_tail = if held.is_three() && held.count == 1 && tp3_qtail_heads() > 0 {
+            gpu.alloc(2 * L3_WIDE_L1_MAX_M * 8 * super::ops::HEAD_DIM * 2)?
+        } else {
+            DevicePtr::NULL
+        };
         Ok(Self {
             act_q: gpu.alloc(act_rows * max_k)?,
             act_sf: gpu.alloc(act_rows * (max_k / 32))?,
@@ -212,6 +236,7 @@ impl L3Scratch {
             wide_pair_out: gpu.alloc(super::l3_wide::L3_WIDE_MAX_PAIRS * s.hidden * 2)?,
             wide_row_pair: gpu.alloc(super::l3_wide::L3_WIDE_MAX_EXPERTS * L3_WIDE_L1_MAX_M * 2)?,
             qk_parts: gpu.alloc(held.total * L3_WIDE_L1_MAX_M * qk_part * 2)?,
+            q_tail,
             ks_partials: gpu.alloc(64 * 4 * 64 * 32 * 4)?,
             ks_counters,
             live_mask,

@@ -8,7 +8,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
 use super::block::Block;
 use super::hc::{self, SiteOut, SublayerParts};
-use super::l3::{self, GemvOutMode, L3_DECODE_MAX_M, L3_WIDE_L1_MAX_M};
+use super::l3::{self, GemvOutMode, L3_WIDE_L1_MAX_M};
 use super::owned::Owned;
 use super::parts;
 use super::profile;
@@ -286,14 +286,14 @@ impl Block {
     }
 
     /// Whether this block can run the 100% GPU-resident Wide SM121 L3 MoE path
-    /// (`17 <= rows <= 128`, zero host sync, single `all_reduce_bf16`).
+    /// (`wide_moe_min_m() <= rows <= L3_WIDE_MAX_M`, zero host sync, single `all_reduce_bf16`).
     pub(super) fn can_moe_l3_wide(&self, rows: usize) -> bool {
         let s = &self.shared.shape;
         let held = self.shared.held;
         super::l3_wide::wide_enabled()
             && !l3::exact_f32_reduce()
             && held.count == 1
-            && (L3_DECODE_MAX_M + 1..=super::l3_wide::L3_WIDE_MAX_M).contains(&rows)
+            && (super::l3_wide::wide_moe_min_m()..=super::l3_wide::L3_WIDE_MAX_M).contains(&rows)
             && rows * s.top_k <= super::l3_wide::L3_WIDE_MAX_PAIRS
             && s.experts <= super::l3_wide::L3_WIDE_MAX_EXPERTS
             && self.weights.moe.experts[held.first].is_some_and(|slab| slab.l3)

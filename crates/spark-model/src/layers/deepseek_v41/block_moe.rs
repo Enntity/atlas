@@ -91,10 +91,10 @@ impl Block {
         let bias_vl = w.bias_vl.unwrap_or(DevicePtr::NULL);
         let row_token_ids = token_ids.map_or(DevicePtr::NULL, |p| p.offset(at * 4));
         let gate_l2 = self.weights.l1.as_ref().and_then(|l1| l1.gate_l2);
-        // Fast SM121 L3 decode/verify path (1 <= rows <= 16, zero host sync):
-        // fuses router pick + CSR union into 1 CTA (zero chosen/weights DRAM round-trip).
-        if own.is_none() && self.can_moe_l3(rows) {
-            return self.moe_l3_step(
+        // Fast 100% GPU-resident Wide SM121 L3 MoE path (`wide_moe_min_m() <= rows <= 256`,
+        // zero host sync, expert-major 271.5 GB/s W2 + overlapped SPLIT_ROUTE & `shared_w2`).
+        if own.is_none() && self.can_moe_l3_wide(rows) {
+            return self.moe_l3_wide(
                 gpu,
                 rows,
                 row_token_ids,
@@ -104,10 +104,10 @@ impl Block {
                 stream,
             );
         }
-        // Fast 100% GPU-resident Wide SM121 L3 MoE path (17 <= rows <= 640,
-        // zero host sync, overlapped SPLIT_ROUTE for 17 <= rows <= 64, single `all_reduce_bf16`).
-        if own.is_none() && self.can_moe_l3_wide(rows) {
-            return self.moe_l3_wide(
+        // Fast SM121 L3 decode/verify path (1 <= rows < wide_moe_min_m(), zero host sync):
+        // fuses router pick + CSR union into 1 CTA (zero chosen/weights DRAM round-trip).
+        if own.is_none() && self.can_moe_l3(rows) {
+            return self.moe_l3_step(
                 gpu,
                 rows,
                 row_token_ids,

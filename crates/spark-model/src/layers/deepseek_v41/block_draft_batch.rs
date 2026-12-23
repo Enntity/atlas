@@ -347,6 +347,7 @@ impl Block {
             let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
             let q = sc.q.offset(of_held);
             let attended = sc.attended.offset(of_held);
+            let mut q_tail: Option<(DevicePtr, usize)> = None;
             match gemm {
                 Some(g) => sc.gemm.project(
                     gpu,
@@ -358,7 +359,17 @@ impl Block {
                 )?,
                 None => match self.l1_for(total_rows) {
                     Some(l1) => {
-                        self.project_wq_b_l1(gpu, l1, part, q, total_rows, false, stream)?
+                        q_tail = self.project_wq_b_l1_qtail(
+                            gpu,
+                            l1,
+                            part,
+                            q,
+                            total_rows,
+                            false,
+                            true,
+                            comm,
+                            stream,
+                        )?;
                     }
                     None => {
                         let wq = w.attn.wq_b.rows_from(h_range.start * HEAD_DIM);
@@ -379,24 +390,47 @@ impl Block {
                     }
                 },
             }
-            spark_runtime::kernel_args::KernelLaunch::new(gpu, k.cache.attn_batch_multi)
-                .grid([1, groups_attn, 1])
-                .block([256, 1, 1])
-                .arg_ptr(q)
-                .arg_ptr(ka_dev)
-                .arg_ptr(kb_dev)
-                .arg_ptr(sc.idx)
-                .arg_ptr(w.attn.sink.offset(h_range.start * 4))
-                .arg_ptr(attended)
-                .arg_u32(heads as u32)
-                .arg_ptr(rk_dev)
-                .arg_u32(keys as u32)
-                .arg_u32((WINDOW | ops::SPLIT_BF16_BIT) as u32)
-                .arg_f32(scale)
-                .arg_ptr(pos_dev)
-                .arg_ptr(self.freqs)
-                .arg_u32(s.rope as u32)
-                .launch(stream)?;
+            if heads == 24 && (q_tail.is_some() || ops::h24_enabled()) {
+                let (qt_ptr, q_local) = q_tail.unwrap_or((DevicePtr::NULL, 24));
+                spark_runtime::kernel_args::KernelLaunch::new(gpu, k.cache.attn_batch_multi_h24)
+                    .grid([1, total_rows as u32, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(q)
+                    .arg_ptr(qt_ptr)
+                    .arg_u32(q_local as u32)
+                    .arg_ptr(ka_dev)
+                    .arg_ptr(kb_dev)
+                    .arg_ptr(sc.idx)
+                    .arg_ptr(w.attn.sink.offset(h_range.start * 4))
+                    .arg_ptr(attended)
+                    .arg_ptr(rk_dev)
+                    .arg_u32(keys as u32)
+                    .arg_u32((WINDOW | ops::SPLIT_BF16_BIT) as u32)
+                    .arg_f32(scale)
+                    .arg_ptr(pos_dev)
+                    .arg_ptr(self.freqs)
+                    .arg_u32(s.rope as u32)
+                    .launch(stream)?;
+            } else {
+                spark_runtime::kernel_args::KernelLaunch::new(gpu, k.cache.attn_batch_multi)
+                    .grid([1, groups_attn, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(q)
+                    .arg_ptr(ka_dev)
+                    .arg_ptr(kb_dev)
+                    .arg_ptr(sc.idx)
+                    .arg_ptr(w.attn.sink.offset(h_range.start * 4))
+                    .arg_ptr(attended)
+                    .arg_u32(heads as u32)
+                    .arg_ptr(rk_dev)
+                    .arg_u32(keys as u32)
+                    .arg_u32((WINDOW | ops::SPLIT_BF16_BIT) as u32)
+                    .arg_f32(scale)
+                    .arg_ptr(pos_dev)
+                    .arg_ptr(self.freqs)
+                    .arg_u32(s.rope as u32)
+                    .launch(stream)?;
+            }
         }
         self.output_multi_rows(
             gpu,

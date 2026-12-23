@@ -66,12 +66,19 @@ pub struct Kernels {
     attn_output_few: KernelHandle,
     /// A batch's logits, schedule and output in one launch.
     attn_batch: KernelHandle,
+    /// Native 24-head single-KV-sweep batch attention for TP=3 Ranks 1 & 2.
+    attn_batch_h24: KernelHandle,
     /// Multi-sequence ragged-row batched attention in one launch.
     pub attn_batch_multi: KernelHandle,
+    pub attn_batch_multi_h24: KernelHandle,
     /// Single-pass Split-K Flash-Decoding (`1 <= queries <= 16`) + fused MXFP8 combine.
     pub attn_splitk: KernelHandle,
     pub attn_splitk_multi: KernelHandle,
     pub attn_splitk_combine: KernelHandle,
+    /// Native 24-head single-KV-sweep Split-K Flash-Decoding for TP=3 Ranks 1 & 2.
+    pub attn_splitk_h24: KernelHandle,
+    pub attn_splitk_multi_h24: KernelHandle,
+    pub attn_splitk_combine_h24: KernelHandle,
     pub rotate: KernelHandle,
     pub fp8_quant_dequant: KernelHandle,
     /// A batch's window out of the ring, and a verify's refused rows back.
@@ -99,10 +106,15 @@ impl Kernels {
             attn_logits_tc: gpu.kernel("dsv41_attn_tc", "dsv41_attn_logits_tc")?,
             attn_output_few: gpu.kernel("dsv41_attn_tc", "dsv41_attn_output_tc_few")?,
             attn_batch: gpu.kernel("dsv41_attn_tc", "dsv41_attn_batch_tc")?,
+            attn_batch_h24: gpu.kernel("dsv41_attn_tc", "dsv41_attn_batch_tc_h24")?,
             attn_batch_multi: gpu.kernel("dsv41_attn_tc", "dsv41_attn_batch_multi_tc")?,
+            attn_batch_multi_h24: gpu.kernel("dsv41_attn_tc", "dsv41_attn_batch_multi_tc_h24")?,
             attn_splitk: gpu.kernel("dsv41_attn_tc", "dsv41_attn_splitk_tc")?,
             attn_splitk_multi: gpu.kernel("dsv41_attn_tc", "dsv41_attn_splitk_multi_tc")?,
             attn_splitk_combine: gpu.kernel("dsv41_attn_tc", "dsv41_attn_splitk_combine")?,
+            attn_splitk_h24: gpu.kernel("dsv41_attn_tc", "dsv41_attn_splitk_tc_h24")?,
+            attn_splitk_multi_h24: gpu.kernel("dsv41_attn_tc", "dsv41_attn_splitk_multi_tc_h24")?,
+            attn_splitk_combine_h24: gpu.kernel("dsv41_attn_tc", "dsv41_attn_splitk_combine_h24")?,
             rotate: gpu.kernel("dsv41_cache", "dsv41_rotate")?,
             fp8_quant_dequant: gpu.kernel("dsv41_cache", "dsv41_fp8_quant_dequant")?,
             window_unroll: gpu.kernel("dsv41_cache", "dsv41_window_unroll")?,
@@ -367,6 +379,36 @@ pub fn sparse_attn_mx(
     coded: Option<Coded>,
     stream: u64,
 ) -> Result<()> {
+    sparse_attn_mx_tail(
+        gpu, kernels, q, None, keys_a, keys_b, idx, sink, out, mx_out, records, queries, heads,
+        keys, split, turn, batch, coded, stream,
+    )
+}
+
+/// [`sparse_attn_mx`] with optional TP=3 QTAIL split buffer `(q_tail, q_local_heads)`
+/// consumed zero-copy by our native 24-head `h24` Split-K kernel.
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attn_mx_tail(
+    gpu: &dyn GpuBackend,
+    kernels: &Kernels,
+    q: DevicePtr,
+    q_tail: Option<(DevicePtr, usize)>,
+    keys_a: DevicePtr,
+    keys_b: DevicePtr,
+    idx: DevicePtr,
+    sink: DevicePtr,
+    out: DevicePtr,
+    mx_out: Option<(DevicePtr, DevicePtr)>,
+    records: DevicePtr,
+    queries: usize,
+    heads: usize,
+    keys: usize,
+    split: usize,
+    turn: Option<Turn>,
+    batch: bool,
+    coded: Option<Coded>,
+    stream: u64,
+) -> Result<()> {
     ensure!(
         coded.is_none() || in_one_launch(queries, batch),
         "dsv41_attn: {queries} queries do not leave their output in codes"
@@ -393,8 +435,8 @@ pub fn sparse_attn_mx(
     // Single-pass Split-K Flash-Decoding for decode/verify (`1 <= queries <= 16`).
     if batch && queries <= 16 && coded.is_none() {
         return quant::launch_attn_splitk(
-            gpu, kernels, q, keys_a, keys_b, idx, sink, out, mx_out, records, heads, keys, split,
-            groups, steps, &turn, stream,
+            gpu, kernels, q, q_tail, keys_a, keys_b, idx, sink, out, mx_out, records, queries,
+            heads, keys, split, groups, steps, &turn, stream,
         );
     }
     // A block a (query, heads) fills the GPU with a batch; a few queries
@@ -402,31 +444,56 @@ pub fn sparse_attn_mx(
     let few = batch && queries < SPREAD_BELOW;
     if batch && !few {
         // A batch in one launch and one pass over its keys, with the three
-        // launches' bytes (`dsv41_attn_batch_tc`).
+        // launches' bytes (`dsv41_attn_batch_tc` or native 24-head `h24`).
         let began = profile::begin(gpu, stream)?;
-        turned(
-            KernelLaunch::new(gpu, kernels.attn_batch)
-                .grid([groups, 1, 1])
-                .block(block)
-                .arg_ptr(q)
-                .arg_ptr(keys_a)
-                .arg_ptr(keys_b)
-                .arg_ptr(idx)
-                .arg_ptr(sink)
-                .arg_ptr(out)
-                .arg_u32(heads as u32)
-                .arg_u32(keys as u32)
-                .arg_u32(split as u32)
-                .arg_f32((HEAD_DIM as f32).powf(-0.5)),
-            &turn,
-        )
-        .arg_ptr(coded.map_or(DevicePtr::NULL, |c| c.codes))
-        .arg_u64(coded.map_or(0, |c| c.code_stride) as u64)
-        .arg_ptr(coded.map_or(DevicePtr::NULL, |c| c.scales))
-        .arg_u64(coded.map_or(0, |c| c.scale_stride) as u64)
-        .arg_u32(coded.map_or(1, |c| c.group_heads) as u32)
-        .arg_u32(coded.map_or(0, |c| mx_lt_inner_pad(c.group_heads * HEAD_DIM)) as u32)
-        .launch(stream)?;
+        if heads == 24 && h24_enabled() {
+            turned(
+                KernelLaunch::new(gpu, kernels.attn_batch_h24)
+                    .grid([queries as u32, 1, 1])
+                    .block(block)
+                    .arg_ptr(q)
+                    .arg_ptr(keys_a)
+                    .arg_ptr(keys_b)
+                    .arg_ptr(idx)
+                    .arg_ptr(sink)
+                    .arg_ptr(out)
+                    .arg_u32(keys as u32)
+                    .arg_u32(split as u32)
+                    .arg_f32((HEAD_DIM as f32).powf(-0.5)),
+                &turn,
+            )
+            .arg_ptr(coded.map_or(DevicePtr::NULL, |c| c.codes))
+            .arg_u64(coded.map_or(0, |c| c.code_stride) as u64)
+            .arg_ptr(coded.map_or(DevicePtr::NULL, |c| c.scales))
+            .arg_u64(coded.map_or(0, |c| c.scale_stride) as u64)
+            .arg_u32(coded.map_or(1, |c| c.group_heads) as u32)
+            .arg_u32(coded.map_or(0, |c| mx_lt_inner_pad(c.group_heads * HEAD_DIM)) as u32)
+            .launch(stream)?;
+        } else {
+            turned(
+                KernelLaunch::new(gpu, kernels.attn_batch)
+                    .grid([groups, 1, 1])
+                    .block(block)
+                    .arg_ptr(q)
+                    .arg_ptr(keys_a)
+                    .arg_ptr(keys_b)
+                    .arg_ptr(idx)
+                    .arg_ptr(sink)
+                    .arg_ptr(out)
+                    .arg_u32(heads as u32)
+                    .arg_u32(keys as u32)
+                    .arg_u32(split as u32)
+                    .arg_f32((HEAD_DIM as f32).powf(-0.5)),
+                &turn,
+            )
+            .arg_ptr(coded.map_or(DevicePtr::NULL, |c| c.codes))
+            .arg_u64(coded.map_or(0, |c| c.code_stride) as u64)
+            .arg_ptr(coded.map_or(DevicePtr::NULL, |c| c.scales))
+            .arg_u64(coded.map_or(0, |c| c.scale_stride) as u64)
+            .arg_u32(coded.map_or(1, |c| c.group_heads) as u32)
+            .arg_u32(coded.map_or(0, |c| mx_lt_inner_pad(c.group_heads * HEAD_DIM)) as u32)
+            .launch(stream)?;
+        }
         return profile::end(gpu, stream, "attention", began);
     }
     // What is left is a few queries on tensor cores, or the row-at-a-time
@@ -497,6 +564,13 @@ pub fn sparse_attn_mx(
     }
     .launch(stream)?;
     profile::end(gpu, stream, "attention: output", began)
+}
+
+/// Whether native 24-head single-KV-sweep attention (`h24`) is enabled on TP=3
+/// Ranks 1 & 2 (default ON; set `ATLAS_DSV41_NO_H24=1` for A/B testing).
+pub fn h24_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ATLAS_DSV41_NO_H24").is_none())
 }
 
 #[path = "ops_quant.rs"]

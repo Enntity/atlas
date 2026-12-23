@@ -46,7 +46,7 @@
 use super::types::ActiveSeq;
 
 /// Discrete retention buckets (`ATLAS_MTP_DCUT_RATIO` snaps to the nearest entry).
-const BUCKETS: [f32; 7] = [0.25, 0.50, 0.65, 0.75, 0.85, 0.90, 1.0];
+const BUCKETS: [f32; 8] = [0.25, 0.35, 0.50, 0.65, 0.75, 0.85, 0.90, 1.0];
 
 /// Verify row-buffer capacity — the exact bound `can_batch_verify` enforces
 /// as `Σ rows_i <= 128` (logits rows / meta gaps / bt staging, `sizes.rs`;
@@ -84,6 +84,20 @@ pub(super) fn dcut_width_cap() -> usize {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(8)
+    })
+}
+
+/// Narrowest verify batch (SEQUENCES) D-Cut may prune (`ATLAS_MTP_DCUT_MIN_SEQS`,
+/// default `1` = preserve existing `<= 2 && total_rows <= 16` guard). Setting `5`
+/// on DeepSeek-V4.1 keeps C=2..4 in uniform lockstep (`4:3` = `M=16`, eliminating
+/// D-Cut straggler starvation) while applying D-Cut pruning at C=5..8.
+pub(super) fn dcut_min_seqs() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("ATLAS_MTP_DCUT_MIN_SEQS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
     })
 }
 
@@ -149,6 +163,8 @@ pub(super) struct AdaptiveConfig {
     pub wide_cliff: f32,
     /// Row-total bucketing modulus for `M > 16` (`ATLAS_MTP_DCUT_BUCKET`, default `4`).
     pub bucket: usize,
+    /// Optional hard row cap (`ATLAS_MTP_DCUT_MAX_ROWS`, default `0` = uncapped).
+    pub max_rows: usize,
 }
 
 fn adaptive_config() -> Option<AdaptiveConfig> {
@@ -177,12 +193,17 @@ fn adaptive_config() -> Option<AdaptiveConfig> {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(4)
             .clamp(1, 8);
+        let max_rows = std::env::var("ATLAS_MTP_DCUT_MAX_ROWS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
         Some(AdaptiveConfig {
             tau,
             base_ms,
             moe_ms,
             wide_cliff,
             bucket,
+            max_rows,
         })
     })
 }
@@ -203,7 +224,12 @@ pub(super) fn select_adaptive(
     const COPY_STEP_LP: f32 = -0.020202707; // ln(0.98)
     let mut retained: Vec<usize> = caps.iter().map(|&c| c.min(1)).collect();
     let committed: usize = retained.iter().map(|r| r + 1).sum();
-    let by_budget = row_budget.saturating_sub(committed);
+    let eff_budget = if cfg.max_rows > 0 {
+        row_budget.min(cfg.max_rows)
+    } else {
+        row_budget
+    };
+    let by_budget = eff_budget.saturating_sub(committed);
     if by_budget == 0 {
         return retained;
     }
@@ -368,6 +394,71 @@ pub(super) fn select_capped(
     for &(_, i, j) in ranked.iter().take(keep) {
         // Scores are non-increasing in depth, so the top-`keep` set is already
         // prefix-closed; `max` records the deepest retained position.
+        retained[i] = retained[i].max(j + 1);
+    }
+    retained
+}
+
+/// [`select_capped`] with compact CUDA-graph bucket alignment (`bucket > 1`,
+/// e.g. `4` on DeepSeek-V4.1): snaps `committed + keep` down/nearest to a
+/// multiple of `bucket` (never exceeding `row_budget` or `prunable`) so
+/// `dsv41_multi_pieces` caches only `{16, 20, 24, 28, 32, 36, 40}` instead of
+/// capturing 250+ arbitrary integer `r_total` graphs during concurrency bursts.
+pub(super) fn select_capped_bucketed(
+    confs: &[&[f32]],
+    caps: &[usize],
+    row_budget: usize,
+    ratio: f32,
+    bucket: usize,
+) -> Vec<usize> {
+    if bucket <= 1 {
+        return select_capped(confs, caps, row_budget, ratio);
+    }
+    debug_assert_eq!(confs.len(), caps.len());
+    let mut retained: Vec<usize> = caps.iter().map(|&c| c.min(1)).collect();
+    let prunable: usize = caps.iter().map(|&c| c.saturating_sub(1)).sum();
+    if prunable == 0 {
+        return retained;
+    }
+    let mut ranked: Vec<(f32, usize, usize)> = Vec::with_capacity(prunable);
+    for (i, c) in confs.iter().enumerate() {
+        let mut acc = 0.0f32;
+        for j in 0..caps[i] {
+            acc += c.get(j).copied().unwrap_or(0.0);
+            if j >= 1 {
+                ranked.push((acc, i, j));
+            }
+        }
+    }
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+    });
+    let committed: usize = retained.iter().map(|r| r + 1).sum();
+    let max_keep = row_budget.saturating_sub(committed).min(prunable);
+    let raw_keep = ((prunable as f32) * ratio).round() as usize;
+    let raw_total = committed + raw_keep.min(max_keep);
+    let max_total = committed + max_keep;
+    // Snap `r_total` to nearest multiple of `bucket` within `[committed, max_total]`,
+    // preferring `16` over `17..=18` to stay inside the `M <= 16` L3 decode fast path.
+    let lo = (raw_total / bucket) * bucket;
+    let hi = lo + bucket;
+    let snapped_total = if raw_total <= 18 && committed <= 16 && 16 <= max_total && raw_total >= 15
+    {
+        16
+    } else if hi <= max_total && (hi - raw_total) < (raw_total - lo) {
+        hi
+    } else if lo >= committed {
+        lo
+    } else if hi <= max_total {
+        hi
+    } else {
+        raw_total
+    };
+    let keep = snapped_total.saturating_sub(committed).min(max_keep);
+    for &(_, i, j) in ranked.iter().take(keep) {
         retained[i] = retained[i].max(j + 1);
     }
     retained
@@ -818,6 +909,7 @@ pub(super) fn plan(
     if !dcut_enabled()
         || ladder_nd < 2
         || batchable.is_empty()
+        || batchable.len() < dcut_min_seqs()
         || batchable.len() > dcut_width_cap()
         || (adaptive.is_none() && batchable.len() <= 2 && total_rows <= 16)
     {
@@ -834,6 +926,16 @@ pub(super) fn plan(
     let confs: Vec<&[f32]> = batchable.iter().map(|&i| active[i].draft_conf()).collect();
     let retained = if let Some(cfg) = adaptive {
         select_adaptive(&confs, &caps, VERIFY_ROW_BUDGET, cfg)
+    } else if dead_rows_supported {
+        static DCUT_BUCKET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let bucket = *DCUT_BUCKET.get_or_init(|| {
+            std::env::var("ATLAS_MTP_DCUT_BUCKET")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(4)
+                .clamp(1, 8)
+        });
+        select_capped_bucketed(&confs, &caps, VERIFY_ROW_BUDGET, dcut_ratio(), bucket)
     } else {
         select_capped(&confs, &caps, VERIFY_ROW_BUDGET, dcut_ratio())
     };

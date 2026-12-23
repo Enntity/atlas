@@ -27,16 +27,32 @@ pub const L3_WIDE_MAX_M: usize = 256;
 /// Maximum `(row, chosen_expert)` pairs supported by `Dsv41MoeWideUnion` (`256 * 6 = 1536 <= 2048`).
 pub const L3_WIDE_MAX_PAIRS: usize = 2048;
 
-/// Minimum row count `M` in `17..=64` to prefer expert-major W2 (`dsv41_moe_down_wide_mx`,
-/// 271.5 GB/s contiguous DRAM streaming) over N-major fused W2 (`dsv41_moe_down_w9_wide_mx`).
-/// Override with `ATLAS_DSV41_WIDE_EM_MIN_M` (default `17` = expert-major wins across all 17..=64 on both TP=4 and TP=3).
+/// Minimum row count `M` to prefer expert-major W2 (`dsv41_moe_down_wide_mx` /
+/// `dsv41_moe_down_wide_k12_mx`, 271.5 GB/s contiguous DRAM streaming) over
+/// N-major fused W2 (`dsv41_moe_down_w9_wide_mx`).
+/// Override with `ATLAS_DSV41_WIDE_EM_MIN_M` (default `1`).
 pub fn wide_em_min_m() -> usize {
     static MIN_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MIN_M.get_or_init(|| {
         std::env::var("ATLAS_DSV41_WIDE_EM_MIN_M")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(17)
+            .unwrap_or(1)
+    })
+}
+
+/// Minimum row count `M` (`1..=17`, default `17`) at which `block_moe` dispatches
+/// to expert-major `moe_l3_wide` (271.5 GB/s contiguous W2 + overlapped `shared_w2`)
+/// instead of N-major `moe_l3_step` (`dsv41_moe_down_w9/w12_mx`).
+/// Override with `ATLAS_DSV41_WIDE_MOE_MIN_M`.
+pub fn wide_moe_min_m() -> usize {
+    static MIN_M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_M.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_WIDE_MOE_MIN_M")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, L3_DECODE_MAX_M + 1))
+            .unwrap_or(L3_DECODE_MAX_M + 1)
     })
 }
 
@@ -194,7 +210,7 @@ pub fn moe_wide_mx(
     let inter_part = (slab_data * 2) / s.hidden;
     let pairs = m * s.top_k;
     ensure!(
-        (L3_DECODE_MAX_M + 1..=L3_WIDE_MAX_M).contains(&m)
+        (1..=L3_WIDE_MAX_M).contains(&m)
             && pairs <= L3_WIDE_MAX_PAIRS
             && s.experts <= L3_WIDE_MAX_EXPERTS
             && slab.l3
@@ -463,7 +479,14 @@ pub fn fp8_gemm_mx_wide(
         (1..=L3_WIDE_L1_MAX_M).contains(&m) && n.is_multiple_of(8) && cols.is_multiple_of(64),
         "dsv41_fp8_gemm_mx_wide: m={m} n={n} k={cols}"
     );
-    let (kern, grid_x) = if n >= 2048 && n.is_multiple_of(32) && cols < 1024 {
+    static WIDE_N32_MAX_K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let max_k = *WIDE_N32_MAX_K.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_WIDE_N32_MAX_K")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4096)
+    });
+    let (kern, grid_x) = if n >= 2048 && n.is_multiple_of(32) && cols < max_k {
         (k.fp8_gemm_mx_wide_n32, (n / 32) as u32)
     } else {
         (k.fp8_gemm_mx_wide, (n / 8) as u32)

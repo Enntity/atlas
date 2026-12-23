@@ -332,6 +332,7 @@ fn select_adaptive_drops_dead_rows_and_buckets_wide_totals() {
         moe_ms: 0.34,
         wide_cliff: 3.5,
         bucket: 4,
+        max_rows: 0,
     };
     // 8 sequences: 4 hot (~0.92/step), 4 uncertain (~0.50 -> 0.25 -> 0.125 dead).
     let hot = [0.92f32.ln(); 5];

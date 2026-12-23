@@ -36,6 +36,8 @@ pub struct HcKernels {
     mix_fused: KernelHandle,
     site_rows: KernelHandle,
     pub(super) site_rows_fused: KernelHandle,
+    pub(super) site_rows_fused_nt2: KernelHandle,
+    pub(super) site_rows_fused_nt4: KernelHandle,
     mix_rows: KernelHandle,
 }
 
@@ -60,6 +62,8 @@ impl HcKernels {
             mix_fused: kernel("dsv41_hc_mix_fused")?,
             site_rows: kernel("dsv41_hc_site_rows")?,
             site_rows_fused: kernel("dsv41_hc_site_rows_fused")?,
+            site_rows_fused_nt2: kernel("dsv41_hc_site_rows_fused_nt2")?,
+            site_rows_fused_nt4: kernel("dsv41_hc_site_rows_fused_nt4")?,
             mix_rows: kernel("dsv41_hc_mix_rows")?,
         })
     }

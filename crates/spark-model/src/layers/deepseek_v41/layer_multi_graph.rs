@@ -406,16 +406,19 @@ impl Layer {
             .launch(stream)?;
 
         let base_h = shared.held.held_heads_range(s.heads, s.o_groups).start;
+        let mut q_tail: Option<(DevicePtr, usize)> = None;
         for part in shared.held.range() {
             let h_range = shared.held.heads_range(s.heads, s.o_groups, part);
             let of_held = (h_range.start - base_h) * sc.rows * HEAD_DIM * 2;
-            self.block.project_wq_b_l1(
+            q_tail = self.block.project_wq_b_l1_qtail(
                 gpu,
                 l1,
                 part,
                 sc.q.offset(of_held),
                 r_total,
                 false,
+                true,
+                comm,
                 stream,
             )?;
         }
@@ -462,6 +465,7 @@ impl Layer {
             m2.offset(lay.attn_rk_off()),
             m2.offset(lay.attn_pos_off()),
             true,
+            q_tail,
             stream,
         )?;
         self.block.output_multi_rows(

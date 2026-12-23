@@ -238,7 +238,6 @@ pub fn load_layers(
     let part = held.first;
     let part_heads = held.heads_range(shape.heads, shape.o_groups, part).len();
     let part_groups = held.group_range(shape.o_groups, part).len();
-    let wqb_bytes = part_heads * super::super::ops::HEAD_DIM * shape.q_rank;
     let woa_bytes =
         part_groups * shape.o_rank * (shape.heads / shape.o_groups * super::super::ops::HEAD_DIM);
     let wob_bytes = shape.hidden * part_groups * shape.o_rank;
@@ -249,11 +248,23 @@ pub fn load_layers(
             let opt = |s: Option<super::super::weights::Slice>, n| {
                 s.map_or((DevicePtr::NULL, 0), |w| (w.data, n))
             };
+            let eff_heads = if held.is_three() && held.first > 0 {
+                part_heads.saturating_sub(l1.wq_b_qtail_heads)
+            } else {
+                part_heads
+            };
+            let eff_wqb = eff_heads * super::super::ops::HEAD_DIM * shape.q_rank;
+            let qtail_pf = l1.wq_b_qtail.map_or((DevicePtr::NULL, 0), |[r1, _]| {
+                (
+                    r1.data,
+                    l1.wq_b_qtail_heads * super::super::ops::HEAD_DIM * shape.q_rank,
+                )
+            });
             l.block.attn_l2pf = [
-                opt(l1.wq_b[part], wqb_bytes),
+                opt(l1.wq_b[part], eff_wqb),
                 opt(l1.wo_a[part], woa_bytes),
                 opt(l1.wo_b_columns[part], wob_bytes),
-                (DevicePtr::NULL, 0),
+                qtail_pf,
             ];
             let gate = l1.gate_l2.unwrap_or(l.block.weights.moe.gate);
             let [s1, s3, s2] = l1.shared[part].map_or([(DevicePtr::NULL, 0); 3], |sh| {
@@ -270,12 +281,24 @@ pub fn load_layers(
         let next = built[i + 1].block.weights.l1.as_ref().map(|l1| {
             let wqa_bytes = l1.wq_a_rows * shape.hidden;
             let wkv_bytes = l1.wkv_rows * shape.hidden;
-            let wqb = l1.wq_b[part].map_or((DevicePtr::NULL, 0), |w| (w.data, wqb_bytes));
+            let eff_heads = if held.is_three() && held.first > 0 {
+                part_heads.saturating_sub(l1.wq_b_qtail_heads)
+            } else {
+                part_heads
+            };
+            let eff_wqb = eff_heads * super::super::ops::HEAD_DIM * shape.q_rank;
+            let wqb = l1.wq_b[part].map_or((DevicePtr::NULL, 0), |w| (w.data, eff_wqb));
+            let qtail_pf = l1.wq_b_qtail.map_or((DevicePtr::NULL, 0), |[r1, _]| {
+                (
+                    r1.data,
+                    l1.wq_b_qtail_heads * super::super::ops::HEAD_DIM * shape.q_rank,
+                )
+            });
             [
                 (l1.wq_a.data, wqa_bytes),
                 (l1.wkv.data, wkv_bytes),
                 wqb,
-                (DevicePtr::NULL, 0),
+                qtail_pf,
             ]
         });
         if let Some(ranges) = next {

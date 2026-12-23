@@ -673,7 +673,8 @@ pub fn build_model(
             };
             let rows = lm_head.weight.offset(first_tok * hidden * 2);
             let shared_fp6 = dsv41_draft.as_ref().and_then(|d| d.head_fp6());
-            Some(HeadPick::load_with_fp6_at(
+            let shared_fp4 = dsv41_draft.as_ref().and_then(|d| d.head_fp4_cert());
+            Some(HeadPick::load_with_cert_at(
                 gpu.as_ref(),
                 rows,
                 copy,
@@ -682,6 +683,7 @@ pub fn build_model(
                 first_tok,
                 hidden,
                 shared_fp6,
+                shared_fp4,
             )?)
         } else {
             None

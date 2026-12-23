@@ -129,6 +129,63 @@ impl HeadFp6 {
     }
 }
 
+/// Shared 0-ULP certified 4-bit (MXFP4 E2M1) LM head representation (`110 MB` on TP=3,
+/// `83 MB` on TP=4; technique credited to `knapcio/ds41-fast`): shares the exact L3
+/// MXFP4 tile buffer with `Draft` (`head_fp4`) while carrying exact widened FP64->FP32
+/// Cauchy-Schwarz per-row bounds for 0-ULP BF16 argmax screening in `HeadPick`.
+#[derive(Clone, Copy)]
+pub struct HeadFp4 {
+    pub data: DevicePtr,
+    pub sf: DevicePtr,
+    pub bounds: DevicePtr,
+}
+
+impl HeadFp4 {
+    /// Quantize `[rows, hidden]` BF16 head weights on GPU into L3 MXFP4 E2M1 tiles
+    /// (`512 B/tile` + `32 B/tile` scales) and exact Cauchy-Schwarz per-row bounds.
+    pub fn build(
+        gpu: &dyn GpuBackend,
+        head: DevicePtr,
+        rows: usize,
+        hidden: usize,
+        stream: u64,
+    ) -> Result<Self> {
+        ensure!(
+            rows.is_multiple_of(16) && hidden.is_multiple_of(64),
+            "deepseek_v41: HeadFp4 requires rows%16==0 && hidden%64==0, got [{rows}, {hidden}]"
+        );
+        let tiles = (rows / 16) * (hidden / 64);
+        let data = gpu.alloc(tiles * 512)?;
+        let sf = gpu.alloc(tiles * 32)?;
+        let bounds = gpu.alloc(rows * 8)?;
+        let acc_stats = gpu.alloc(rows * 3 * 8)?;
+        gpu.memset(acc_stats, 0, rows * 3 * 8)?;
+        let quant = gpu.kernel("dsv41_head", "dsv41_quantize_fp4_l3_bounds")?;
+        let finalize = gpu.kernel("dsv41_head", "dsv41_fp6_finalize_bounds")?;
+        KernelLaunch::new(gpu, quant)
+            .grid([(rows / 16) as u32, (hidden / 64) as u32, 1])
+            .block([32, 1, 1])
+            .arg_ptr(head)
+            .arg_ptr(data)
+            .arg_ptr(sf)
+            .arg_ptr(acc_stats)
+            .arg_u32(rows as u32)
+            .arg_u32(hidden as u32)
+            .launch(stream)?;
+        KernelLaunch::new(gpu, finalize)
+            .grid([rows.div_ceil(256) as u32, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(acc_stats)
+            .arg_ptr(bounds)
+            .arg_u32(rows as u32)
+            .arg_u32(hidden as u32)
+            .launch(stream)?;
+        gpu.synchronize(stream)?;
+        gpu.free(acc_stats)?;
+        Ok(Self { data, sf, bounds })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{row_bound, row_bounds};

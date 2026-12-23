@@ -393,7 +393,7 @@ impl Block {
         let use_pin512 = use_direct
             && !use_sub20
             && rows > 4096
-            && std::env::var_os("ATLAS_DSV41_W2_NO_PIN").is_none();
+            && std::env::var_os("ATLAS_DSV41_W2_PIN").is_some();
         let (pin_ptr, pin_bytes) = if use_sub20 {
             (sc.shared_out, sub_bytes_256)
         } else if use_pin512 {

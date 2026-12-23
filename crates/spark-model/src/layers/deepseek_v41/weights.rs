@@ -455,23 +455,87 @@ impl BlockWeights {
             let range = held.held_even_range(wo_b_src.n);
             slice_fp8_held_rows(store, gpu, &wo_b_prefix, wo_b_src, range)?
         };
+        let l3_kernels = L3Kernels::load(gpu)?;
+        let qtail = super::l3::tp3_qtail_heads();
+        let want_qtail = qtail > 0
+            && super::l3::enabled()
+            && super::ops::h24_enabled()
+            && held.is_three()
+            && held.count == 1
+            && shape.heads == 64
+            && shape.o_groups == 8
+            && shape.q_rank.is_multiple_of(64);
+        let (wq_b, qtail_l1) = if enc_cqsp64 {
+            let whole = fp8(store, gpu, &format!("{layer}.attn.wq_b"))?;
+            let qt = if want_qtail && held.first == 0 {
+                let r1 = super::l3::alloc_l1_fp8(
+                    gpu,
+                    &l3_kernels,
+                    whole.rows_from((40 - qtail) * HEAD_DIM),
+                    qtail * HEAD_DIM,
+                    shape.q_rank,
+                    stream,
+                )?;
+                let r2 = super::l3::alloc_l1_fp8(
+                    gpu,
+                    &l3_kernels,
+                    whole.rows_from((64 - qtail) * HEAD_DIM),
+                    qtail * HEAD_DIM,
+                    shape.q_rank,
+                    stream,
+                )?;
+                Some([r1, r2])
+            } else {
+                None
+            };
+            (whole, qt)
+        } else if want_qtail && held.first == 0 {
+            let prefix = format!("{layer}.attn.wq_b");
+            let whole = fp8(store, gpu, &prefix)?;
+            let r1 = super::l3::alloc_l1_fp8(
+                gpu,
+                &l3_kernels,
+                whole.rows_from((40 - qtail) * HEAD_DIM),
+                qtail * HEAD_DIM,
+                shape.q_rank,
+                stream,
+            )?;
+            let r2 = super::l3::alloc_l1_fp8(
+                gpu,
+                &l3_kernels,
+                whole.rows_from((64 - qtail) * HEAD_DIM),
+                qtail * HEAD_DIM,
+                shape.q_rank,
+                stream,
+            )?;
+            gpu.synchronize(stream)?;
+            let h = held.held_heads_range(shape.heads, shape.o_groups);
+            let sliced = slice_fp8_held_rows(
+                store,
+                gpu,
+                &prefix,
+                whole,
+                h.start * HEAD_DIM..h.end * HEAD_DIM,
+            )?;
+            (sliced, Some([r1, r2]))
+        } else {
+            let h = held.held_heads_range(shape.heads, shape.o_groups);
+            (
+                fp8_held_range(
+                    store,
+                    gpu,
+                    &format!("{layer}.attn.wq_b"),
+                    h.start * HEAD_DIM..h.end * HEAD_DIM,
+                )?,
+                None,
+            )
+        };
         let attn = AttentionWeights {
             norm: bf16("attn_norm.weight")?,
             q_norm: bf16("attn.q_norm.weight")?,
             kv_norm: bf16("attn.kv_norm.weight")?,
             wq_a: fp8(store, gpu, &format!("{layer}.attn.wq_a"))?,
-            wq_b: match enc_cqsp64 {
-                true => fp8(store, gpu, &format!("{layer}.attn.wq_b"))?,
-                false => {
-                    let h = held.held_heads_range(shape.heads, shape.o_groups);
-                    fp8_held_range(
-                        store,
-                        gpu,
-                        &format!("{layer}.attn.wq_b"),
-                        h.start * HEAD_DIM..h.end * HEAD_DIM,
-                    )?
-                }
-            },
+            wq_b,
             wkv: fp8(store, gpu, &format!("{layer}.attn.wkv"))?,
             wo_a: match enc_cqsp64 {
                 true => fp8(store, gpu, &format!("{layer}.attn.wo_a"))?,
@@ -517,7 +581,6 @@ impl BlockWeights {
                 },
             }),
         };
-        let l3_kernels = L3Kernels::load(gpu)?;
         let moe = MoeWeights {
             norm: bf16("ffn_norm.weight")?,
             gate: bf16("ffn.gate.weight")?,
@@ -579,6 +642,8 @@ impl BlockWeights {
             indexer.as_ref(),
             &moe,
             !layer.starts_with("mtp."),
+            if want_qtail { qtail } else { 0 },
+            qtail_l1,
             stream,
         )?;
         Ok(Self {

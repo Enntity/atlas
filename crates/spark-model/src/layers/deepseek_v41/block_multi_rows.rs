@@ -201,7 +201,15 @@ impl Block {
         };
 
         // 4. Batched wq_b projection across all `r_total` rows per held part.
+        let k_max = ks.iter().copied().max().unwrap_or(1);
+        let slot_stride = WINDOW + k_max;
+        let use_multi_attn = self.tensor_cores
+            && n >= 2
+            && k_max <= KEPT_ROWS
+            && (4..=128).contains(&r_total)
+            && n * slot_stride <= WINDOW + sc.rows;
         let base_h = held.held_heads_range(s.heads, s.o_groups).start;
+        let mut q_tail: Option<(DevicePtr, usize)> = None;
         for part in held.range() {
             let h_range = held.heads_range(s.heads, s.o_groups, part);
             let heads = h_range.len();
@@ -217,7 +225,19 @@ impl Block {
                     stream,
                 )?,
                 None => match self.l1_for(r_total) {
-                    Some(l1) => self.project_wq_b_l1(gpu, l1, part, q, r_total, false, stream)?,
+                    Some(l1) => {
+                        q_tail = self.project_wq_b_l1_qtail(
+                            gpu,
+                            l1,
+                            part,
+                            q,
+                            r_total,
+                            false,
+                            use_multi_attn,
+                            comm,
+                            stream,
+                        )?;
+                    }
                     None => {
                         let wq = w.attn.wq_b.rows_from(h_range.start * HEAD_DIM);
                         parts::project_rows(
@@ -243,13 +263,6 @@ impl Block {
         // When `self.tensor_cores` is active and scratch holds all `n` unrolled
         // windows simultaneously, execute ALL `r_total` queries in ONE launch
         // of `dsv41_attn_batch_multi_tc` instead of `n * 3` serial launches!
-        let k_max = ks.iter().copied().max().unwrap_or(1);
-        let slot_stride = WINDOW + k_max;
-        let use_multi_attn = self.tensor_cores
-            && n >= 2
-            && k_max <= KEPT_ROWS
-            && (4..=128).contains(&r_total)
-            && n * slot_stride <= WINDOW + sc.rows;
         let pre_compress = if self.ratio > 0 && n >= 2 {
             self.precompute_compress_multi(gpu, r_total, stream)?
         } else {
@@ -445,6 +458,7 @@ impl Block {
                 m.offset(rk_off),
                 m.offset(pos_off),
                 fuse_mx,
+                q_tail,
                 stream,
             )?;
         } else {

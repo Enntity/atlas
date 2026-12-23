@@ -535,13 +535,24 @@ impl Draft {
             std::env::var("ATLAS_DSV41_DEAD_ROWS_TAU")
                 .ok()
                 .and_then(|v| v.trim().parse::<f32>().ok())
-                .map_or(true, |t| t > 0.0)
+                .map_or(false, |t| t > 0.0)
                 || std::env::var("ATLAS_MTP_DCUT_ADAPTIVE").as_deref() == Ok("1")
         });
-        // Defer batch pruning to `mtp_dcut` for all `batch >= 2` when DeadRows
-        // is active so `C=2`, `C=4`, and `C=8` all use the exact 248 GB/s physics
-        // optimizer and compact CUDA-graph buckets `{8, 12, 16, 20, 24, ...}`.
-        let dcut_handles_batch = out_conf.is_some() && dead_rows_on && batch >= 2;
+        static DCUT_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dcut_on = *DCUT_ON.get_or_init(|| std::env::var_os("ATLAS_NO_MTP_DCUT").is_none());
+        static DCUT_MIN_SEQS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let dcut_min_seqs = *DCUT_MIN_SEQS.get_or_init(|| {
+            std::env::var("ATLAS_MTP_DCUT_MIN_SEQS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+        });
+        // Defer batch pruning to `mtp_dcut` whenever `out_conf.is_some()` and
+        // `mtp_dcut` will actually prune this batch (`batch >= max(3, dcut_min_seqs)`
+        // under D-Cut, or `batch >= 2` when DeadRows / Adaptive handles `C=2`),
+        // eliminating both double-pruning and unpruned gaps (when `batch < dcut_min_seqs`).
+        let dcut_handles_batch = out_conf.is_some()
+            && ((dead_rows_on && batch >= 2) || (dcut_on && batch >= dcut_min_seqs.max(3)));
         for i in 0..batch {
             let base = i * batch_rows;
             let mut d: Vec<u32> = all_drafts[base..base + active_markov]

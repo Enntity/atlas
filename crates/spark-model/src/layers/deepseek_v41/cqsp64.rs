@@ -262,7 +262,46 @@ impl Cqsp64Kernels {
         o_rank: usize,
         stream: u64,
     ) -> Result<()> {
-        debug_assert!(o_rank > 0 && o_rank.is_multiple_of(128));
+        self.wo_a_grouped_n(
+            gpu,
+            a_codes_base,
+            a_sfs_base,
+            w_data_base,
+            w_sfs_base,
+            out_q,
+            out_sf,
+            q_local,
+            q_rows,
+            code_stride,
+            sf_stride,
+            o_rank,
+            CQ_GROUPS,
+            stream,
+        )
+    }
+
+    /// Like [`Self::wo_a_grouped`] for any number of contiguous `o_groups` (`2`, `3`, or `8`),
+    /// writing `[q_rows, groups * o_rank]` MXFP8 + cuBLASLt-swizzled scales directly into
+    /// `(out_q, out_sf)` with zero intermediate BF16 round-trip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wo_a_grouped_n(
+        self,
+        gpu: &dyn GpuBackend,
+        a_codes_base: DevicePtr,
+        a_sfs_base: DevicePtr,
+        w_data_base: DevicePtr,
+        w_sfs_base: DevicePtr,
+        out_q: DevicePtr,
+        out_sf: DevicePtr,
+        q_local: usize,
+        q_rows: usize,
+        code_stride: usize,
+        sf_stride: usize,
+        o_rank: usize,
+        groups: usize,
+        stream: u64,
+    ) -> Result<()> {
+        debug_assert!(o_rank > 0 && o_rank.is_multiple_of(128) && groups > 0);
         if let Some(k128) = self.wo_a_grouped_128
             && (o_rank >= 512 || q_rows >= 256)
         {
@@ -270,7 +309,7 @@ impl Cqsp64Kernels {
                 .grid([
                     (o_rank / 128) as u32,
                     div_ceil(q_rows as u32, 128),
-                    CQ_GROUPS as u32,
+                    groups as u32,
                 ])
                 .block([512, 1, 1])
                 .shared_mem(CQ_WOA_128_SMEM_BYTES)
@@ -288,7 +327,7 @@ impl Cqsp64Kernels {
                 .launch(stream);
         }
         KernelLaunch::new(gpu, self.wo_a_grouped)
-            .grid([(o_rank / 128) as u32, div_ceil(q_rows as u32, 128) * 2, CQ_GROUPS as u32])
+            .grid([(o_rank / 128) as u32, div_ceil(q_rows as u32, 128) * 2, groups as u32])
             .block([256, 1, 1])
             .shared_mem(CQ_WOA_SMEM_BYTES)
             .arg_ptr(a_codes_base)

@@ -1120,7 +1120,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void dsv41_cqsp64_wo_a_grouped(
     const unsigned int nw = warp & 3u;
     const unsigned int wm = mw * 32u;
     const unsigned int wn = nw * 32u;
-    const unsigned int out_width = 8u * o_rank;
+    const unsigned int out_width = gridDim.z * o_rank;
     const unsigned int sf_blks = out_width >> 5;
     const unsigned int n0 = grp * o_rank + nt * CQ_WA_N;
     if (m0 >= q_rows) {
@@ -1394,7 +1394,7 @@ extern "C" __global__ __maxnreg__(128) void dsv41_cqsp64_wo_a_grouped_128x128(
     const unsigned int nw = warp & 3u;
     const unsigned int wm = mw * 32u;
     const unsigned int wn = nw * 32u;
-    const unsigned int out_width = 8u * o_rank;
+    const unsigned int out_width = gridDim.z * o_rank;
     const unsigned int sf_blks = out_width >> 5;
     const unsigned int n0 = grp * o_rank + nt * 128u;
     if (m0 >= q_rows) return;

@@ -35,6 +35,10 @@ pub struct BlockL1 {
     pub wq_a_rows: usize,
     pub wkv_rows: usize,
     pub wq_b: Parted,
+    /// TP=3 QTAIL: heads stolen by Rank 0 from EACH of Ranks 1 & 2 (`0` when off).
+    pub wq_b_qtail_heads: usize,
+    /// Rank 0's L1-tiled stolen tail slices `[r1_tail, r2_tail]` (`None` on R1/R2 or when off).
+    pub wq_b_qtail: Option<[Slice; 2]>,
     pub wo_a: Parted,
     pub wo_b_columns: Parted,
     pub index_wq_b: Option<Slice>,
@@ -58,6 +62,8 @@ impl BlockL1 {
         indexer: Option<&IndexerWeights>,
         moe: &MoeWeights,
         allow_tp_split: bool,
+        wq_b_qtail_heads: usize,
+        wq_b_qtail: Option<[Slice; 2]>,
         stream: u64,
     ) -> Result<Option<Self>> {
         let group_in = shape.heads / shape.o_groups * HEAD_DIM;
@@ -234,6 +240,8 @@ impl BlockL1 {
             wq_a_rows,
             wkv_rows,
             wq_b,
+            wq_b_qtail_heads,
+            wq_b_qtail,
             wo_a,
             wo_b_columns,
             index_wq_b,
@@ -258,6 +266,10 @@ impl BlockL1 {
         }
         for s in self.wq_b.iter().flatten() {
             free_slice(*s)?;
+        }
+        if let Some([r1, r2]) = self.wq_b_qtail {
+            free_slice(r1)?;
+            free_slice(r2)?;
         }
         for s in self.wo_a.iter().flatten() {
             free_slice(*s)?;

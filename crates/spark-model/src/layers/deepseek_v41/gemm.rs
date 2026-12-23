@@ -326,6 +326,11 @@ pub struct GemmWeights {
     /// A part's columns of wo_b (`[hidden, (o_groups/4) * o_rank]`): lets
     /// multi-seq verify (`R >= 17`) run ONE `all_reduce_bf16` instead of 2 gathers.
     pub wo_b_columns: [Option<MxW8a8>; PARTS],
+    /// Four contiguous `[hidden / PARTS, groups * o_rank]` row stripes of
+    /// `wo_b_columns` (zero extra weight VRAM), letting decoder prefill write
+    /// directly into `sc.attn_out` and overlap each stripe's collective on
+    /// `sc.beside` without `sc.shared_out` or `rows_to_parts`.
+    pub wo_b_col_stripes: [Option<[MxW8a8; PARTS]>; PARTS],
     /// A part's rows of the shared expert's w1, w3 and w2.
     pub shared: [Option<[MxW8a8; 3]>; PARTS],
     /// 20 contiguous 256-row slices of `shared_w2` (`[256, inter_part]`) for
@@ -410,6 +415,7 @@ impl GemmWeights {
             wo_b: [None; PARTS],
             wo_b_whole: None,
             wo_b_columns: [None; PARTS],
+            wo_b_col_stripes: [const { None }; PARTS],
             shared: [None; PARTS],
             shared_w2_256: [const { None }; PARTS],
             hc: [split(gpu, s, &w.hc_attn)?, split(gpu, s, &w.hc_ffn)?],
@@ -433,8 +439,24 @@ impl GemmWeights {
                 out.wo_b[at] = Some(part_stripe(&a.wo_b, at)?);
             }
             if let Some(cols) = a.wo_b_columns[at] {
-                out.wo_b_columns[at] =
-                    Some(operand(gpu, cols, s.hidden, g.len() * s.o_rank, stream)?);
+                let width = g.len() * s.o_rank;
+                out.wo_b_columns[at] = Some(operand(gpu, cols, s.hidden, width, stream)?);
+                if s.hidden.is_multiple_of(PARTS) {
+                    let part_n = s.hidden / PARTS;
+                    let stripe_op = |stripe: usize| {
+                        let sub = Slice {
+                            data: cols.data.offset(stripe * part_n * width),
+                            scales: cols.scales.offset(stripe * part_n * (width / 32)),
+                        };
+                        operand(gpu, sub, part_n, width, stream)
+                    };
+                    out.wo_b_col_stripes[at] = Some([
+                        stripe_op(0)?,
+                        stripe_op(1)?,
+                        stripe_op(2)?,
+                        stripe_op(3)?,
+                    ]);
+                }
             }
             let shared_w2 = w.moe.shared_w2[at].context("a held part of shared_w2 columns")?;
             out.shared[at] = Some([

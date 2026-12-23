@@ -68,6 +68,12 @@ pub(crate) enum CommOp {
         bytes: usize,
         stream: u64,
     },
+    BroadcastAsync {
+        ptr: u64,
+        bytes: usize,
+        root: usize,
+        stream: u64,
+    },
 }
 
 impl CommOp {
@@ -92,6 +98,18 @@ impl CommOp {
                 ensure!(
                     comm.gather_async(base, stride, bytes, stream)?,
                     "piecewise graph replay: the gather it recorded was refused"
+                );
+                Ok(())
+            }
+            Self::BroadcastAsync {
+                ptr,
+                bytes,
+                root,
+                stream,
+            } => {
+                ensure!(
+                    comm.broadcast_async(ptr, bytes, root, stream)?,
+                    "piecewise graph replay: the broadcast it recorded was refused"
                 );
                 Ok(())
             }

@@ -13,7 +13,7 @@ use spark_comm::CommBackend;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
-pub use super::head_bound::HeadFp6;
+pub use super::head_bound::{HeadFp4, HeadFp6};
 use super::head_bound::row_bounds;
 use super::l3::{self, L3Kernels};
 use super::parts::{self, Held, PARTS, PartKernels};
@@ -43,6 +43,9 @@ struct HeadKernels {
     low: KernelHandle,
     keep: KernelHandle,
     fp6_act: KernelHandle,
+    fp4_screen: KernelHandle,
+    fp4_screen_wide: KernelHandle,
+    fp4_screen_wide64: KernelHandle,
     fp6_screen: KernelHandle,
     fp6_screen_wide: KernelHandle,
     fp6_screen_wide64: KernelHandle,
@@ -64,6 +67,8 @@ pub struct HeadPick {
     copy_l1: Option<Slice>,
     /// Shared MXFP6 E2M3 table + exact Cauchy-Schwarz bounds (131 MB/rank).
     fp6: Option<HeadFp6>,
+    /// Optional 0-ULP certified MXFP4 E2M1 table + Cauchy-Schwarz bounds (110 MB TP=3 / 83 MB TP=4).
+    fp4: Option<HeadFp4>,
     /// 2x residual MXFP8 activation scratch (`[ROWS * 2, hidden]` + scales + norms).
     fp6_act_q: DevicePtr,
     fp6_act_sf: DevicePtr,
@@ -123,6 +128,25 @@ impl HeadPick {
         hidden: usize,
         shared_fp6: Option<HeadFp6>,
     ) -> Result<Self> {
+        Self::load_with_cert_at(
+            gpu, head, copy, held, n, first_tok, hidden, shared_fp6, None,
+        )
+    }
+
+    /// Like [`Self::load_with_fp6_at`], also accepting a shared 0-ULP certified
+    /// [`HeadFp4`] table (`ATLAS_DSV41_HEAD_FP4=1`, credited to `knapcio/ds41-fast`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_cert_at(
+        gpu: &dyn GpuBackend,
+        head: DevicePtr,
+        copy: Mxfp8Weight,
+        held: Held,
+        n: usize,
+        first_tok: usize,
+        hidden: usize,
+        shared_fp6: Option<HeadFp6>,
+        shared_fp4: Option<HeadFp4>,
+    ) -> Result<Self> {
         ensure!(
             !copy.tiled && hidden.is_multiple_of(32) && n.is_multiple_of(16),
             "deepseek_v41: the head's pick over {n} tokens a part of {hidden} values"
@@ -132,14 +156,28 @@ impl HeadPick {
         gpu.synchronize(stream)?;
         let of = |name: &str| gpu.kernel("dsv41_head", name);
         let l3_k = L3Kernels::load(gpu)?;
-        let fp6 = if let Some(shared) = shared_fp6 {
+        let prefer_fp4 = std::env::var("ATLAS_DSV41_HEAD_FP4").as_deref() == Ok("1");
+        let fp4 = if prefer_fp4 {
+            if let Some(shared) = shared_fp4 {
+                Some(shared)
+            } else if l3::enabled() && n.is_multiple_of(16) && hidden.is_multiple_of(64) {
+                Some(HeadFp4::build(gpu, head, rows, hidden, stream)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let fp6 = if fp4.is_some() {
+            None
+        } else if let Some(shared) = shared_fp6 {
             Some(shared)
         } else if l3::enabled() && n.is_multiple_of(16) && hidden.is_multiple_of(64) {
             Some(HeadFp6::build(gpu, head, rows, hidden, stream)?)
         } else {
             None
         };
-        let (fp6_act_q, fp6_act_sf, fp6_norms, bound, copy_l1) = if fp6.is_some() {
+        let (fp6_act_q, fp6_act_sf, fp6_norms, bound, copy_l1) = if fp4.is_some() || fp6.is_some() {
             (
                 gpu.alloc(ROWS * 2 * hidden)?,
                 gpu.alloc(ROWS * 2 * (hidden / 32))?,
@@ -194,6 +232,9 @@ impl HeadPick {
                 low: of("dsv41_head_low")?,
                 keep: of("dsv41_head_keep")?,
                 fp6_act: of("dsv41_head_act_2x_mx")?,
+                fp4_screen: of("dsv41_head_fp4_screen")?,
+                fp4_screen_wide: of("dsv41_head_fp4_screen_wide")?,
+                fp4_screen_wide64: of("dsv41_head_fp4_screen_wide64")?,
                 fp6_screen: of("dsv41_head_fp6_screen")?,
                 fp6_screen_wide: of("dsv41_head_fp6_screen_wide")?,
                 fp6_screen_wide64: of("dsv41_head_fp6_screen_wide64")?,
@@ -209,6 +250,7 @@ impl HeadPick {
             copy,
             copy_l1,
             fp6,
+            fp4,
             fp6_act_q,
             fp6_act_sf,
             fp6_norms,
@@ -251,13 +293,62 @@ impl HeadPick {
                 self.count.offset(i * ROWS * 4),
             )
         };
-        let low_bytes = if self.fp6.is_some() {
+        let low_bytes = if self.fp4.is_some() || self.fp6.is_some() {
             rows * 4
         } else {
             rows * 8
         };
         let found_bytes = rows * BLOCKS * 8;
-        if let Some(fp6) = self.fp6 {
+        if let Some(fp4) = self.fp4 {
+            KernelLaunch::new(gpu, k.fp6_act)
+                .grid([rows32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(x)
+                .arg_ptr(self.fp6_act_q)
+                .arg_ptr(self.fp6_act_sf)
+                .arg_ptr(self.fp6_norms)
+                .arg_ptr(self.low)
+                .arg_ptr(self.count)
+                .arg_u32(rows32)
+                .arg_u32(hidden32)
+                .arg_u32(self.held.first as u32)
+                .arg_u32(self.held.count as u32)
+                .arg_u32(ROWS as u32)
+                .launch(stream)?;
+            let part_tiles = (n / 16) * (hidden / 64);
+            let grid_x = (n / 16) as u32;
+            for (i, part) in self.held.range().enumerate() {
+                let (coarse, _, _, _) = own(i);
+                let w_data = fp4.data.offset(i * part_tiles * 512);
+                let w_sf = fp4.sf.offset(i * part_tiles * 32);
+                let b_part = fp4.bounds.offset(i * n * 8);
+                for start in (0..rows).step_by(64) {
+                    let m = (rows - start).min(64);
+                    let kern = if m <= 8 {
+                        k.fp4_screen
+                    } else if m <= 32 {
+                        k.fp4_screen_wide
+                    } else {
+                        k.fp4_screen_wide64
+                    };
+                    KernelLaunch::new(gpu, kern)
+                        .grid([grid_x, 1, 1])
+                        .block([128, 1, 1])
+                        .arg_ptr(self.fp6_act_q.offset(start * 2 * hidden))
+                        .arg_ptr(self.fp6_act_sf.offset(start * 2 * (hidden / 32)))
+                        .arg_ptr(w_data)
+                        .arg_ptr(w_sf)
+                        .arg_ptr(b_part)
+                        .arg_ptr(self.fp6_norms.offset(start * 8))
+                        .arg_ptr(coarse.offset(start * n * 4))
+                        .arg_ptr(self.low.offset((part * rows + start) * 4))
+                        .arg_u32(m as u32)
+                        .arg_u32(n32)
+                        .arg_u32(hidden32)
+                        .launch(stream)?;
+                }
+            }
+        } else if let Some(fp6) = self.fp6 {
             KernelLaunch::new(gpu, k.fp6_act)
                 .grid([rows32, 1, 1])
                 .block([256, 1, 1])
@@ -367,12 +458,12 @@ impl HeadPick {
         )?;
         for (i, part) in self.held.range().enumerate() {
             let (coarse, bound, list, count) = own(i);
-            if let Some(fp6) = self.fp6 {
+            if let Some(cert_bounds) = self.fp4.map(|f| f.bounds).or_else(|| self.fp6.map(|f| f.bounds)) {
                 KernelLaunch::new(gpu, k.fp6_keep)
                     .grid([rows32, 1, 1])
                     .block([SCAN, 1, 1])
                     .arg_ptr(coarse)
-                    .arg_ptr(fp6.bounds.offset(i * n * 8))
+                    .arg_ptr(cert_bounds.offset(i * n * 8))
                     .arg_ptr(self.fp6_norms)
                     .arg_ptr(self.low)
                     .arg_ptr(list)

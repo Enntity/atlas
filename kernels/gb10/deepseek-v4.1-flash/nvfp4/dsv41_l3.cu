@@ -587,7 +587,7 @@ static __device__ __forceinline__ void l1_gemv_n8_core_ku(
             for (int u = 0; u < KU; ++u) {
                 const unsigned int kp = p + (unsigned int)u;
                 if (kp < p1) {
-                    w[u] = l3_ld_v4(wb + (size_t)kp * 512ull);
+                    w[u] = l3_ld_v4_nc256(wb + (size_t)kp * 512ull);
                     s[u] = l3_ld_u16_ca(sb + (size_t)kp * 16ull);
                 }
             }
@@ -750,7 +750,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_mx_n32(
     const unsigned int sf_row = hi_m ? (g + 8u * (lane & 1u)) : g;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (unsigned int kp = 0u; kp < n_kp; ++kp) {
-        const uint4 w = l3_ld_v4_ca(wb + (size_t)kp * 512ull);
+        const uint4 w = l3_ld_v4_nc256(wb + (size_t)kp * 512ull);
         const unsigned int s = l3_ld_u16_ca(sb + (size_t)kp * 16ull);
         unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
         const unsigned int k_off = kp << 6;
@@ -867,9 +867,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_mx_w4_n16(
             ? (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(
                   act_sf + (size_t)sf_row * sb_k + 2u * kp))
             : 0u;
-        const uint4 w0 = l3_ld_v4(wb0 + (size_t)kp * 512ull);
+        const uint4 w0 = l3_ld_v4_nc256(wb0 + (size_t)kp * 512ull);
         const unsigned int s0 = l3_ld_u16_ca(sb0 + (size_t)kp * 16ull);
-        const uint4 w1 = l3_ld_v4(wb1 + (size_t)kp * 512ull);
+        const uint4 w1 = l3_ld_v4_nc256(wb1 + (size_t)kp * 512ull);
         const unsigned int s1 = l3_ld_u16_ca(sb1 + (size_t)kp * 16ull);
         l3_mma_fp8(acc0, a0, w0.x, w0.y, sfa, 0, s0, 0);
         l3_mma_fp8(acc0, a1, w0.z, w0.w, sfa, 1, s0, 1);
@@ -985,7 +985,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp8_gemv_two_mx_ks3(
     const bool hi_m = M > 8u;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (unsigned int kp = p0; kp < p1; ++kp) {
-        const uint4 w = l3_ld_v4(w_base + (size_t)kp * 512ull);
+        const uint4 w = l3_ld_v4_nc256(w_base + (size_t)kp * 512ull);
         const unsigned int s = l3_ld_u16_ca(s_base + (size_t)kp * 16ull);
         unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
         const unsigned int k_off = kp << 6;
@@ -1204,7 +1204,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) dsv41_fp8_gemv_groups_mx_q(
     const unsigned int sf_row = hi_m ? (g + 8u * (lane & 1u)) : g;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (unsigned int kp = p0; kp < p1; ++kp) {
-        const uint4 w = l3_ld_v4(w_base + (size_t)kp * 512ull);
+        const uint4 w = l3_ld_v4_nc256(w_base + (size_t)kp * 512ull);
         const unsigned int s = l3_ld_u16_ca(s_base + (size_t)kp * 16ull);
         unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
         const unsigned int k_off = grp_k + (kp << 6);
@@ -1432,8 +1432,10 @@ static __device__ __forceinline__ void l1_gemm_n8_wide_core(
 }
 
 // Zero-smem full-K-per-warp Wide L1 FP8 GEMM (`N32` = 4 N8 tiles/CTA, 4 warps,
-// 1-deep software pipelined, streaming `l3_ld_v4`, `1 <= M <= 64`): brings
-// `wq_b` & `wo_b` at C=4/C=8 from ~160 GB/s to ~240 GB/s with 4x fewer act loads.
+// 1-deep software pipelined, streaming `l3_ld_v4_nc256`, `1 <= M <= 64`): brings
+// `wq_b` & `wo_b` at C=4/C=8 from ~160 GB/s to ~270 GB/s with 4x fewer act loads.
+// Intentionally omitted from `DSV41_PDL_KERNELS` so `wo_b` does not overlap
+// `wo_a` and `hc_mix_fused` 3-way on 48 SMs during C=8 verify (-3.7 ms/step).
 // Grid: (N / 32, 1, 1), Block: 128 (4 warps). N % 32 == 0, K % 64 == 0.
 extern "C" __global__ void __launch_bounds__(128, 3) dsv41_fp8_gemm_mx_wide_n32(
     const unsigned char* __restrict__ act_q,
@@ -1446,7 +1448,6 @@ extern "C" __global__ void __launch_bounds__(128, 3) dsv41_fp8_gemm_mx_wide_n32(
     unsigned int K,
     unsigned int out_stride,
     unsigned int out_mode) {
-    atlas_pdl_enter();
     const unsigned int n32 = blockIdx.x;
     if (n32 >= (N >> 5) || M == 0u || M > 64u) return;
     const unsigned int warp = threadIdx.x >> 5;
@@ -1462,14 +1463,14 @@ extern "C" __global__ void __launch_bounds__(128, 3) dsv41_fp8_gemm_mx_wide_n32(
     for (int mt = 0; mt < 4; ++mt)
         acc[mt][0] = acc[mt][1] = acc[mt][2] = acc[mt][3] = 0.0f;
     if (n_kp > 0u) {
-        uint4 wc = l3_ld_v4(wb);
-        unsigned int sc = l3_ld_u16(sb);
+        uint4 wc = l3_ld_v4_nc256(wb);
+        unsigned int sc = l3_ld_u16_ca(sb);
         for (unsigned int kp = 0u; kp < n_kp; ++kp) {
             uint4 wn;
             unsigned int sn = 0u;
             if (kp + 1u < n_kp) {
-                wn = l3_ld_v4(wb + (size_t)(kp + 1u) * 512ull);
-                sn = l3_ld_u16(sb + (size_t)(kp + 1u) * 16ull);
+                wn = l3_ld_v4_nc256(wb + (size_t)(kp + 1u) * 512ull);
+                sn = l3_ld_u16_ca(sb + (size_t)(kp + 1u) * 16ull);
             }
             #pragma unroll
             for (int mt = 0; mt < 4; ++mt) {
@@ -1796,7 +1797,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_fp8_gemm_groups_mx_q_wid
     unsigned int groups,
     unsigned int n,
     unsigned int k) {
-    atlas_pdl_enter();
+    atlas_pdl_enter_serial();
     __shared__ float sm[2][16][32];
     const unsigned int blk32 = blockIdx.x, grp = blockIdx.y;
     if (blk32 >= (n >> 5) || grp >= groups || M == 0u || M > 64u) return;
@@ -1823,41 +1824,44 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_fp8_gemm_groups_mx_q_wid
     for (int mt = 0; mt < 4; ++mt)
         acc[mt][0] = acc[mt][1] = acc[mt][2] = acc[mt][3] = 0.0f;
     if (p0 < p1) {
-        uint4 wc = l3_ld_v4_ca(w_base + (size_t)p0 * 512ull);
+        uint4 wc = l3_ld_v4_nc256(w_base + (size_t)p0 * 512ull);
         unsigned int sc = l3_ld_u16_ca(s_base + (size_t)p0 * 16ull);
         for (unsigned int kp = p0; kp < p1; ++kp) {
             uint4 wn;
             unsigned int sn = 0u;
             if (kp + 1u < p1) {
-                wn = l3_ld_v4_ca(w_base + (size_t)(kp + 1u) * 512ull);
+                wn = l3_ld_v4_nc256(w_base + (size_t)(kp + 1u) * 512ull);
                 sn = l3_ld_u16_ca(s_base + (size_t)(kp + 1u) * 16ull);
             }
             const unsigned int k_off = grp_k + (kp << 6);
-            for (unsigned int mt = 0u; mt < n_mt; ++mt) {
-                const unsigned int r0_base = mt << 4;
-                const unsigned int r0 = r0_base + g, r1 = r0 + 8u;
-                unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
-                if (r0 < M) {
-                    const unsigned char* p_r0 = act_q + (size_t)r0 * full_k + k_off;
-                    a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p_r0 + 4u * t));
-                    a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p_r0 + 16u + 4u * t));
-                    a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p_r0 + 32u + 4u * t));
-                    a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p_r0 + 48u + 4u * t));
+            #pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                if ((unsigned int)mt < n_mt) {
+                    const unsigned int r0_base = (unsigned int)mt << 4;
+                    const unsigned int r0 = r0_base + g, r1 = r0 + 8u;
+                    unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
+                    if (r0 < M) {
+                        const unsigned char* p_r0 = act_q + (size_t)r0 * full_k + k_off;
+                        a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p_r0 + 4u * t));
+                        a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p_r0 + 16u + 4u * t));
+                        a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p_r0 + 32u + 4u * t));
+                        a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p_r0 + 48u + 4u * t));
+                    }
+                    if (r1 < M) {
+                        const unsigned char* p_r1 = act_q + (size_t)r1 * full_k + k_off;
+                        a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p_r1 + 4u * t));
+                        a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p_r1 + 16u + 4u * t));
+                        a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p_r1 + 32u + 4u * t));
+                        a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p_r1 + 48u + 4u * t));
+                    }
+                    const unsigned int sf_row = r0_base + g + 8u * (lane & 1u);
+                    const unsigned int sfa = (sf_row < M)
+                        ? (unsigned int)(__ldg(reinterpret_cast<const unsigned short*>(
+                              act_sf + (size_t)sf_row * full_sb + grp_sb + 2u * kp)))
+                        : 0u;
+                    l3_mma_fp8(acc[mt], a0, wc.x, wc.y, sfa, 0, sc, 0);
+                    l3_mma_fp8(acc[mt], a1, wc.z, wc.w, sfa, 1, sc, 1);
                 }
-                if (r1 < M) {
-                    const unsigned char* p_r1 = act_q + (size_t)r1 * full_k + k_off;
-                    a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p_r1 + 4u * t));
-                    a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p_r1 + 16u + 4u * t));
-                    a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p_r1 + 32u + 4u * t));
-                    a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p_r1 + 48u + 4u * t));
-                }
-                const unsigned int sf_row = r0_base + g + 8u * (lane & 1u);
-                const unsigned int sfa = (sf_row < M)
-                    ? (unsigned int)(__ldg(reinterpret_cast<const unsigned short*>(
-                          act_sf + (size_t)sf_row * full_sb + grp_sb + 2u * kp)))
-                    : 0u;
-                l3_mma_fp8(acc[mt], a0, wc.x, wc.y, sfa, 0, sc, 0);
-                l3_mma_fp8(acc[mt], a1, wc.z, wc.w, sfa, 1, sc, 1);
             }
             wc = wn; sc = sn;
         }
@@ -1866,33 +1870,36 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_fp8_gemm_groups_mx_q_wid
     const unsigned int out_w = groups * n;
     const unsigned int out_sb = out_w >> 5;
     const unsigned int out_blk = grp * (n >> 5) + blk32;
-    for (unsigned int mt = 0u; mt < n_mt; ++mt) {
-        const unsigned int r0_base = mt << 4;
-        const unsigned int sub = (M - r0_base < 16u) ? (M - r0_base) : 16u;
-        if (g < sub) {
-            sm[kw][g][col0] = acc[mt][0];
-            sm[kw][g][col0 + 1u] = acc[mt][1];
+    #pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+        if ((unsigned int)mt < n_mt) {
+            const unsigned int r0_base = (unsigned int)mt << 4;
+            const unsigned int sub = (M - r0_base < 16u) ? (M - r0_base) : 16u;
+            if (g < sub) {
+                sm[kw][g][col0] = acc[mt][0];
+                sm[kw][g][col0 + 1u] = acc[mt][1];
+            }
+            if (g + 8u < sub) {
+                sm[kw][g + 8u][col0] = acc[mt][2];
+                sm[kw][g + 8u][col0 + 1u] = acc[mt][3];
+            }
+            __syncthreads();
+            for (unsigned int r = warp; r < sub; r += 8u) {
+                const float v = dsv41_bf16(sm[0][r][lane] + sm[1][r][lane]);
+                float amax = fabsf(v);
+                #pragma unroll
+                for (unsigned int o = 16; o > 0; o >>= 1)
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                const unsigned char sf_byte = dsv41_fp8_scale_byte(amax);
+                const float inv_s = dsv41_fp8_inv_scale(sf_byte);
+                const unsigned char code = (unsigned char)__nv_cvt_float_to_fp8(
+                    v * inv_s, __NV_SATFINITE, __NV_E4M3);
+                const unsigned int row = r0_base + r;
+                out_q[(size_t)row * out_w + out_blk * 32u + lane] = code;
+                if (lane == 0u) out_sf[(size_t)row * out_sb + out_blk] = sf_byte;
+            }
+            if ((unsigned int)mt + 1u < n_mt) __syncthreads();
         }
-        if (g + 8u < sub) {
-            sm[kw][g + 8u][col0] = acc[mt][2];
-            sm[kw][g + 8u][col0 + 1u] = acc[mt][3];
-        }
-        __syncthreads();
-        for (unsigned int r = warp; r < sub; r += 8u) {
-            const float v = dsv41_bf16(sm[0][r][lane] + sm[1][r][lane]);
-            float amax = fabsf(v);
-            #pragma unroll
-            for (unsigned int o = 16; o > 0; o >>= 1)
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-            const unsigned char sf_byte = dsv41_fp8_scale_byte(amax);
-            const float inv_s = dsv41_fp8_inv_scale(sf_byte);
-            const unsigned char code = (unsigned char)__nv_cvt_float_to_fp8(
-                v * inv_s, __NV_SATFINITE, __NV_E4M3);
-            const unsigned int row = r0_base + r;
-            out_q[(size_t)row * out_w + out_blk * 32u + lane] = code;
-            if (lane == 0u) out_sf[(size_t)row * out_sb + out_blk] = sf_byte;
-        }
-        if (mt + 1u < n_mt) __syncthreads();
     }
 }
 
@@ -4330,22 +4337,74 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_moe_pick_union_wide(
         }
     }
     __syncthreads();
-    if (tid == 0u) {
-        unsigned int n = 0u;
-        unsigned int acc = 0u;
-        for (unsigned int e = 0u; e < experts; ++e) {
-            const unsigned int c = counts[e];
-            if (c > 0u) {
-                u->experts[n] = (unsigned short)e;
-                u->pair_off[n] = (unsigned short)acc;
-                cursor[e] = acc;
-                acc += c;
-                ++n;
+    // Parallel 16-warp-group prefix scan over `counts[0..511]` (replaces
+    // 384-iteration serial thread-0 loop; bit-exact ascending expert order).
+    __shared__ unsigned int s_act_tot[16];
+    __shared__ unsigned int s_cnt_tot[16];
+    __shared__ unsigned int s_act_base[16];
+    __shared__ unsigned int s_cnt_base[16];
+    unsigned int c_reg[2], act_off[2], cnt_off[2];
+    #pragma unroll
+    for (unsigned int p = 0u; p < 2u; ++p) {
+        const unsigned int grp = warp + p * 8u;
+        const unsigned int e = (grp << 5) + lane;
+        const unsigned int c = (e < experts) ? counts[e] : 0u;
+        unsigned int a = (c > 0u) ? 1u : 0u;
+        unsigned int s = c;
+        #pragma unroll
+        for (unsigned int d = 1u; d < 32u; d <<= 1) {
+            const unsigned int pa = __shfl_up_sync(0xffffffffu, a, d);
+            const unsigned int ps = __shfl_up_sync(0xffffffffu, s, d);
+            if (lane >= d) {
+                a += pa;
+                s += ps;
             }
         }
-        u->pair_off[n] = (unsigned short)acc;
-        u->num_active = n;
-        u->total_pairs = acc;
+        c_reg[p] = c;
+        act_off[p] = a - ((c > 0u) ? 1u : 0u);
+        cnt_off[p] = s - c;
+        if (lane == 31u) {
+            s_act_tot[grp] = a;
+            s_cnt_tot[grp] = s;
+        }
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        unsigned int a = (lane < 16u) ? s_act_tot[lane] : 0u;
+        unsigned int s = (lane < 16u) ? s_cnt_tot[lane] : 0u;
+        const unsigned int a0 = a, s0 = s;
+        #pragma unroll
+        for (unsigned int d = 1u; d < 16u; d <<= 1) {
+            const unsigned int pa = __shfl_up_sync(0xffffffffu, a, d);
+            const unsigned int ps = __shfl_up_sync(0xffffffffu, s, d);
+            if (lane >= d) {
+                a += pa;
+                s += ps;
+            }
+        }
+        if (lane < 16u) {
+            s_act_base[lane] = a - a0;
+            s_cnt_base[lane] = s - s0;
+        }
+        if (lane == 15u) {
+            u->pair_off[a] = (unsigned short)s;
+            u->num_active = a;
+            u->total_pairs = s;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned int p = 0u; p < 2u; ++p) {
+        const unsigned int c = c_reg[p];
+        if (c > 0u) {
+            const unsigned int grp = warp + p * 8u;
+            const unsigned int e = (grp << 5) + lane;
+            const unsigned int pos = s_act_base[grp] + act_off[p];
+            const unsigned int off = s_cnt_base[grp] + cnt_off[p];
+            u->experts[pos] = (unsigned short)e;
+            u->pair_off[pos] = (unsigned short)off;
+            cursor[e] = off;
+        }
     }
     __syncthreads();
     const unsigned int pairs = M * top_k;
@@ -4627,8 +4686,8 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_moe_up_mx_wide(
 
     __shared__ float sm_g[4][16][32];
     __shared__ float sm_u[4][16][32];
-    __shared__ unsigned short tok_idx[16];
-    __shared__ float tok_wt[16];
+    __shared__ unsigned short tok_idx[32];
+    __shared__ float tok_wt[32];
 
     const unsigned int e = (unsigned int)u->experts[active_u];
     const unsigned int p0 = (unsigned int)u->pair_off[active_u];
@@ -4643,6 +4702,185 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_moe_up_mx_wide(
 
     const unsigned int c0 = ng * 16u + 2u * t;
     const unsigned int c1_col = ng * 16u + 8u + 2u * t;
+
+    // Fast 2-tile (32 tokens/sweep) path when a hot expert gets >16 tokens at C=8/C=16,
+    // cutting W1 & W3 DRAM reads in HALF for hot experts with zero overhead when cnt <= 16.
+    if (cnt > 16u) {
+        for (unsigned int base = 0u; base < cnt; base += 32u) {
+            const unsigned int sub = (cnt - base < 32u) ? (cnt - base) : 32u;
+            const unsigned int n_mt = (sub + 15u) >> 4;
+            if (tid < sub) {
+                tok_idx[tid] = u->tok_list[p0 + base + tid];
+                tok_wt[tid] = u->tok_w[p0 + base + tid];
+            }
+            __syncthreads();
+
+            float acc_g0[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            float acc_g1[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            float acc_u0[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            float acc_u1[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+
+            unsigned int r0_tok[2], r1_tok[2], sf_tok[2];
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                const unsigned int mb = (unsigned int)mt << 4;
+                r0_tok[mt] = (mb + g < sub) ? (unsigned int)tok_idx[mb + g] : 0xFFFFu;
+                r1_tok[mt] = (mb + g + 8u < sub) ? (unsigned int)tok_idx[mb + g + 8u] : 0xFFFFu;
+                const unsigned int sf_slot = mb + g + 8u * (lane & 1u);
+                sf_tok[mt] = (sf_slot < sub) ? (unsigned int)tok_idx[sf_slot] : 0xFFFFu;
+            }
+
+            auto mma_dual = [&](unsigned int kp, uint4 w1_c, uint4 w3_c, unsigned int s1_c, unsigned int s3_c) {
+                const unsigned int k_off = kp << 6;
+                const unsigned int w1_x0 = (w1_c.x & 0x0F0F0F0Fu) << 2, w1_x1 = (w1_c.x & 0xF0F0F0F0u) >> 2;
+                const unsigned int w1_y0 = (w1_c.y & 0x0F0F0F0Fu) << 2, w1_y1 = (w1_c.y & 0xF0F0F0F0u) >> 2;
+                const unsigned int w1_z0 = (w1_c.z & 0x0F0F0F0Fu) << 2, w1_z1 = (w1_c.z & 0xF0F0F0F0u) >> 2;
+                const unsigned int w1_w0 = (w1_c.w & 0x0F0F0F0Fu) << 2, w1_w1 = (w1_c.w & 0xF0F0F0F0u) >> 2;
+                const unsigned int w3_x0 = (w3_c.x & 0x0F0F0F0Fu) << 2, w3_x1 = (w3_c.x & 0xF0F0F0F0u) >> 2;
+                const unsigned int w3_y0 = (w3_c.y & 0x0F0F0F0Fu) << 2, w3_y1 = (w3_c.y & 0xF0F0F0F0u) >> 2;
+                const unsigned int w3_z0 = (w3_c.z & 0x0F0F0F0Fu) << 2, w3_z1 = (w3_c.z & 0xF0F0F0F0u) >> 2;
+                const unsigned int w3_w0 = (w3_c.w & 0x0F0F0F0Fu) << 2, w3_w1 = (w3_c.w & 0xF0F0F0F0u) >> 2;
+                #pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    if ((unsigned int)mt >= n_mt) break;
+                    unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
+                    if (r0_tok[mt] != 0xFFFFu) {
+                        const unsigned char* p_a0 = act_q + (size_t)r0_tok[mt] * K + k_off;
+                        a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p_a0 + 4u * t));
+                        a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p_a0 + 16u + 4u * t));
+                        a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p_a0 + 32u + 4u * t));
+                        a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p_a0 + 48u + 4u * t));
+                    }
+                    if (r1_tok[mt] != 0xFFFFu) {
+                        const unsigned char* p_a1 = act_q + (size_t)r1_tok[mt] * K + k_off;
+                        a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p_a1 + 4u * t));
+                        a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p_a1 + 16u + 4u * t));
+                        a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p_a1 + 32u + 4u * t));
+                        a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p_a1 + 48u + 4u * t));
+                    }
+                    const unsigned int sfa = (sf_tok[mt] != 0xFFFFu)
+                        ? (unsigned int)(__ldg(reinterpret_cast<const unsigned short*>(
+                              act_sf + (size_t)sf_tok[mt] * sb_k + 2u * kp)))
+                        : 0u;
+                    l3_mma_fp4(acc_g0[mt], a0, w1_x0, w1_x1, sfa, 0, s1_c, 0);
+                    l3_mma_fp4(acc_g1[mt], a0, w1_y0, w1_y1, sfa, 0, s1_c, 1);
+                    l3_mma_fp4(acc_u0[mt], a0, w3_x0, w3_x1, sfa, 0, s3_c, 0);
+                    l3_mma_fp4(acc_u1[mt], a0, w3_y0, w3_y1, sfa, 0, s3_c, 1);
+                    l3_mma_fp4(acc_g0[mt], a1, w1_z0, w1_z1, sfa, 1, s1_c, 2);
+                    l3_mma_fp4(acc_g1[mt], a1, w1_w0, w1_w1, sfa, 1, s1_c, 3);
+                    l3_mma_fp4(acc_u0[mt], a1, w3_z0, w3_z1, sfa, 1, s3_c, 2);
+                    l3_mma_fp4(acc_u1[mt], a1, w3_w0, w3_w1, sfa, 1, s3_c, 3);
+                }
+            };
+
+            const unsigned int n_steps = p_hi - p_lo;
+            if (p_lo < p_hi) {
+                if (scale_code != nullptr) {
+                    const unsigned char* c1 = scale_code + (size_t)(e * 3u) * code_mat_stride;
+                    const unsigned int b1 = __ldg(reinterpret_cast<const unsigned int*>(c1));
+                    const unsigned int b3 = __ldg(reinterpret_cast<const unsigned int*>(c1 + code_mat_stride));
+                    const unsigned int f_off = l3_sc_flags_off(slab_data);
+                    uint4 w1_c = l3_ld_v4_nc256(w1_d + (size_t)p_lo * 512ull);
+                    uint4 w3_c = l3_ld_v4_nc256(w1_d + w3_delta + (size_t)p_lo * 512ull);
+                    for (unsigned int s_base = 0u; s_base < n_steps; s_base += 32u) {
+                        const unsigned int s_cnt =
+                            (n_steps - s_base < 32u) ? (n_steps - s_base) : 32u;
+                        unsigned int my_cw1 = 0u, my_cw3 = 0u, my_rw = 0u;
+                        if (lane < s_cnt) {
+                            const size_t mt_idx = tile_off + p_lo + s_base + lane;
+                            my_cw1 = l3_ld_u32_ca(reinterpret_cast<const unsigned int*>(c1 + 16u) + mt_idx);
+                            my_cw3 = l3_ld_u32_ca(reinterpret_cast<const unsigned int*>(c1 + code_mat_stride + 16u) + mt_idx);
+                            const unsigned int r1 = (l3_ld_u32_ca(reinterpret_cast<const unsigned int*>(c1 + f_off) + (mt_idx >> 5)) >> (mt_idx & 31u)) & 1u;
+                            const unsigned int r3 = (l3_ld_u32_ca(reinterpret_cast<const unsigned int*>(c1 + code_mat_stride + f_off) + (mt_idx >> 5)) >> (mt_idx & 31u)) & 1u;
+                            my_rw = r1 | (r3 << 1);
+                        }
+                        const unsigned int rw0 = __shfl_sync(0xffffffffu, my_rw, 0);
+                        unsigned int s1_c = l3_sc_resolve_u32(
+                            scale_exc, w1_s + (size_t)(p_lo + s_base) * 32ull,
+                            __shfl_sync(0xffffffffu, my_cw1, 0), rw0 & 1u, b1, g);
+                        unsigned int s3_c = l3_sc_resolve_u32(
+                            scale_exc, w1_s + w3_delta + (size_t)(p_lo + s_base) * 32ull,
+                            __shfl_sync(0xffffffffu, my_cw3, 0), rw0 >> 1, b3, g);
+                        for (unsigned int s_off = 0u; s_off < s_cnt; ++s_off) {
+                            const unsigned int kp = p_lo + s_base + s_off;
+                            uint4 w1_n, w3_n;
+                            unsigned int s1_n = 0u, s3_n = 0u;
+                            if (kp + 1u < p_hi) {
+                                w1_n = l3_ld_v4_nc256(w1_d + (size_t)(kp + 1u) * 512ull);
+                                w3_n = l3_ld_v4_nc256(w1_d + w3_delta + (size_t)(kp + 1u) * 512ull);
+                            }
+                            if (s_off + 1u < s_cnt) {
+                                const unsigned int cw1_n = __shfl_sync(0xffffffffu, my_cw1, s_off + 1u);
+                                const unsigned int cw3_n = __shfl_sync(0xffffffffu, my_cw3, s_off + 1u);
+                                const unsigned int rw_n = __shfl_sync(0xffffffffu, my_rw, s_off + 1u);
+                                s1_n = l3_sc_resolve_u32(
+                                    scale_exc, w1_s + (size_t)(kp + 1u) * 32ull, cw1_n, rw_n & 1u, b1, g);
+                                s3_n = l3_sc_resolve_u32(
+                                    scale_exc, w1_s + w3_delta + (size_t)(kp + 1u) * 32ull, cw3_n, rw_n >> 1, b3, g);
+                            }
+                            mma_dual(kp, w1_c, w3_c, s1_c, s3_c);
+                            w1_c = w1_n; w3_c = w3_n; s1_c = s1_n; s3_c = s3_n;
+                        }
+                    }
+                } else {
+                    uint4 w1_c = l3_ld_v4_nc256(w1_d + (size_t)p_lo * 512ull);
+                    unsigned int s1_c = l3_ld_u32_ca(w1_s + (size_t)p_lo * 32ull);
+                    uint4 w3_c = l3_ld_v4_nc256(w1_d + w3_delta + (size_t)p_lo * 512ull);
+                    unsigned int s3_c = l3_ld_u32_ca(w1_s + w3_delta + (size_t)p_lo * 32ull);
+                    for (unsigned int kp = p_lo; kp < p_hi; ++kp) {
+                        uint4 w1_n, w3_n;
+                        unsigned int s1_n = 0u, s3_n = 0u;
+                        if (kp + 1u < p_hi) {
+                            w1_n = l3_ld_v4_nc256(w1_d + (size_t)(kp + 1u) * 512ull);
+                            s1_n = l3_ld_u32_ca(w1_s + (size_t)(kp + 1u) * 32ull);
+                            w3_n = l3_ld_v4_nc256(w1_d + w3_delta + (size_t)(kp + 1u) * 512ull);
+                            s3_n = l3_ld_u32_ca(w1_s + w3_delta + (size_t)(kp + 1u) * 32ull);
+                        }
+                        mma_dual(kp, w1_c, w3_c, s1_c, s3_c);
+                        w1_c = w1_n; s1_c = s1_n; w3_c = w3_n; s3_c = s3_n;
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                if ((unsigned int)mt >= n_mt) break;
+                const unsigned int mb = (unsigned int)mt << 4;
+                const unsigned int sub_mt = (sub - mb < 16u) ? (sub - mb) : 16u;
+                if (g < sub_mt) {
+                    sm_g[kw][g][c0] = acc_g0[mt][0];      sm_g[kw][g][c0 + 1u] = acc_g0[mt][1];
+                    sm_g[kw][g][c1_col] = acc_g1[mt][0];  sm_g[kw][g][c1_col + 1u] = acc_g1[mt][1];
+                    sm_u[kw][g][c0] = acc_u0[mt][0];      sm_u[kw][g][c0 + 1u] = acc_u0[mt][1];
+                    sm_u[kw][g][c1_col] = acc_u1[mt][0];  sm_u[kw][g][c1_col + 1u] = acc_u1[mt][1];
+                }
+                if (g + 8u < sub_mt) {
+                    sm_g[kw][g + 8u][c0] = acc_g0[mt][2]; sm_g[kw][g + 8u][c0 + 1u] = acc_g0[mt][3];
+                    sm_g[kw][g + 8u][c1_col] = acc_g1[mt][2]; sm_g[kw][g + 8u][c1_col + 1u] = acc_g1[mt][3];
+                    sm_u[kw][g + 8u][c0] = acc_u0[mt][2]; sm_u[kw][g + 8u][c0 + 1u] = acc_u0[mt][3];
+                    sm_u[kw][g + 8u][c1_col] = acc_u1[mt][2]; sm_u[kw][g + 8u][c1_col + 1u] = acc_u1[mt][3];
+                }
+                __syncthreads();
+                for (unsigned int r = warp; r < sub_mt; r += 8u) {
+                    const float gs = ((sm_g[0][r][lane] + sm_g[1][r][lane]) + sm_g[2][r][lane]) + sm_g[3][r][lane];
+                    const float us = ((sm_u[0][r][lane] + sm_u[1][r][lane]) + sm_u[2][r][lane]) + sm_u[3][r][lane];
+                    const float v = dsv41_swiglu_one(dsv41_bf16(gs), dsv41_bf16(us), tok_wt[mb + r], limit);
+                    float amax = fabsf(v);
+                    #pragma unroll
+                    for (unsigned int o = 16; o > 0; o >>= 1)
+                        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                    const unsigned char sf_code = dsv41_fp8_scale_byte(amax);
+                    const float inv_s = dsv41_fp8_inv_scale(sf_code);
+                    const unsigned char code = (unsigned char)__nv_cvt_float_to_fp8(
+                        v * inv_s, __NV_SATFINITE, __NV_E4M3);
+                    const size_t pair = (size_t)(p0 + base + mb + r);
+                    inner_q[pair * inter_part + blockIdx.x * 32u + lane] = code;
+                    if (lane == 0u) inner_sf[pair * sb_inter + blockIdx.x] = sf_code;
+                }
+                if ((unsigned int)mt + 1u < n_mt || base + 32u < cnt) __syncthreads();
+            }
+        }
+        return;
+    }
 
     for (unsigned int base = 0u; base < cnt; base += 16u) {
         const unsigned int sub = (cnt - base < 16u) ? (cnt - base) : 16u;

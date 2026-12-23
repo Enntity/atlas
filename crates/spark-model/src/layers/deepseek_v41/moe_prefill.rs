@@ -22,9 +22,9 @@ use super::shape::Shape;
 use super::weights::{ExpertSlab, Slice};
 
 /// Tokens per W2 band (`PM_BAND_M` in `dsv41_prefill_moe.cu`).
-/// `16512 = 129 * 128` covers BOTH `32768` (TP=4) and `32784` (TP=3) in 2 bands
-/// while keeping the `NT=2` BF16 output slice (`16.1 MiB`) 100% L2-resident.
-pub const PM_BAND_M: usize = 16_512;
+/// `8320 = 65 * 128` covers BOTH `32768` (TP=4) and `32784` (TP=3) in 4 bands
+/// (`4 * 8320 = 33280`) while fitting a full NT=5 stripe (`20.3 MiB`) in L2.
+pub const PM_BAND_M: usize = 8_320;
 /// Maximum supported bands (`PM_MAX_BANDS` in `dsv41_prefill_moe.cu`).
 pub const PM_MAX_BANDS: usize = 4;
 /// Maximum batch rows covered by `PM_MAX_BANDS`.
@@ -534,13 +534,11 @@ impl PrefillMoe {
             let grid_tiles = (self.experts + (band_rows * top_k) / 128 + 2)
                 .min(self.w2_tile_stride) as u32;
             let mut nt_off = 0usize;
-            // L2-resident banded W2 dispatch calibrated on GB10:
-            // - `rows <= 8192`: `[8192, 1280]` BF16 = 20 MiB fits inside 24 MiB L2,
-            //   so `w2_direct_nt5` (`W_EF`) saves launches with zero L2 thrash.
-            // - `rows > 8192`: each 16512-row band runs `NT=2+2+1` so the active
-            //   `[16512, 512]` BF16 slice (`16.1 MiB`) stays 100% L2-resident and
-            //   skewed real experts retain 2.5x CTA parallelism (+1.0k tok/s e2e).
-            let use_nt5 = rows <= 8192 && nt_count == 5;
+            // With `PM_BAND_M = 8320`, each band's full 5-tile stripe (`[8320, 1280]`
+            // BF16 = 20.3 MiB) fits inside 24 MiB L2, enabling 1-pass `w2_direct_nt5`
+            // (3x fewer `act_codes` reads and zero `scatter_band_ef`, -42 ms on 32K).
+            let use_nt5 = band_rows <= PM_BAND_M && nt_count == 5;
+            let use_nt5_noef = std::env::var("ATLAS_DSV41_W2_NT5_NOEF").as_deref() == Ok("1");
             while nt_off < nt_count {
                 let chunk = if use_nt5 {
                     5
@@ -565,6 +563,7 @@ impl PrefillMoe {
                     .arg_u32(part_n as u32)
                     .launch(stream)?;
                 let direct_kern = match chunk {
+                    5 if use_nt5_noef => self.w2_direct_nt5_noef,
                     5 => self.w2_direct_nt5,
                     2 => self.w2_direct_nt2,
                     _ => self.w2_direct_nt1,

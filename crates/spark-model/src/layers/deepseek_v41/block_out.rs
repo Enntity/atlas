@@ -218,6 +218,7 @@ impl Block {
         comm: Option<&dyn CommBackend>,
         own: Option<Owned>,
         g0_sent: bool,
+        wo_a_fused: bool,
         stream: u64,
     ) -> Result<()> {
         let (s, k, sc, w, held) = (
@@ -227,22 +228,74 @@ impl Block {
             &self.weights.attn,
             self.shared.held,
         );
-        if held.is_three() {
+        if held.is_three() || wo_a_fused {
             let part = held.first;
             let groups = held.group_range(s.o_groups, part).len();
             let width = groups * s.o_rank;
             let part_n = s.hidden / PARTS;
+            let stripe_bytes = rows * part_n * 2;
+            let can_overlap = comm.is_some() && !held.is_whole();
+            let slice_bytes = stripe_bytes / held.total;
+            let use_rs = can_overlap
+                && own.is_some_and(|o| {
+                    held.count == 1
+                        && rows.is_multiple_of(held.total)
+                        && o.each * held.total == rows
+                })
+                && comm.is_some_and(|c| c.supports_reduce_scatter_async(slice_bytes));
+            static NO_WOB_STRIPES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let allow_stripes = rows >= 256
+                && !*NO_WOB_STRIPES.get_or_init(|| {
+                    std::env::var("ATLAS_DSV41_NO_WOB_STRIPES").as_deref() == Ok("1")
+                });
+            let began = profile::begin(gpu, stream)?;
+            let act = if wo_a_fused {
+                sc.gemm.act()
+            } else {
+                let low_in = Input {
+                    x: sc.o_low,
+                    stride: s.o_rank,
+                    piece: s.o_rank,
+                    piece_stride: rows * s.o_rank,
+                };
+                sc.gemm.quantize(gpu, low_in, rows, width, stream)?
+            };
+            if allow_stripes
+                && let Some(stripes) = g.wo_b_col_stripes[part].as_ref()
+            {
+                for (stripe, block) in stripes.iter().enumerate() {
+                    let y = sc.attn_out.offset(stripe * stripe_bytes);
+                    block.gemm(act, y, rows, stream)?;
+                    if can_overlap {
+                        sc.beside.send(gpu, stripe, stream, |bs| {
+                            if use_rs {
+                                ensure!(
+                                    comm.expect("comm").reduce_scatter_async(
+                                        y.0,
+                                        slice_bytes as i64,
+                                        slice_bytes,
+                                        bs,
+                                    )?,
+                                    "deepseek_v41: attn reduce_scatter_async refused"
+                                );
+                                Ok(())
+                            } else {
+                                parts::all_reduce_bf16(comm, held, y, stripe_bytes, bs)
+                            }
+                        })?;
+                    }
+                }
+                profile::end(gpu, stream, "output projections", began)?;
+                if can_overlap {
+                    return profile::stage(gpu, stream, "allreduce", || {
+                        sc.beside.brought(gpu, PARTS - 1, stream)
+                    });
+                }
+                return Ok(());
+            }
             let wo_b_col = g.wo_b_columns[part]
                 .as_ref()
-                .context("3-rank wo_b_columns")?;
-            let began = profile::begin(gpu, stream)?;
-            let low_in = Input {
-                x: sc.o_low,
-                stride: s.o_rank,
-                piece: s.o_rank,
-                piece_stride: rows * s.o_rank,
-            };
-            let act = sc.gemm.quantize(gpu, low_in, rows, width, stream)?;
+                .context("column-split wo_b_columns")?;
             wo_b_col.gemm(act, sc.shared_out, rows, stream)?;
             l3::rows_to_parts(
                 gpu,
@@ -254,11 +307,6 @@ impl Block {
                 stream,
             )?;
             profile::end(gpu, stream, "output projections", began)?;
-            let stripe_bytes = rows * part_n * 2;
-            let slice_bytes = stripe_bytes / held.total;
-            let use_rs = own
-                .is_some_and(|o| rows.is_multiple_of(held.total) && o.each * held.total == rows)
-                && comm.is_some_and(|c| c.supports_reduce_scatter_async(slice_bytes));
             return profile::stage(gpu, stream, "allreduce", || {
                 if use_rs {
                     let comm = comm.expect("comm");
@@ -271,7 +319,7 @@ impl Block {
                                 slice_bytes,
                                 stream,
                             )?,
-                            "deepseek_v41: 3-rank attn reduce_scatter_async refused"
+                            "deepseek_v41: attn reduce_scatter_async refused"
                         );
                     }
                     Ok(())
@@ -499,7 +547,7 @@ impl Block {
         }
         match gemm {
             Some(g) if held.is_three() => {
-                self.output_wide_gemm(gpu, g, r_total, comm, None, false, stream)
+                self.output_wide_gemm(gpu, g, r_total, comm, None, false, false, stream)
             }
             Some(g) => {
                 let groups = s.o_groups / PARTS;

@@ -1016,3 +1016,374 @@ extern "C" __global__ void __launch_bounds__(128, 4) dsv41_fp6_gemm_mx_wide(
         if (mt + 1u < n_mt) __syncthreads();
     }
 }
+
+// ---------------------------------------------------------------------------
+// 0-ULP Certified 4-bit (MXFP4 E2M1) LM Head Screening for HeadPick
+// (two-stage / certified 4-bit LM head technique credited to knapcio/ds41-fast):
+//   - Reuses the exact same 110 MB (TP=3) / 83 MB (TP=4) L3 MXFP4 head buffer
+//     already built for DSpark (`-33%` DRAM traffic vs 166/124 MB MXFP6),
+//     paired with exact widened FP64->FP32 Cauchy-Schwarz bounds `(bw, bdx)`
+//     so every BF16 argmax pick is 100% 0-ULP identical to the full BF16 head.
+// ---------------------------------------------------------------------------
+
+static __device__ __forceinline__ void dsv41_mma_fp4_e2m1(
+    float (&acc)[4], const unsigned int (&a)[4], unsigned int b0, unsigned int b1,
+    unsigned int sfa, unsigned short a_byte, unsigned int sfb, unsigned short b_byte) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1"
+        ".f32.ue8m0 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},"
+        "{%14,%15};\n"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(a_byte),
+          "h"((unsigned short)0), "r"(sfb), "h"(b_byte), "h"((unsigned short)0));
+}
+
+static __device__ __forceinline__ unsigned int dsv41_e2m1_encode(float v) {
+    const unsigned int sign = (v < 0.0f) ? 8u : 0u;
+    const float a = fabsf(v);
+    unsigned int mag;
+    if (a < 0.25f) mag = 0u;
+    else if (a < 0.75f) mag = 1u;
+    else if (a < 1.25f) mag = 2u;
+    else if (a < 1.75f) mag = 3u;
+    else if (a < 2.5f)  mag = 4u;
+    else if (a < 3.5f)  mag = 5u;
+    else if (a < 5.0f)  mag = 6u;
+    else                mag = 7u;
+    return sign | mag;
+}
+
+static __device__ __forceinline__ float dsv41_e2m1_decode(unsigned int code) {
+    static constexpr float LUT[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float val = LUT[code & 7u];
+    return (code & 8u) ? -val : val;
+}
+
+// Quantize BF16 [N, K] into L3 MXFP4 tiles (`dst_data`: 512 B/tile, `dst_sf`: 32 B/tile,
+// matching `dsv41_fp4_gemv_mx` & `dsv41_head_fp4_screen*`) and accumulate FP64 per-row
+// `(rr, ww, qq)` stats in `acc_stats` for `dsv41_fp6_finalize_bounds`.
+// Grid: (N / 16, K / 64, 1), Block: (32, 1, 1).
+extern "C" __global__ void dsv41_quantize_fp4_l3_bounds(
+    const __nv_bfloat16* __restrict__ src,
+    unsigned char* __restrict__ dst_data,
+    unsigned char* __restrict__ dst_sf,
+    double* __restrict__ acc_stats,
+    unsigned int N,
+    unsigned int K) {
+    const unsigned int n16 = blockIdx.x, kp = blockIdx.y;
+    const unsigned int n_kp = K >> 6;
+    if (n16 >= (N >> 4) || kp >= n_kp) return;
+    const unsigned int lane = threadIdx.x;
+    const unsigned int g = lane >> 2, t = lane & 3u;
+    const unsigned int row0 = (n16 << 4) + g;
+    const unsigned int row1 = row0 + 8u;
+    const unsigned int k0 = kp << 6;
+
+    auto quant_row32 = [&](unsigned int row, unsigned int k_base, unsigned int& sf_out,
+                           double& rr_s, double& ww_s, double& qq_s) -> unsigned int {
+        const __nv_bfloat16* rp = src + (size_t)row * K + k_base;
+        float lo[4], hi[4];
+        float amax = 0.0f;
+        bool bad = false;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            lo[j] = __bfloat162float(rp[4u * t + j]);
+            hi[j] = __bfloat162float(rp[16u + 4u * t + j]);
+            if (!isfinite(lo[j]) || !isfinite(hi[j])) bad = true;
+            amax = fmaxf(amax, fmaxf(fabsf(lo[j]), fabsf(hi[j])));
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        bad = __shfl_xor_sync(0xffffffffu, (int)bad, 1) || bad;
+        bad = __shfl_xor_sync(0xffffffffu, (int)bad, 2) || bad;
+        const unsigned char sf_b = bad ? 127u : dsv41_e8m0_tight(amax, 6.0f);
+        sf_out = (unsigned int)sf_b;
+        const float scale = __uint_as_float((unsigned int)sf_b << 23);
+        const float inv = (amax > 0.0f && !bad) ? (1.0f / scale) : 0.0f;
+        unsigned int packed = 0u;
+        double rr = bad ? (double)INFINITY : 0.0, ww = 0.0, qq = 0.0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned int n_lo = bad ? 0u : dsv41_e2m1_encode(lo[j] * inv);
+            const unsigned int n_hi = bad ? 0u : dsv41_e2m1_encode(hi[j] * inv);
+            packed |= (n_lo | (n_hi << 4)) << (8 * j);
+            if (!bad) {
+                const double w0 = (double)lo[j], q0 = (double)dsv41_e2m1_decode(n_lo) * (double)scale;
+                const double w1 = (double)hi[j], q1 = (double)dsv41_e2m1_decode(n_hi) * (double)scale;
+                rr += (w0 - q0) * (w0 - q0) + (w1 - q1) * (w1 - q1);
+                ww += w0 * w0 + w1 * w1;
+                qq += q0 * q0 + q1 * q1;
+            }
+        }
+        rr_s += rr; ww_s += ww; qq_s += qq;
+        return packed;
+    };
+
+    unsigned int s0, s1, s2, s3;
+    double rr0 = 0.0, ww0 = 0.0, qq0 = 0.0;
+    double rr1 = 0.0, ww1 = 0.0, qq1 = 0.0;
+    uint4 out;
+    out.x = quant_row32(row0, k0, s0, rr0, ww0, qq0);
+    out.y = quant_row32(row1, k0, s1, rr1, ww1, qq1);
+    out.z = quant_row32(row0, k0 + 32u, s2, rr0, ww0, qq0);
+    out.w = quant_row32(row1, k0 + 32u, s3, rr1, ww1, qq1);
+    const size_t tile = (size_t)n16 * n_kp + kp;
+    *reinterpret_cast<uint4*>(dst_data + tile * 512ull + lane * 16u) = out;
+    if (t == 0u) {
+        *reinterpret_cast<unsigned int*>(dst_sf + tile * 32ull + g * 4u) =
+            s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+    }
+    if (acc_stats != nullptr) {
+        rr0 += __shfl_xor_sync(0xffffffffu, rr0, 1); rr0 += __shfl_xor_sync(0xffffffffu, rr0, 2);
+        ww0 += __shfl_xor_sync(0xffffffffu, ww0, 1); ww0 += __shfl_xor_sync(0xffffffffu, ww0, 2);
+        qq0 += __shfl_xor_sync(0xffffffffu, qq0, 1); qq0 += __shfl_xor_sync(0xffffffffu, qq0, 2);
+        rr1 += __shfl_xor_sync(0xffffffffu, rr1, 1); rr1 += __shfl_xor_sync(0xffffffffu, rr1, 2);
+        ww1 += __shfl_xor_sync(0xffffffffu, ww1, 1); ww1 += __shfl_xor_sync(0xffffffffu, ww1, 2);
+        qq1 += __shfl_xor_sync(0xffffffffu, qq1, 1); qq1 += __shfl_xor_sync(0xffffffffu, qq1, 2);
+        if (t == 0u) {
+            atomicAdd(acc_stats + (size_t)row0 * 3u + 0u, rr0);
+            atomicAdd(acc_stats + (size_t)row0 * 3u + 1u, ww0);
+            atomicAdd(acc_stats + (size_t)row0 * 3u + 2u, qq0);
+            atomicAdd(acc_stats + (size_t)row1 * 3u + 0u, rr1);
+            atomicAdd(acc_stats + (size_t)row1 * 3u + 1u, ww1);
+            atomicAdd(acc_stats + (size_t)row1 * 3u + 2u, qq1);
+        }
+    }
+}
+
+// Fast 1-chunk MXFP4 E2M1 HeadPick screen (`1 <= M <= 8`): reads 33% fewer bytes
+// than FP6 (`110 MB` TP=3 / `83 MB` TP=4), computes `(x_hi + x_lo) . W_fp4`,
+// writes `coarse[r, v]`, and fuses `low_ord` reduction.
+// Grid: (N / 16, 1, 1), Block: 128.
+extern "C" __global__ void __launch_bounds__(128, 4) dsv41_head_fp4_screen(
+    const unsigned char* __restrict__ act_q,
+    const unsigned char* __restrict__ act_sf,
+    const unsigned char* __restrict__ w_data,
+    const unsigned char* __restrict__ w_sf,
+    const float2* __restrict__ bounds,
+    const float2* __restrict__ row_norms,
+    float* __restrict__ coarse,
+    int* __restrict__ low_ord,
+    unsigned int M,
+    unsigned int N,
+    unsigned int K) {
+    atlas_pdl_enter();
+    const unsigned int n16 = blockIdx.x;
+    if (n16 >= (N >> 4)) return;
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned int g = lane >> 2, t = lane & 3u;
+    const unsigned int n_kp = K >> 6, sb_k = K >> 5;
+    const size_t tile_base = (size_t)n16 * n_kp;
+    const unsigned int p0 = (n_kp * warp) >> 2, p1 = (n_kp * (warp + 1u)) >> 2;
+    const unsigned int sf_r = g + 8u * (lane & 1u);
+    const bool has_r = g < M;
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (p0 < p1) {
+        const size_t tn0 = tile_base + p0;
+        uint4 w_c = dsv41_fp6_ld_v4(w_data + tn0 * 512ull + lane * 16u);
+        unsigned int sfb_c = dsv41_fp6_ld_u32(w_sf + tn0 * 32ull + g * 4u);
+        for (unsigned int kp = p0; kp < p1; ++kp) {
+            uint4 w_n;
+            unsigned int sfb_n = 0u;
+            if (kp + 1u < p1) {
+                const size_t tnn = tile_base + kp + 1u;
+                w_n = dsv41_fp6_ld_v4(w_data + tnn * 512ull + lane * 16u);
+                sfb_n = dsv41_fp6_ld_u32(w_sf + tnn * 32ull + g * 4u);
+            }
+            unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
+            if (has_r) {
+                const unsigned char* p_hi = act_q + (size_t)g * K + (kp << 6);
+                const unsigned char* p_lo = act_q + (size_t)(g + 8u) * K + (kp << 6);
+                a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 4u * t));
+                a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 16u + 4u * t));
+                a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 32u + 4u * t));
+                a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 48u + 4u * t));
+                a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 4u * t));
+                a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 16u + 4u * t));
+                a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 32u + 4u * t));
+                a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 48u + 4u * t));
+            }
+            const unsigned int sfa = has_r
+                ? (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(act_sf + (size_t)sf_r * sb_k + 2u * kp))
+                : 0u;
+            dsv41_mma_fp4_e2m1(acc0, a0, (w_c.x & 0x0F0F0F0Fu) << 2, (w_c.x & 0xF0F0F0F0u) >> 2, sfa, 0, sfb_c, 0);
+            dsv41_mma_fp4_e2m1(acc1, a0, (w_c.y & 0x0F0F0F0Fu) << 2, (w_c.y & 0xF0F0F0F0u) >> 2, sfa, 0, sfb_c, 1);
+            dsv41_mma_fp4_e2m1(acc0, a1, (w_c.z & 0x0F0F0F0Fu) << 2, (w_c.z & 0xF0F0F0F0u) >> 2, sfa, 1, sfb_c, 2);
+            dsv41_mma_fp4_e2m1(acc1, a1, (w_c.w & 0x0F0F0F0Fu) << 2, (w_c.w & 0xF0F0F0F0u) >> 2, sfa, 1, sfb_c, 3);
+            w_c = w_n;
+            sfb_c = sfb_n;
+        }
+    }
+    __shared__ float sm[4][8][16];
+    if (has_r) {
+        sm[warp][g][2u * t] = acc0[0] + acc0[2];
+        sm[warp][g][2u * t + 1u] = acc0[1] + acc0[3];
+        sm[warp][g][8u + 2u * t] = acc1[0] + acc1[2];
+        sm[warp][g][8u + 2u * t + 1u] = acc1[1] + acc1[3];
+    }
+    __syncthreads();
+    if (warp < ((M + 1u) >> 1)) {
+        const unsigned int r = tid >> 4, c = tid & 15u;
+        float lb = -INFINITY;
+        if (r < M) {
+            const unsigned int v = (n16 << 4) + c;
+            const float cv = (sm[0][r][c] + sm[1][r][c]) + (sm[2][r][c] + sm[3][r][c]);
+            coarse[(size_t)r * N + v] = cv;
+            const float2 b = __ldg(bounds + v);
+            const float2 rn = __ldg(row_norms + r);
+            const float eb = rn.x * b.x + rn.y * b.y;
+            lb = (isfinite(cv) && isfinite(eb)) ? (cv - eb) : -INFINITY;
+        }
+        #pragma unroll
+        for (unsigned int o = 8u; o > 0u; o >>= 1) lb = fmaxf(lb, __shfl_xor_sync(0xffffffffu, lb, o));
+        if (r < M && c == 0u && lb > -INFINITY) {
+            const int ord = dsv41_fp6_f2ord(lb);
+            if (ord > low_ord[r]) atomicMax(&low_ord[r], ord);
+        }
+    }
+}
+
+template <unsigned int MAX_CH>
+static __device__ __forceinline__ void dsv41_head_fp4_screen_wide_impl(
+    const unsigned char* __restrict__ act_q,
+    const unsigned char* __restrict__ act_sf,
+    const unsigned char* __restrict__ w_data,
+    const unsigned char* __restrict__ w_sf,
+    const float2* __restrict__ bounds,
+    const float2* __restrict__ row_norms,
+    float* __restrict__ coarse,
+    int* __restrict__ low_ord,
+    unsigned int M,
+    unsigned int N,
+    unsigned int K) {
+    atlas_pdl_enter();
+    const unsigned int n16 = blockIdx.x;
+    if (n16 >= (N >> 4)) return;
+    const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned int g = lane >> 2, t = lane & 3u;
+    const unsigned int n_kp = K >> 6, sb_k = K >> 5;
+    const unsigned int n_ch = (M + 7u) >> 3;
+    const size_t tile_base = (size_t)n16 * n_kp;
+    const unsigned int p0 = (n_kp * warp) >> 2, p1 = (n_kp * (warp + 1u)) >> 2;
+    float acc0[MAX_CH][4], acc1[MAX_CH][4];
+    #pragma unroll
+    for (unsigned int ch = 0u; ch < MAX_CH; ++ch) {
+        acc0[ch][0] = acc0[ch][1] = acc0[ch][2] = acc0[ch][3] = 0.0f;
+        acc1[ch][0] = acc1[ch][1] = acc1[ch][2] = acc1[ch][3] = 0.0f;
+    }
+    if (p0 < p1) {
+        const size_t tn0 = tile_base + p0;
+        uint4 w_c = dsv41_fp6_ld_v4(w_data + tn0 * 512ull + lane * 16u);
+        unsigned int sfb_c = dsv41_fp6_ld_u32(w_sf + tn0 * 32ull + g * 4u);
+        for (unsigned int kp = p0; kp < p1; ++kp) {
+            uint4 w_n;
+            unsigned int sfb_n = 0u;
+            if (kp + 1u < p1) {
+                const size_t tnn = tile_base + kp + 1u;
+                w_n = dsv41_fp6_ld_v4(w_data + tnn * 512ull + lane * 16u);
+                sfb_n = dsv41_fp6_ld_u32(w_sf + tnn * 32ull + g * 4u);
+            }
+            const unsigned int b00 = (w_c.x & 0x0F0F0F0Fu) << 2, b01 = (w_c.x & 0xF0F0F0F0u) >> 2;
+            const unsigned int b10 = (w_c.y & 0x0F0F0F0Fu) << 2, b11 = (w_c.y & 0xF0F0F0F0u) >> 2;
+            const unsigned int b20 = (w_c.z & 0x0F0F0F0Fu) << 2, b21 = (w_c.z & 0xF0F0F0F0u) >> 2;
+            const unsigned int b30 = (w_c.w & 0x0F0F0F0Fu) << 2, b31 = (w_c.w & 0xF0F0F0F0u) >> 2;
+            #pragma unroll
+            for (unsigned int ch = 0u; ch < MAX_CH; ++ch) {
+                if (ch >= n_ch) break;
+                const unsigned int r_base = ch * 8u;
+                const bool has_r = (r_base + g) < M;
+                unsigned int a0[4] = {0u, 0u, 0u, 0u}, a1[4] = {0u, 0u, 0u, 0u};
+                if (has_r) {
+                    const unsigned char* p_hi = act_q + (size_t)(ch * 16u + g) * K + (kp << 6);
+                    const unsigned char* p_lo = act_q + (size_t)(ch * 16u + 8u + g) * K + (kp << 6);
+                    a0[0] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 4u * t));
+                    a0[2] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 16u + 4u * t));
+                    a1[0] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 32u + 4u * t));
+                    a1[2] = __ldg(reinterpret_cast<const unsigned int*>(p_hi + 48u + 4u * t));
+                    a0[1] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 4u * t));
+                    a0[3] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 16u + 4u * t));
+                    a1[1] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 32u + 4u * t));
+                    a1[3] = __ldg(reinterpret_cast<const unsigned int*>(p_lo + 48u + 4u * t));
+                }
+                const unsigned int sf_r = ch * 16u + g + 8u * (lane & 1u);
+                const unsigned int sfa = has_r
+                    ? (unsigned int)__ldg(reinterpret_cast<const unsigned short*>(act_sf + (size_t)sf_r * sb_k + 2u * kp))
+                    : 0u;
+                dsv41_mma_fp4_e2m1(acc0[ch], a0, b00, b01, sfa, 0, sfb_c, 0);
+                dsv41_mma_fp4_e2m1(acc1[ch], a0, b10, b11, sfa, 0, sfb_c, 1);
+                dsv41_mma_fp4_e2m1(acc0[ch], a1, b20, b21, sfa, 1, sfb_c, 2);
+                dsv41_mma_fp4_e2m1(acc1[ch], a1, b30, b31, sfa, 1, sfb_c, 3);
+            }
+            w_c = w_n;
+            sfb_c = sfb_n;
+        }
+    }
+    __shared__ float sm[4][8][16];
+    #pragma unroll
+    for (unsigned int ch = 0u; ch < MAX_CH; ++ch) {
+        if (ch >= n_ch) break;
+        const unsigned int r_base = ch * 8u;
+        const unsigned int sub = (M - r_base < 8u) ? (M - r_base) : 8u;
+        if (g < sub) {
+            sm[warp][g][2u * t] = acc0[ch][0] + acc0[ch][2];
+            sm[warp][g][2u * t + 1u] = acc0[ch][1] + acc0[ch][3];
+            sm[warp][g][8u + 2u * t] = acc1[ch][0] + acc1[ch][2];
+            sm[warp][g][8u + 2u * t + 1u] = acc1[ch][1] + acc1[ch][3];
+        }
+        __syncthreads();
+        if (warp < ((sub + 1u) >> 1)) {
+            const unsigned int lr = tid >> 4, c = tid & 15u;
+            const unsigned int r = r_base + lr;
+            float lb = -INFINITY;
+            if (lr < sub) {
+                const unsigned int v = (n16 << 4) + c;
+                const float cv = (sm[0][lr][c] + sm[1][lr][c]) + (sm[2][lr][c] + sm[3][lr][c]);
+                coarse[(size_t)r * N + v] = cv;
+                const float2 b = __ldg(bounds + v);
+                const float2 rn = __ldg(row_norms + r);
+                const float eb = rn.x * b.x + rn.y * b.y;
+                lb = (isfinite(cv) && isfinite(eb)) ? (cv - eb) : -INFINITY;
+            }
+            #pragma unroll
+            for (unsigned int o = 8u; o > 0u; o >>= 1) lb = fmaxf(lb, __shfl_xor_sync(0xffffffffu, lb, o));
+            if (lr < sub && c == 0u && lb > -INFINITY) {
+                const int ord = dsv41_fp6_f2ord(lb);
+                if (ord > low_ord[r]) atomicMax(&low_ord[r], ord);
+            }
+        }
+        if (ch + 1u < n_ch) __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) dsv41_head_fp4_screen_wide(
+    const unsigned char* __restrict__ act_q,
+    const unsigned char* __restrict__ act_sf,
+    const unsigned char* __restrict__ w_data,
+    const unsigned char* __restrict__ w_sf,
+    const float2* __restrict__ bounds,
+    const float2* __restrict__ row_norms,
+    float* __restrict__ coarse,
+    int* __restrict__ low_ord,
+    unsigned int M,
+    unsigned int N,
+    unsigned int K) {
+    dsv41_head_fp4_screen_wide_impl<4u>(
+        act_q, act_sf, w_data, w_sf, bounds, row_norms, coarse, low_ord, M, N, K);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) dsv41_head_fp4_screen_wide64(
+    const unsigned char* __restrict__ act_q,
+    const unsigned char* __restrict__ act_sf,
+    const unsigned char* __restrict__ w_data,
+    const unsigned char* __restrict__ w_sf,
+    const float2* __restrict__ bounds,
+    const float2* __restrict__ row_norms,
+    float* __restrict__ coarse,
+    int* __restrict__ low_ord,
+    unsigned int M,
+    unsigned int N,
+    unsigned int K) {
+    dsv41_head_fp4_screen_wide_impl<8u>(
+        act_q, act_sf, w_data, w_sf, bounds, row_norms, coarse, low_ord, M, N, K);
+}

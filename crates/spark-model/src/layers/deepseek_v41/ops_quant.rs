@@ -14,6 +14,7 @@ pub fn launch_attn_splitk(
     gpu: &dyn GpuBackend,
     kernels: &Kernels,
     q: DevicePtr,
+    q_tail: Option<(DevicePtr, usize)>,
     keys_a: DevicePtr,
     keys_b: DevicePtr,
     idx: DevicePtr,
@@ -21,6 +22,7 @@ pub fn launch_attn_splitk(
     out: DevicePtr,
     mx_out: Option<(DevicePtr, DevicePtr)>,
     records: DevicePtr,
+    queries: usize,
     heads: usize,
     keys: usize,
     split: usize,
@@ -30,9 +32,45 @@ pub fn launch_attn_splitk(
     stream: u64,
 ) -> Result<()> {
     let block = [(ATTN_GROUP * ATTN_GROUP) as u32, 1, 1];
-    let splits = steps.max(1).min((48 / groups).max(1)).min(10);
     let (out_q, out_sf) = mx_out.unwrap_or((DevicePtr::NULL, DevicePtr::NULL));
     let began = profile::begin(gpu, stream)?;
+    if heads == 24 && (q_tail.is_some() || super::h24_enabled()) {
+        let q32 = queries as u32;
+        let splits = steps.max(1).min((48 / q32).max(1)).min(10);
+        let (qt_ptr, q_local) = q_tail.unwrap_or((DevicePtr::NULL, 24));
+        KernelLaunch::new(gpu, kernels.attn_splitk_h24)
+            .grid([splits, q32, 1])
+            .block(block)
+            .arg_ptr(q)
+            .arg_ptr(qt_ptr)
+            .arg_u32(q_local as u32)
+            .arg_ptr(keys_a)
+            .arg_ptr(keys_b)
+            .arg_ptr(idx)
+            .arg_ptr(records)
+            .arg_u32(keys as u32)
+            .arg_u32(split as u32)
+            .arg_f32((HEAD_DIM as f32).powf(-0.5))
+            .arg_ptr(turn.positions)
+            .arg_ptr(turn.freqs)
+            .arg_u32(turn.rope as u32)
+            .launch(stream)?;
+        KernelLaunch::new(gpu, kernels.attn_splitk_combine_h24)
+            .grid([16, q32, 1])
+            .block(block)
+            .arg_ptr(records)
+            .arg_ptr(sink)
+            .arg_ptr(out)
+            .arg_ptr(out_q)
+            .arg_ptr(out_sf)
+            .arg_u32(splits)
+            .arg_ptr(turn.positions)
+            .arg_ptr(turn.freqs)
+            .arg_u32(turn.rope as u32)
+            .launch(stream)?;
+        return profile::end(gpu, stream, "attention", began);
+    }
+    let splits = steps.max(1).min((48 / groups).max(1)).min(10);
     KernelLaunch::new(gpu, kernels.attn_splitk)
         .grid([splits, groups, 1])
         .block(block)

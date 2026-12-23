@@ -132,7 +132,9 @@ pub struct Draft {
     head: Mxfp8Weight,
     /// Shared MXFP6 E2M3 LM head (`131 MB/rank`, passed to lossless `HeadPick`).
     pub(super) head_fp6: Option<HeadFp6>,
-    /// Fast MXFP4 E2M1 draft LM head (`84 MB/rank`, `-0.24 ms/step`, draft-only).
+    /// Shared 0-ULP certified MXFP4 E2M1 LM head (`110 MB` TP=3 / `83 MB` TP=4).
+    pub(super) head_fp4_cert: Option<super::head::HeadFp4>,
+    /// Fast MXFP4 E2M1 draft LM head (`84 MB/rank`, shared with `head_fp4_cert`).
     pub(super) head_fp4: Option<Slice>,
     /// GPU copy of confidence head projection `[hidden + rank]` BF16 (rank 0).
     pub(super) conf_w: Option<DevicePtr>,
@@ -170,6 +172,11 @@ impl Draft {
     /// Shared MXFP6 E2M3 LM head table (if built), reused by `HeadPick` without duplicating VRAM.
     pub fn head_fp6(&self) -> Option<HeadFp6> {
         self.head_fp6
+    }
+
+    /// Shared 0-ULP certified MXFP4 E2M1 LM head table (if built), reused by `HeadPick`.
+    pub fn head_fp4_cert(&self) -> Option<super::head::HeadFp4> {
+        self.head_fp4_cert
     }
 
     /// Whether `token` is one of the model's.

@@ -52,6 +52,22 @@ impl CommBackend for Recorder<'_> {
     fn supports_gather_async(&self, bytes: usize) -> bool {
         self.inner.supports_gather_async(bytes)
     }
+    fn broadcast_async(&self, ptr: u64, bytes: usize, root: usize, stream: u64) -> Result<bool> {
+        if !self.inner.supports_gather_async(bytes) {
+            return Ok(false);
+        }
+        if self.capture_collectives && self.inner.broadcast_async(ptr, bytes, root, stream)? {
+            return Ok(true);
+        }
+        let op = CommOp::BroadcastAsync {
+            ptr,
+            bytes,
+            root,
+            stream,
+        };
+        self.on_stream(stream, op)?;
+        Ok(true)
+    }
     fn collective_progress_ptrs(&self) -> Option<(u64, u64)> {
         self.capture_collectives
             .then(|| self.inner.collective_progress_ptrs())

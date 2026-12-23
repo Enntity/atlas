@@ -7,14 +7,13 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
-use spark_runtime::kernel_args::KernelLaunch;
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use super::super::block::{Block, BlockKernels, Candidates, Handoff, Scratch, Shape, Shared};
 use super::super::cache_recipe::WINDOW;
 use super::super::draft_ops::{DraftKernels, Markov};
 use super::super::gemm::{self, GemmWeights};
-use super::super::head::HeadFp6;
+use super::super::head::{HeadFp4, HeadFp6};
 use super::super::l3;
 use super::super::ops::HEAD_DIM;
 use super::super::parts::{Held, PARTS};
@@ -282,34 +281,34 @@ impl Draft {
         };
         let bf16_head = head.offset(first_h * hidden * 2);
         let quantize = gpu.kernel("mxfp8_gemv", "mxfp8_quantize_bf16")?;
-        let head_fp6 = if l3::enabled() && rows_h.is_multiple_of(16) && hidden.is_multiple_of(64) {
+        let want_head_fp4_cert = std::env::var("ATLAS_DSV41_HEAD_FP4").as_deref() == Ok("1");
+        let head_fp4_cert = if want_head_fp4_cert
+            && l3::enabled()
+            && rows_h.is_multiple_of(16)
+            && hidden.is_multiple_of(64)
+        {
+            Some(HeadFp4::build(gpu, bf16_head, rows_h, hidden, stream)?)
+        } else {
+            None
+        };
+        let head_fp4 = head_fp4_cert.map(|c| Slice {
+            data: c.data,
+            scales: c.sf,
+        });
+        let need_fp6 = !want_head_fp4_cert || Self::prefer_fp6_head(true);
+        let head_fp6 = if need_fp6
+            && l3::enabled()
+            && rows_h.is_multiple_of(16)
+            && hidden.is_multiple_of(64)
+        {
             Some(HeadFp6::build(gpu, bf16_head, rows_h, hidden, stream)?)
         } else {
             None
         };
-        let head_fp4 = if head_fp6.is_some() {
-            let tiles = (rows_h / 16) * (hidden / 64);
-            let data = gpu.alloc(tiles * 512)?;
-            let scales = gpu.alloc(tiles * 32)?;
-            let qk = gpu.kernel("dsv41_l3", "dsv41_quantize_fp4_l3")?;
-            KernelLaunch::new(gpu, qk)
-                .grid([(rows_h / 16) as u32, (hidden / 64) as u32, 1])
-                .block([32, 1, 1])
-                .arg_ptr(bf16_head)
-                .arg_ptr(data)
-                .arg_ptr(scales)
-                .arg_u32(rows_h as u32)
-                .arg_u32(hidden as u32)
-                .launch(stream)?;
-            gpu.synchronize(stream)?;
-            Some(Slice { data, scales })
-        } else {
-            None
-        };
         // Skip the 228 MiB/rank FP8 head table when SM121 MXFP6/MXFP4 heads
-        // are built: neither `Draft` (`has_fast_head()`) nor `HeadPick` (`fp6`)
+        // are built: neither `Draft` (`has_fast_head()`) nor `HeadPick` (`fp4`/`fp6`)
         // ever touches `head_fp8`.
-        let head_fp8 = if head_fp6.is_some() {
+        let head_fp8 = if head_fp4.is_some() || head_fp6.is_some() {
             Mxfp8Weight {
                 data: DevicePtr::NULL,
                 scales: DevicePtr::NULL,
@@ -347,7 +346,6 @@ impl Draft {
             let part = held.first;
             let part_heads = held.heads_range(shape.heads, shape.o_groups, part).len();
             let part_groups = held.group_range(shape.o_groups, part).len();
-            let wqb_bytes = part_heads * HEAD_DIM * shape.q_rank;
             let woa_bytes =
                 part_groups * shape.o_rank * (shape.heads / shape.o_groups * HEAD_DIM);
             let wob_bytes = shape.hidden * part_groups * shape.o_rank;
@@ -356,11 +354,20 @@ impl Draft {
             for blk in &mut blocks {
                 if let Some(l1) = blk.weights.l1.as_ref() {
                     let opt = |s: Option<Slice>, n| s.map_or((DevicePtr::NULL, 0), |w| (w.data, n));
+                    let eff_heads = if held.is_three() && held.first > 0 {
+                        part_heads.saturating_sub(l1.wq_b_qtail_heads)
+                    } else {
+                        part_heads
+                    };
+                    let eff_wqb = eff_heads * HEAD_DIM * shape.q_rank;
+                    let qtail_pf = l1.wq_b_qtail.map_or((DevicePtr::NULL, 0), |[r1, _]| {
+                        (r1.data, l1.wq_b_qtail_heads * HEAD_DIM * shape.q_rank)
+                    });
                     blk.attn_l2pf = [
-                        opt(l1.wq_b[part], wqb_bytes),
+                        opt(l1.wq_b[part], eff_wqb),
                         opt(l1.wo_a[part], woa_bytes),
                         opt(l1.wo_b_columns[part], wob_bytes),
-                        (DevicePtr::NULL, 0),
+                        qtail_pf,
                     ];
                     let gate = l1.gate_l2.unwrap_or(blk.weights.moe.gate);
                     let [s1, s3, s2] = l1.shared[part].map_or([(DevicePtr::NULL, 0); 3], |sh| {
@@ -377,12 +384,21 @@ impl Draft {
                 let next = blocks[i + 1].weights.l1.as_ref().map(|l1| {
                     let wqa_bytes = l1.wq_a_rows * shape.hidden;
                     let wkv_bytes = l1.wkv_rows * shape.hidden;
-                    let wqb = l1.wq_b[part].map_or((DevicePtr::NULL, 0), |w| (w.data, wqb_bytes));
+                    let eff_heads = if held.is_three() && held.first > 0 {
+                        part_heads.saturating_sub(l1.wq_b_qtail_heads)
+                    } else {
+                        part_heads
+                    };
+                    let eff_wqb = eff_heads * HEAD_DIM * shape.q_rank;
+                    let wqb = l1.wq_b[part].map_or((DevicePtr::NULL, 0), |w| (w.data, eff_wqb));
+                    let qtail_pf = l1.wq_b_qtail.map_or((DevicePtr::NULL, 0), |[r1, _]| {
+                        (r1.data, l1.wq_b_qtail_heads * HEAD_DIM * shape.q_rank)
+                    });
                     [
                         (l1.wq_a.data, wqa_bytes),
                         (l1.wkv.data, wkv_bytes),
                         wqb,
-                        (DevicePtr::NULL, 0),
+                        qtail_pf,
                     ]
                 });
                 if let Some(ranges) = next {
@@ -415,6 +431,7 @@ impl Draft {
             head_bf16: head,
             head: head_fp8,
             head_fp6,
+            head_fp4_cert,
             head_fp4,
             conf_w,
             markov,

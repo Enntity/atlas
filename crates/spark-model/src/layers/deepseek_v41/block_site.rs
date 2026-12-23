@@ -303,6 +303,7 @@ impl Block {
         rk_dev: DevicePtr,
         pos_dev: DevicePtr,
         fuse_mx: bool,
+        q_tail: Option<(DevicePtr, usize)>,
         stream: u64,
     ) -> Result<bool> {
         let (s, k, sc, w, held) = (
@@ -326,12 +327,56 @@ impl Block {
             let part = held.first;
             let h_range = held.heads_range(s.heads, s.o_groups, part);
             let heads = h_range.len();
-            let groups_attn = (r_total * heads.div_ceil(16)) as u32;
             let (out_q, out_sf) = if fuse_mx {
                 (sc.l3.act_q, sc.l3.act_sf)
             } else {
                 (DevicePtr::NULL, DevicePtr::NULL)
             };
+            if heads == 24 && (q_tail.is_some() || super::ops::h24_enabled()) {
+                let q32 = r_total as u32;
+                let (qt_ptr, q_local) = q_tail.unwrap_or((DevicePtr::NULL, 24));
+                profile::stage(gpu, stream, "attention", || {
+                    spark_runtime::kernel_args::KernelLaunch::new(
+                        gpu,
+                        k.cache.attn_splitk_multi_h24,
+                    )
+                    .grid([splits, q32, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(sc.q)
+                    .arg_ptr(qt_ptr)
+                    .arg_u32(q_local as u32)
+                    .arg_ptr(ka_dev)
+                    .arg_ptr(kb_dev)
+                    .arg_ptr(sc.idx)
+                    .arg_ptr(sc.attn_records)
+                    .arg_ptr(rk_dev)
+                    .arg_u32(max_keys as u32)
+                    .arg_u32(super::cache_recipe::WINDOW as u32)
+                    .arg_f32(scale)
+                    .arg_ptr(pos_dev)
+                    .arg_ptr(self.freqs)
+                    .arg_u32(s.rope as u32)
+                    .launch(stream)?;
+                    spark_runtime::kernel_args::KernelLaunch::new(
+                        gpu,
+                        k.cache.attn_splitk_combine_h24,
+                    )
+                    .grid([16, q32, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(sc.attn_records)
+                    .arg_ptr(w.attn.sink.offset(h_range.start * 4))
+                    .arg_ptr(sc.attended)
+                    .arg_ptr(out_q)
+                    .arg_ptr(out_sf)
+                    .arg_u32(splits)
+                    .arg_ptr(pos_dev)
+                    .arg_ptr(self.freqs)
+                    .arg_u32(s.rope as u32)
+                    .launch(stream)
+                })?;
+                return Ok(fuse_mx);
+            }
+            let groups_attn = (r_total * heads.div_ceil(16)) as u32;
             profile::stage(gpu, stream, "attention", || {
                 spark_runtime::kernel_args::KernelLaunch::new(gpu, k.cache.attn_splitk_multi)
                     .grid([splits, groups_attn, 1])
@@ -371,8 +416,36 @@ impl Block {
         for part in held.range() {
             let h_range = held.heads_range(s.heads, s.o_groups, part);
             let heads = h_range.len();
-            let groups_attn = (r_total * heads.div_ceil(16)) as u32;
             let of_held = (h_range.start - base_h) * sc.rows * super::ops::HEAD_DIM * 2;
+            if heads == 24 && (q_tail.is_some() || super::ops::h24_enabled()) {
+                let (qt_ptr, q_local) = q_tail.unwrap_or((DevicePtr::NULL, 24));
+                profile::stage(gpu, stream, "attention", || {
+                    spark_runtime::kernel_args::KernelLaunch::new(
+                        gpu,
+                        k.cache.attn_batch_multi_h24,
+                    )
+                    .grid([1, r_total as u32, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(sc.q.offset(of_held))
+                    .arg_ptr(qt_ptr)
+                    .arg_u32(q_local as u32)
+                    .arg_ptr(ka_dev)
+                    .arg_ptr(kb_dev)
+                    .arg_ptr(sc.idx)
+                    .arg_ptr(w.attn.sink.offset(h_range.start * 4))
+                    .arg_ptr(sc.attended.offset(of_held))
+                    .arg_ptr(rk_dev)
+                    .arg_u32(max_keys as u32)
+                    .arg_u32(super::cache_recipe::WINDOW as u32)
+                    .arg_f32(scale)
+                    .arg_ptr(pos_dev)
+                    .arg_ptr(self.freqs)
+                    .arg_u32(s.rope as u32)
+                    .launch(stream)
+                })?;
+                continue;
+            }
+            let groups_attn = (r_total * heads.div_ceil(16)) as u32;
             profile::stage(gpu, stream, "attention", || {
                 spark_runtime::kernel_args::KernelLaunch::new(gpu, k.cache.attn_batch_multi)
                     .grid([1, groups_attn, 1])

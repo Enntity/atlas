@@ -176,6 +176,149 @@ impl Block {
         )
     }
 
+    /// TP=3 QTAIL-aware `wq_b` projection (crediting `knapcio/ds41-fast`
+    /// `DS41_TP3_QTAIL_HEADS`): Rank 0 computes `qtail` stolen tail heads for
+    /// EACH of Ranks 1 & 2, overlaps one-shot `broadcast_async(root=0)` on
+    /// `sc.beside` (slot 7) with its own 16-head `wq_b`, while Ranks 1 & 2
+    /// overlap the receive behind their reduced `(24 - qtail)`-head `wq_b`.
+    /// Returns `Some((q_tail_ptr, q_local_heads))` on Ranks 1 & 2 for zero-copy
+    /// direct consumption by our native 24-head `h24` attention kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project_wq_b_l1_qtail(
+        &self,
+        gpu: &dyn GpuBackend,
+        l1: &BlockL1,
+        part: usize,
+        q_out: DevicePtr,
+        rows: usize,
+        quantize: bool,
+        allow_qtail: bool,
+        comm: Option<&dyn CommBackend>,
+        stream: u64,
+    ) -> Result<Option<(DevicePtr, usize)>> {
+        const QTAIL_SLOT: usize = 7;
+        let (s, k, sc, held) = (
+            &self.shared.shape,
+            &self.shared.kernels.l3,
+            &self.shared.scratch,
+            self.shared.held,
+        );
+        let qtail = l1.wq_b_qtail_heads;
+        let slice_bytes = rows * qtail * HEAD_DIM * 2;
+        let bcast_bytes = 2 * slice_bytes;
+        let active = allow_qtail
+            && qtail > 0
+            && held.is_three()
+            && held.count == 1
+            && rows <= L3_WIDE_L1_MAX_M
+            && !sc.l3.q_tail.is_null()
+            && comm.is_some_and(|c| c.supports_gather_async(bcast_bytes));
+        if !active {
+            self.project_wq_b_l1(gpu, l1, part, q_out, rows, quantize, stream)?;
+            return Ok(None);
+        }
+        if quantize {
+            l3::act_quant_mx(
+                gpu,
+                k,
+                sc.q_low_normed,
+                sc.l3.act_q,
+                sc.l3.act_sf,
+                rows,
+                s.q_rank,
+                stream,
+            )?;
+        }
+        let comm = comm.expect("checked comm");
+        let w = l1.wq_b[part].context("held L1 wq_b")?;
+        if held.first == 0 {
+            let [r1_w, r2_w] = l1.wq_b_qtail.context("rank 0 L1 wq_b_qtail")?;
+            let tail_n = qtail * HEAD_DIM;
+            l3::fp8_gemv_mx(
+                gpu,
+                k,
+                sc.l3.act_q,
+                sc.l3.act_sf,
+                r1_w,
+                sc.l3.q_tail,
+                rows,
+                tail_n,
+                s.q_rank,
+                tail_n,
+                GemvOutMode::Bf16RowMajor,
+                stream,
+            )?;
+            l3::fp8_gemv_mx(
+                gpu,
+                k,
+                sc.l3.act_q,
+                sc.l3.act_sf,
+                r2_w,
+                sc.l3.q_tail.offset(slice_bytes),
+                rows,
+                tail_n,
+                s.q_rank,
+                tail_n,
+                GemvOutMode::Bf16RowMajor,
+                stream,
+            )?;
+            sc.beside.send(gpu, QTAIL_SLOT, stream, |bs| {
+                anyhow::ensure!(
+                    comm.broadcast_async(sc.l3.q_tail.0, bcast_bytes, 0, bs)?,
+                    "deepseek_v41: TP=3 QTAIL broadcast_async refused"
+                );
+                Ok(())
+            })?;
+            let heads = held.heads_range(s.heads, s.o_groups, part).len();
+            l3::fp8_gemv_mx(
+                gpu,
+                k,
+                sc.l3.act_q,
+                sc.l3.act_sf,
+                w,
+                q_out,
+                rows,
+                heads * HEAD_DIM,
+                s.q_rank,
+                heads * HEAD_DIM,
+                GemvOutMode::Bf16RowMajor,
+                stream,
+            )?;
+            sc.beside.brought(gpu, QTAIL_SLOT, stream)?;
+            Ok(None)
+        } else {
+            let local_heads = held.heads_range(s.heads, s.o_groups, part).len() - qtail;
+            sc.beside.send(gpu, QTAIL_SLOT, stream, |bs| {
+                anyhow::ensure!(
+                    comm.broadcast_async(sc.l3.q_tail.0, bcast_bytes, 0, bs)?,
+                    "deepseek_v41: TP=3 QTAIL broadcast_async refused"
+                );
+                Ok(())
+            })?;
+            l3::fp8_gemv_mx(
+                gpu,
+                k,
+                sc.l3.act_q,
+                sc.l3.act_sf,
+                w,
+                q_out,
+                rows,
+                local_heads * HEAD_DIM,
+                s.q_rank,
+                local_heads * HEAD_DIM,
+                GemvOutMode::Bf16RowMajor,
+                stream,
+            )?;
+            sc.beside.brought(gpu, QTAIL_SLOT, stream)?;
+            let q_tail_ptr = if held.first == 1 {
+                sc.l3.q_tail
+            } else {
+                sc.l3.q_tail.offset(slice_bytes)
+            };
+            Ok(Some((q_tail_ptr, local_heads)))
+        }
+    }
+
     /// Quantize `attended` (unless `pre_quantized` was fused into `sparse_attn_mx`)
     /// and compute block-diagonal `wo_a` into `o_low`.
     #[allow(clippy::too_many_arguments)]
@@ -225,10 +368,15 @@ impl Block {
         }
         let w = l1.wo_a[part].context("held L1 wo_a")?;
         if self.shared.held.count == 1 && !l3::exact_f32_reduce() {
-            // K-split=4 helps fill 48 SMs only at tiny M <= 4 (`16..24` CTAs);
-            // at M >= 5 (`o_rank = 256`), single-launch `fp8_gemv_groups_mx_q`
-            // (and wide `M > 16`) beats `ks4` by +14-16% with zero atomics.
-            if rows <= 4 && group_in >= 512 && groups * (s.o_rank / 32) <= 64 {
+            // K-split=4 helps fill 48 SMs at tiny M <= 4 (`16..24` CTAs), and is
+            // opt-in testable for wide `M > 16` via `ATLAS_DSV41_WIDE_WOA_KS4=1`.
+            static WIDE_WOA_KS4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let wide_ks4 = *WIDE_WOA_KS4
+                .get_or_init(|| std::env::var("ATLAS_DSV41_WIDE_WOA_KS4").as_deref() == Ok("1"));
+            let want_ks4 = (rows <= 4 || (wide_ks4 && rows > L3_DECODE_MAX_M))
+                && group_in >= 512
+                && groups * (s.o_rank / 32) <= 64;
+            if want_ks4 {
                 l3::fp8_gemv_groups_mx_q_ks4(
                     gpu,
                     k,
