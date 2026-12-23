@@ -64,7 +64,7 @@ impl Scheduler {
                 });
             }
         }
-        let default_quantum = if e.w.nv4.is_empty() { 3072 } else { 4096 };
+        let default_quantum = if e.w.nv4.is_empty() { 3072 } else { 8192 };
         let quantum = std::env::var("NANO_PREFILL_QUANTUM")
             .ok()
             .map(|v| v.parse::<usize>())
@@ -204,7 +204,7 @@ impl Scheduler {
         toks: &[u32],
         pos_cmd: &[u32],
         segs: &[[usize; 4]],
-        seg_ends: &[usize],
+        seg_ends: &[(usize, bool)],
         prime_toks: Option<&[u32]>,
         score: u8,
     ) -> Result<()> {
@@ -231,13 +231,22 @@ impl Scheduler {
         let mut df2_plan: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
         s.engine.capture_tap_spans.clear();
         if s.engine.dflash2.is_some() {
+            let prefill_ctx: usize = std::env::var("NANO_DF2_PREFILL_CTX")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(512)
+                .min(dflash2::DF2_MAX_CTX);
             let mut wants = Vec::with_capacity(segs.len());
-            for (&[_, pos_start, _, len], &req_len) in segs.iter().zip(seg_ends) {
+            for (&[_, pos_start, _, len], &(req_len, needs_df2)) in segs.iter().zip(seg_ends) {
+                if !needs_df2 || prefill_ctx == 0 {
+                    wants.push(0);
+                    continue;
+                }
                 let rem_after = req_len.saturating_sub(pos_start + len);
-                let want = if rem_after >= dflash2::DF2_MAX_CTX {
+                let want = if rem_after >= prefill_ctx {
                     0
                 } else {
-                    (dflash2::DF2_MAX_CTX - rem_after).min(len)
+                    (prefill_ctx - rem_after).min(len)
                 };
                 wants.push(want);
             }
@@ -335,7 +344,7 @@ impl Scheduler {
                     if w.pos < end {
                         let stop = slot.key.as_ref().unwrap().ids.len() - 1;
                         let target = if w.pos < stop { stop } else { end };
-                        active.push((i, w.pos, target, stop));
+                        active.push((i, w.pos, target, stop, w.tag));
                     }
                 }
             }
@@ -343,12 +352,12 @@ impl Scheduler {
                 break;
             }
             let cap = left.min(s.engine.width);
-            // Shortest-remaining-prefill-first packing: short prompts coalesce into one batch,
-            // while staggered long prompts finish one-by-one so each starts streaming ASAP.
-            active.sort_by_key(|&(i, p, t, _)| (t - p, i));
+            // Shortest-remaining-prefill-first with FIFO arrival tie-break:
+            // equal-depth staggered streams never invert or starve behind later arrivals.
+            active.sort_by_key(|&(_, p, t, _, tag)| (t - p, tag));
             let mut take = vec![0usize; active.len()];
             let mut rem = cap;
-            for (k, &(_, p, t, _)) in active.iter().enumerate() {
+            for (k, &(_, p, t, _, _)) in active.iter().enumerate() {
                 if rem == 0 {
                     break;
                 }
@@ -363,24 +372,25 @@ impl Scheduler {
             pos_cmd.extend([(-100i32) as u32, bank as u32]);
             let mut segs = Vec::with_capacity(active.len());
             let mut seg_ends = Vec::with_capacity(active.len());
-            for (&(i, p, _, _), &len) in active.iter().zip(&take) {
+            for (&(i, p, _, _, _), &len) in active.iter().zip(&take) {
                 if len == 0 {
                     continue;
                 }
                 let tok0 = toks.len();
-                let ids = &self.slots[i].job.as_ref().unwrap().lane.req.ids;
+                let req = &self.slots[i].job.as_ref().unwrap().lane.req;
+                let ids = &req.ids;
                 toks.extend_from_slice(&ids[p..p + len]);
                 prime.extend_from_slice(&ids[p + 1..p + len + 1]);
                 for r in 0..len {
                     pos_cmd.extend([i as u32, (p + r) as u32]);
                 }
                 segs.push([i, p, tok0, len]);
-                seg_ends.push(ids.len());
+                seg_ends.push((ids.len(), req.max_tokens > 1));
             }
             Self::run_packed(s, &toks, &pos_cmd, &segs, &seg_ends, Some(&prime), 0)?;
             let g = s.engine.gpu;
             let stream = g.default_stream();
-            for (&(i, _, _, stop), &len) in active.iter().zip(&take) {
+            for (&(i, _, _, stop, _), &len) in active.iter().zip(&take) {
                 if len == 0 {
                     continue;
                 }
@@ -415,11 +425,12 @@ impl Scheduler {
             let mut segs = Vec::with_capacity(ready.len());
             let mut seg_ends = Vec::with_capacity(ready.len());
             for (k, &(i, end)) in ready.iter().enumerate() {
-                let ids = &self.slots[i].job.as_ref().unwrap().lane.req.ids;
+                let req = &self.slots[i].job.as_ref().unwrap().lane.req;
+                let ids = &req.ids;
                 toks.push(ids[end]);
                 pos_cmd.extend([i as u32, end as u32]);
                 segs.push([i, end, k, 1]);
-                seg_ends.push(ids.len());
+                seg_ends.push((ids.len(), req.max_tokens > 1));
             }
             let specs: Vec<_> = ready
                 .iter()

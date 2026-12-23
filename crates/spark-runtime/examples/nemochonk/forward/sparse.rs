@@ -4,7 +4,8 @@ impl Engine<'_> {
     pub(super) fn sparse(&self, a: &str, m: u32, idx: usize, indexed: bool) -> Result<()> {
         let t = |i| self.slot(i);
         let w = |k: &str| self.w.at(&format!("{a}.indexer.{k}"));
-        let cache = self.kv.offset(idx * self.cap as usize * 1280);
+        let row_b = self.kv_row_bytes();
+        let cache = self.kv.offset(idx * self.cap as usize * row_b);
         let _ = self.qkv(a, m, [4096, 256, 256])?;
         for (k, n, i) in [("indexer.wk", 128, 8), ("indexer.weights_proj", 4, 9)] {
             if i == 9 && !indexed {
@@ -22,6 +23,79 @@ impl Engine<'_> {
             &[128],
         )?;
         if self.tree_mode {
+            if self.fp8_kv {
+                let tkv = self.tree_kv.offset(idx * 64 * 768);
+                self.op(
+                    "nano_cache_tree_fp8",
+                    m,
+                    1,
+                    1,
+                    256,
+                    &[t(6), t(7), t(8), tkv],
+                    &[self.tree_kv_off],
+                )?;
+                if indexed {
+                    self.op(
+                        "nano_ln",
+                        m,
+                        1,
+                        1,
+                        256,
+                        &[
+                            t(2),
+                            w("q_input_norm.weight"),
+                            w("q_input_norm.bias"),
+                            t(10),
+                        ],
+                        &[3072],
+                    )?;
+                    self.proj(
+                        &format!("{a}.indexer.wq_b.weight"),
+                        t(10),
+                        t(11),
+                        m,
+                        512,
+                        3072,
+                    )?;
+                    self.op(
+                        "nano_scores_tree_fp8_kv",
+                        256,
+                        m,
+                        1,
+                        256,
+                        &[t(11), t(9), cache, tkv, self.scores, self.pos(), self.tree_meta],
+                        &[self.cap],
+                    )?;
+                    self.op(
+                        "nano_select_tree",
+                        m,
+                        1,
+                        1,
+                        1024,
+                        &[self.scores, t(12), self.pos(), self.tree_meta],
+                        &[self.cap],
+                    )?;
+                }
+                self.op(
+                    "nano_mqa_tree_fp8_kv",
+                    16,
+                    16,
+                    m,
+                    256,
+                    &[t(5), cache, tkv, t(12), self.pos(), self.tree_meta, t(13)],
+                    &[],
+                )?;
+                self.op(
+                    "nano_merge_tree",
+                    16 * m,
+                    1,
+                    1,
+                    256,
+                    &[t(13), self.pos(), self.tree_meta, t(17)],
+                    &[],
+                )?;
+                return self.proj(&format!("{a}.wo.weight"), t(17), t(4), m, 3072, 4096);
+            }
             let tkv = self.tree_kv.offset(idx * 16 * 1280);
             let tkv_dst = tkv.offset(self.tree_kv_off as usize * 1280);
             self.op(
@@ -96,7 +170,11 @@ impl Engine<'_> {
             return self.proj(&format!("{a}.wo.weight"), t(17), t(4), m, 3072, 4096);
         }
         self.op(
-            "nano_cache",
+            if self.fp8_kv {
+                "nano_cache_fp8"
+            } else {
+                "nano_cache"
+            },
             m,
             1,
             1,
@@ -130,7 +208,7 @@ impl Engine<'_> {
             if self.seg_count > 0 {
                 for (seg_idx, &[slot, pos_start, tok0, len]) in self.seg_meta.iter().enumerate() {
                     if pos_start + len > 2048 {
-                        let bank = cache.offset(slot * 9 * self.cap as usize * 1280);
+                        let bank = cache.offset(slot * 9 * self.cap as usize * row_b);
                         self.window_index_seg(
                             bank,
                             pos_start as u32,
@@ -143,15 +221,32 @@ impl Engine<'_> {
             } else if self.wide(m) {
                 self.window_index(cache, m)?;
             } else {
-                self.op(
-                    "nano_scores",
-                    256,
-                    m,
-                    1,
-                    256,
-                    &[t(11), t(9), cache, self.scores, self.pos()],
-                    &[self.cap],
-                )?;
+                if self.fp8_kv {
+                    let (groups, step) = if self.parallel > 0 && m / self.parallel <= 16 {
+                        (self.parallel, (m / self.parallel).max(1))
+                    } else {
+                        (m.div_ceil(16), 16.min(m))
+                    };
+                    self.op(
+                        "nano_scores_fp8_grouped",
+                        256,
+                        groups,
+                        1,
+                        256,
+                        &[t(11), t(9), cache, self.scores, self.pos()],
+                        &[self.cap, step, m],
+                    )?;
+                } else {
+                    self.op(
+                        "nano_scores",
+                        256,
+                        m,
+                        1,
+                        256,
+                        &[t(11), t(9), cache, self.scores, self.pos()],
+                        &[self.cap],
+                    )?;
+                }
                 self.op(
                     "nano_select",
                     m,
@@ -163,16 +258,53 @@ impl Engine<'_> {
                 )?;
             }
         }
-        if self.accelerated && (self.wide(m) || self.seg_count > 0) {
-            self.op(
-                "nano_online_mqa",
-                1,
-                m,
-                1,
-                256,
-                &[t(5), cache, t(12), self.pos(), t(17)],
-                &[],
-            )?;
+        if self.accelerated && (self.wide(m) || (self.seg_count > 0 && m >= 16)) {
+            let use_q4 = self.fp8_kv && std::env::var("NANO_MQA_Q4").as_deref() == Ok("1");
+            if use_q4 && self.seg_count > 0 {
+                for (seg_idx, &[slot, _pos_start, tok0, len]) in self.seg_meta.iter().enumerate() {
+                    let bank = cache.offset(slot * 9 * self.cap as usize * row_b);
+                    let pos_ptr = self.segs_dev.offset(64 * 16 + seg_idx * 4);
+                    self.op(
+                        "nano_online_mqa_fp8_q4",
+                        1,
+                        (len as u32).div_ceil(4),
+                        1,
+                        256,
+                        &[
+                            t(5).offset(tok0 * 4096 * 2),
+                            bank,
+                            t(12).offset(tok0 * 2048 * 4),
+                            pos_ptr,
+                            t(17).offset(tok0 * 4096 * 2),
+                        ],
+                        &[len as u32],
+                    )?;
+                }
+            } else if use_q4 {
+                self.op(
+                    "nano_online_mqa_fp8_q4",
+                    1,
+                    m.div_ceil(4),
+                    1,
+                    256,
+                    &[t(5), cache, t(12), self.pos(), t(17)],
+                    &[m],
+                )?;
+            } else {
+                self.op(
+                    if self.fp8_kv {
+                        "nano_online_mqa_fp8"
+                    } else {
+                        "nano_online_mqa"
+                    },
+                    1,
+                    m,
+                    1,
+                    256,
+                    &[t(5), cache, t(12), self.pos(), t(17)],
+                    &[],
+                )?;
+            }
         } else if self.wide(m) {
             for start in (0..m as usize).step_by(MQA_WINDOW) {
                 let rows = (m as usize - start).min(MQA_WINDOW) as u32;
@@ -203,15 +335,31 @@ impl Engine<'_> {
                 )?;
             }
         } else {
-            self.op(
-                "nano_mqa",
-                16,
-                16,
-                m,
-                256,
-                &[t(5), cache, t(12), self.pos(), t(13)],
-                &[],
-            )?;
+            if self.fp8_kv && std::env::var("NANO_MQA_DEC_TC").as_deref() != Ok("0") {
+                self.op(
+                    "nano_mqa_fp8_kv_tc",
+                    16,
+                    m,
+                    1,
+                    256,
+                    &[t(5), cache, t(12), self.pos(), t(13)],
+                    &[],
+                )?;
+            } else {
+                self.op(
+                    if self.fp8_kv {
+                        "nano_mqa_fp8_kv"
+                    } else {
+                        "nano_mqa"
+                    },
+                    16,
+                    16,
+                    m,
+                    256,
+                    &[t(5), cache, t(12), self.pos(), t(13)],
+                    &[],
+                )?;
+            }
             self.op(
                 "nano_merge",
                 16 * m,

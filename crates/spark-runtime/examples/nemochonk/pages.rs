@@ -3,7 +3,6 @@
 //! token pages consume physical memory. See cuda_backend/display_carveout.
 use super::*;
 const UNIT: usize = 16384;
-const ROW: usize = 1280;
 pub(super) fn rounded(n: usize) -> usize {
     n.next_multiple_of(UNIT)
 }
@@ -47,24 +46,23 @@ fn check(rc: i32, op: &str) -> Result<()> {
     ensure!(rc == 0, "CUDA virtual KV {op} returned {rc}");
     Ok(())
 }
-const BLOCK: usize = UNIT * ROW;
-struct Mapping(u64);
+struct Mapping(u64, usize);
 impl Mapping {
-    fn new(addr: u64, p: &Prop) -> Result<Self> {
+    fn new(addr: u64, block: usize, p: &Prop) -> Result<Self> {
         let mut h = 0;
         // SAFETY: addr is an aligned, unoccupied subrange of our reservation.
         unsafe {
-            check(cuMemCreate(&mut h, BLOCK, p, 0), "create")?;
-            let rc = cuMemMap(addr, BLOCK, 0, h, 0);
+            check(cuMemCreate(&mut h, block, p, 0), "create")?;
+            let rc = cuMemMap(addr, block, 0, h, 0);
             cuMemRelease(h);
             check(rc, "map")?;
-            let owned = Self(addr);
+            let owned = Self(addr, block);
             let access = Access {
                 location: 1,
                 device: p.device,
                 flags: 3,
             };
-            check(cuMemSetAccess(addr, BLOCK, &access, 1), "set access")?;
+            check(cuMemSetAccess(addr, block, &access, 1), "set access")?;
             Ok(owned)
         }
     }
@@ -73,19 +71,21 @@ impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: only constructed after successful map. Owner fences before release.
         unsafe {
-            cuMemUnmap(self.0, BLOCK);
+            cuMemUnmap(self.0, self.1);
         }
     }
 }
 pub(super) struct Pool {
     pub base: P,
     prop: Prop,
+    row_bytes: usize,
+    block: usize,
     stride: usize,
     slots: Vec<Vec<Mapping>>,
     pub limit: usize,
 }
 impl Pool {
-    pub fn new(cap: usize, slots: usize) -> Result<Self> {
+    pub fn new(cap: usize, slots: usize, row_bytes: usize) -> Result<Self> {
         let mut device = 0;
         // SAFETY: the backend created the current context on this thread.
         check(unsafe { cuCtxGetDevice(&mut device) }, "device")?;
@@ -99,7 +99,8 @@ impl Pool {
         };
         let mut gran = 0;
         let mut base = 0;
-        let stride = rounded(cap) * ROW;
+        let block = UNIT * row_bytes;
+        let stride = rounded(cap) * row_bytes;
         // SAFETY: output pointers are live and the allocation properties match CUDA.
         unsafe {
             check(
@@ -107,7 +108,7 @@ impl Pool {
                 "granularity",
             )?;
             ensure!(
-                gran > 0 && BLOCK.is_multiple_of(gran),
+                gran > 0 && block.is_multiple_of(gran),
                 "unsupported CUDA allocation granularity {gran}"
             );
             check(
@@ -118,6 +119,8 @@ impl Pool {
         Ok(Self {
             base: P(base),
             prop,
+            row_bytes,
+            block,
             stride,
             slots: (0..slots).map(|_| Vec::new()).collect(),
             limit: slots * rounded(cap),
@@ -136,7 +139,7 @@ impl Pool {
             return Ok(());
         }
         ensure!(
-            n * ROW <= self.stride && fits(self.limit, self.used() - before, n, 0),
+            n * self.row_bytes <= self.stride && fits(self.limit, self.used() - before, n, 0),
             "KV admission exceeds pool"
         );
         g.synchronize(g.default_stream())?;
@@ -145,8 +148,8 @@ impl Pool {
         v.truncate(target);
         let old = v.len();
         for k in old..target {
-            let off = (9 * i + k % 9) * self.stride + (k / 9) * BLOCK;
-            match Mapping::new(self.base.offset(off).0, &self.prop) {
+            let off = (9 * i + k % 9) * self.stride + (k / 9) * self.block;
+            match Mapping::new(self.base.offset(off).0, self.block, &self.prop) {
                 Ok(m) => v.push(m),
                 Err(err) => {
                     v.truncate(old);
@@ -175,7 +178,9 @@ mod tests {
         assert_eq!(rounded(0), 0);
         assert_eq!(rounded(1), 16384);
         assert_eq!(rounded(16385), 32768);
-        assert_eq!(rounded(1048576) * ROW * 9, 11520 << 20);
+        assert_eq!(rounded(1048576) * 1280 * 9, 11520 << 20);
+        assert_eq!(rounded(16384) * 768, 12 << 20);
+        assert_eq!(rounded(1048576) * 768 * 9, 6912 << 20);
     }
     #[test]
     fn admission_reserves_the_output() {

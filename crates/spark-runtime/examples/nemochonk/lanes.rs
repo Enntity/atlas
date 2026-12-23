@@ -55,6 +55,10 @@ fn df2_greedy_enabled() -> bool {
     std::env::var("NANO_DF2_GREEDY").as_deref() == Ok("1")
 }
 
+fn df2_adapt_greedy_enabled() -> bool {
+    std::env::var("NANO_DF2_ADAPT_GREEDY").as_deref() != Ok("0")
+}
+
 const MTP_TREE_TAG: u16 = 0x1000;
 
 fn mtp_tree_mode(beam_w: usize, depth: usize, s: usize) -> u16 {
@@ -73,7 +77,7 @@ fn decode_mtp_tree_mode(mode: u16) -> Option<(u32, u32, u32)> {
 }
 
 fn suffix_enabled() -> bool {
-    std::env::var("NANO_SUFFIX").as_deref() == Ok("1")
+    std::env::var("NANO_SUFFIX").as_deref() != Ok("0")
 }
 
 fn hybrid_enabled() -> bool {
@@ -212,7 +216,11 @@ impl Engine<'_> {
             &[],
         )?;
         stage(
-            "nano_tree_commit_kv",
+            if self.fp8_kv {
+                "nano_tree_commit_kv_fp8"
+            } else {
+                "nano_tree_commit_kv"
+            },
             8,
             16,
             256,
@@ -344,7 +352,11 @@ impl Engine<'_> {
             &[],
         )?;
         stage(
-            "nano_tree_commit_kv",
+            if self.fp8_kv {
+                "nano_tree_commit_kv_fp8"
+            } else {
+                "nano_tree_commit_kv"
+            },
             8,
             16,
             256,
@@ -774,10 +786,14 @@ pub(super) struct Lane {
     pub(super) parity: u8,
     pub(super) mtp_k: usize,
     pub(super) streak: u8,
+    pub(super) miss_streak: u8,
     pub(super) suffix: SuffixCache,
     pub(super) suffix_cooldown: u8,
     pub(super) hist_synced: usize,
     pub(super) df2_ema: f32,
+    pub(super) acc_ema: f32,
+    pub(super) tri_ema: f32,
+    pub(super) use_df2_greedy: bool,
 }
 
 impl Lane {
@@ -794,12 +810,16 @@ impl Lane {
             drafted: 0,
             accepted: 0,
             parity: 0,
-            mtp_k: 2,
+            mtp_k: 3,
             streak: 0,
+            miss_streak: 0,
             suffix,
             suffix_cooldown: 0,
             hist_synced: 0,
             df2_ema: 2.0,
+            acc_ema: 1.60,
+            tri_ema: 2.50,
+            use_df2_greedy: false,
         }
     }
 
@@ -866,6 +886,7 @@ impl Session<'_> {
             match mode {
                 3..=8 => u32::from(mode),
                 11..=16 => u32::from(mode - 8), // Tier-0 suffix bypass: K = mode - 9, step = K + 1
+                121..=128 => u32::from(mode - 112), // Single-lane long suffix bypass: K = mode - 113 (8..=15), step = K + 1
                 20 | 21 => 8,                   // Tier-1 hybrid MTP-(2|3) + GPU suffix -> K = 7
                 22 => 4,                        // Tier-1 batched hybrid MTP-2 + 1 GPU suffix -> K = 3
                 31..=45 => u32::from(mode - 29), // DFlash2 greedy: K = mode - 30, step = K + 1
@@ -882,7 +903,11 @@ impl Session<'_> {
             || (51..=65).contains(&mode)
             || is_df2_tree
             || (111..=117).contains(&mode)
-            || (mode == 2 && self.engine.dflash2.is_some() && n <= dflash2::DF2_BATCH_MAX);
+            || (mode == 2 && self.engine.dflash2.is_some() && n <= dflash2::DF2_BATCH_MAX)
+            || (n == 1
+                && self.engine.dflash2.is_some()
+                && df2_adapt_greedy_enabled()
+                && matches!(mode, 1 | 3..=8 | 11..=16 | 121..=128));
         let run_step = |e: &mut Engine<'_>| {
             if let Some((b, d, s)) = mtp_tree {
                 return e.verify_mtp_tree(indexed, b, d, s);
@@ -890,6 +915,7 @@ impl Session<'_> {
             match mode {
                 3..=8 => e.verify_lanes_k(indexed, u32::from(mode - 1)),
                 11..=16 => e.verify_lanes_suffix_k(indexed, u32::from(mode - 9)),
+                121..=128 => e.verify_df2_k(indexed, u32::from(mode - 113)),
                 20 => e.verify_lanes_hybrid_k(indexed, 2, 7),
                 21 => e.verify_lanes_hybrid_k(indexed, 3, 7),
                 22 => e.verify_lanes_hybrid_k(indexed, 2, 3),
@@ -976,12 +1002,15 @@ impl Session<'_> {
         let adapt = mtp_adaptive() && single;
         let use_suffix = suffix_enabled() && !any_sample && n <= 8 && max_k > 0;
 
+        // </think> (token 35) speculative truncation guard: avoid wasting long draft bursts
+        // right across the end-of-reasoning transition where next-token entropy spikes.
+        let at_think_end = single && live[0].3.ids.last() == Some(&35);
         // Tier-0 zero-draft consensus suffix bypass (when every live lane has a >=2-token match).
         let mut suffix_bypass_k: usize = 0;
         let mut suffix_drafts: Vec<Vec<u32>> = Vec::new();
-        if use_suffix {
+        if use_suffix && !at_think_end {
             let max_suf_k = if single {
-                7.min(max_rows.saturating_sub(1))
+                15.min(max_rows.saturating_sub(1))
             } else if n <= 4 {
                 (max_rows / n).saturating_sub(1).min(5)
             } else {
@@ -994,10 +1023,14 @@ impl Session<'_> {
                 suffix_drafts.reserve(n);
                 for (_, _, _, l) in live.iter() {
                     let (prop, mlen) = l.suffix.propose(max_suf_k);
-                    // Require high-confidence >=4-gram match with >=4 continuation tokens so
-                    // Tier-0 suffix bypass only fires on genuine repeats/boilerplate (never
-                    // preempting MTP-5 on short 2-gram/3-gram punctuation matches).
-                    if mlen < 4 || prop.len() < 4 {
+                    let ok = if single {
+                        (mlen >= 4 && prop.len() >= 2)
+                            || (mlen == 3 && prop.len() >= 3)
+                            || (mlen == 2 && prop.len() >= 3)
+                    } else {
+                        (mlen >= 4 && prop.len() >= 2) || (mlen == 3 && prop.len() >= 3)
+                    };
+                    if !ok {
                         all_hit = false;
                         break;
                     }
@@ -1021,7 +1054,11 @@ impl Session<'_> {
         let mut df2_drafts: Vec<u32> = Vec::new();
         if single
             && min_headroom >= 1
-            && (live[0].3.req.sample.is_some() || df2_greedy_enabled())
+            && (live[0].3.req.sample.is_some()
+                || df2_greedy_enabled()
+                || (df2_adapt_greedy_enabled()
+                    && live[0].3.use_df2_greedy
+                    && suffix_bypass_k < 5))
             && let Some(df2) = &self.engine.dflash2
         {
             let slot = live[0].0;
@@ -1031,7 +1068,14 @@ impl Session<'_> {
             {
                 let anchor = *l.ids.last().unwrap();
                 if df2.tree_rows >= 4 {
-                    let base_s = if df2.adapt_tree {
+                    let base_s = if l.req.sample.is_none()
+                        && std::env::var_os("NANO_DF2_TREE").is_none()
+                    {
+                        std::env::var("NANO_DF2_GREEDY_S")
+                            .ok()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(8)
+                    } else if df2.adapt_tree {
                         if l.df2_ema >= 2.5 {
                             8usize
                         } else {
@@ -1104,6 +1148,7 @@ impl Session<'_> {
             }
         } else if !single
             && !any_sample
+            && std::env::var("NANO_DF2_BATCH").as_deref() == Ok("1")
             && min_headroom >= 1
             && let Some(df2) = &self.engine.dflash2
             && n <= df2.batch_max_lanes
@@ -1164,7 +1209,12 @@ impl Session<'_> {
         } else if any_sample || n > self.mtp_max_lanes || max_k == 0 {
             (0, if any_sample { 2 } else { 0 })
         } else if suffix_bypass_k >= 2 {
-            (suffix_bypass_k, (suffix_bypass_k + 9) as u16)
+            let sm = if single && suffix_bypass_k >= 8 {
+                (113 + suffix_bypass_k) as u16
+            } else {
+                (suffix_bypass_k + 9) as u16
+            };
+            (suffix_bypass_k, sm)
         } else if single
             && mtp_tree_enabled(self.engine.w.nv4.is_empty())
             && !self.engine.mtp_tree_buf.is_null()
@@ -1191,11 +1241,14 @@ impl Session<'_> {
                 (k, k as u16)
             }
         } else if single {
-            let want = if adapt {
+            let mut want = if adapt {
                 live[0].3.mtp_k.clamp(1, max_k)
             } else {
                 max_k
             };
+            if at_think_end {
+                want = want.min(2);
+            }
             // Tier-1 in-graph hybrid: when adaptive depth reaches >= 3 (or fixed max_k >= 3),
             // run MTP-3 + 4 free GPU suffix slots in the exact same m=8 tc8 tile!
             if hybrid_enabled() && want >= 3 && min_headroom >= 7 && max_rows >= 8 {
@@ -1246,14 +1299,22 @@ impl Session<'_> {
             let dbytes: Vec<u8> = df2_drafts.iter().flat_map(|v| v.to_le_bytes()).collect();
             g.copy_h2d(&dbytes, self.engine.token().offset(DRAFT_OFF_BYTES))?;
         } else if !is_df2 && !is_df2_batch && suffix_bypass_k >= 2 {
-            let mut dwords = vec![0u32; n * 8];
-            for (li, prop) in suffix_drafts.iter().enumerate() {
-                for j in 0..suffix_bypass_k {
-                    dwords[li * 8 + j] = prop[j];
+            if single && suffix_bypass_k >= 8 {
+                let dbytes: Vec<u8> = suffix_drafts[0][..suffix_bypass_k]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                g.copy_h2d(&dbytes, self.engine.token().offset(DRAFT_OFF_BYTES))?;
+            } else {
+                let mut dwords = vec![0u32; n * 8];
+                for (li, prop) in suffix_drafts.iter().enumerate() {
+                    for j in 0..suffix_bypass_k {
+                        dwords[li * 8 + j] = prop[j];
+                    }
                 }
+                let dbytes: Vec<u8> = dwords.into_iter().flat_map(u32::to_le_bytes).collect();
+                g.copy_h2d(&dbytes, self.engine.token().offset(DRAFT_OFF_BYTES))?;
             }
-            let dbytes: Vec<u8> = dwords.into_iter().flat_map(u32::to_le_bytes).collect();
-            g.copy_h2d(&dbytes, self.engine.token().offset(DRAFT_OFF_BYTES))?;
         } else if is_hybrid {
             let hist_toks = self.engine.hist_toks;
             let hist_lens = self.engine.hist_lens;
@@ -1413,6 +1474,19 @@ impl Session<'_> {
                 l.accepted += 1;
                 l.push_token(yj);
             }
+            if !is_df2_sample && !df2_greedy_enabled() && l.use_df2_greedy {
+                let off_acc = std::env::var("NANO_DF2_OFF_ACC")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(2.75);
+                if l.df2_ema < off_acc {
+                    l.use_df2_greedy = false;
+                    l.streak = 0;
+                    l.acc_ema = 1.2;
+                    l.tri_ema = 2.0;
+                    l.mtp_k = 3;
+                }
+            }
             if !is_df2_tree && accepted == 1 {
                 l.parity ^= 1;
             }
@@ -1491,13 +1565,54 @@ impl Session<'_> {
             }
             return Ok(());
         }
+        if single && !is_df2 && suffix_bypass_k >= 8 {
+            let mut row = [0u8; 17 * 4];
+            g.copy_d2h(self.engine.token().offset(OUT_OFF_BYTES), &mut row)?;
+            let read = |i: usize| u32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap());
+            let accepted = read(0) as usize;
+            ensure!(accepted <= target_k, "invalid long suffix accept count");
+            let (slot, tag, start, ref mut l) = live[0];
+            let begin = l.ids.len();
+            l.drafted += target_k;
+            let y0 = read(1);
+            ensure!(y0 < VOCAB, "invalid long suffix logits");
+            l.push_token(y0);
+            for j in 1..=accepted {
+                if !l.active() {
+                    break;
+                }
+                let yj = read(1 + j);
+                ensure!(yj < VOCAB, "invalid long suffix logits");
+                l.accepted += 1;
+                l.push_token(yj);
+            }
+            if accepted == 1 {
+                l.parity ^= 1;
+            }
+            l.suffix_cooldown = if accepted == 0 { 1 } else { 0 };
+            l.end = start.elapsed().as_secs_f64();
+            if l.req.stream {
+                emit(tag, &l.ids[begin..]);
+            }
+            let sync_info = l.active().then(|| (slot, l.ids.len() - begin, l.position()));
+            if df2_adapt_greedy_enabled()
+                && let Some((slot, emitted, pos)) = sync_info
+                && let Some(df2) = &mut self.engine.dflash2
+                && slot < df2.lane_ctx_len.len()
+                && df2.lane_ctx_len[slot] + emitted == pos
+            {
+                df2.ingest_taps(g, slot, 0, emitted)?;
+            }
+            return Ok(());
+        }
         if target_k >= 2 {
             let mut results = [0u8; 16 * 64];
             g.copy_d2h(
                 self.engine.token().offset(OUT_OFF_BYTES),
                 &mut results[..n * 64],
             )?;
-            for ((_, tag, start, l), row) in live.iter_mut().zip(results.chunks_exact(64)) {
+            let mut single_sync: Option<(usize, usize, usize)> = None;
+            for ((slot, tag, start, l), row) in live.iter_mut().zip(results.chunks_exact(64)) {
                 let read = |i: usize| u32::from_le_bytes(row[i * 4..i * 4 + 4].try_into().unwrap());
                 let accepted = read(0) as usize;
                 ensure!(accepted <= target_k, "invalid MTP-K accept count");
@@ -1530,15 +1645,15 @@ impl Session<'_> {
                 }
                 if suffix_bypass_k >= 2 {
                     if accepted == 0 {
-                        l.suffix_cooldown = 2;
+                        l.suffix_cooldown = 1;
                     } else {
                         l.suffix_cooldown = 0;
                     }
                 } else {
                     l.suffix_cooldown = l.suffix_cooldown.saturating_sub(1);
                     if adapt {
-                        l.streak = 0;
                         if is_hybrid {
+                            l.streak = 0;
                             l.mtp_k = if accepted >= 2 {
                                 3.min(max_k)
                             } else if accepted == 1 {
@@ -1546,14 +1661,66 @@ impl Session<'_> {
                             } else {
                                 1
                             };
-                        } else {
-                            l.mtp_k = if accepted == target_k {
-                                (l.mtp_k + 1).min(max_k)
-                            } else if accepted == 0 {
-                                1
+                        } else if std::env::var("NANO_MTP_EMA").as_deref() != Ok("0") {
+                            let trials = accepted + usize::from(accepted < target_k);
+                            l.acc_ema = 0.78 * l.acc_ema + 0.22 * (accepted as f32);
+                            l.tri_ema = 0.78 * l.tri_ema + 0.22 * (trials.max(1) as f32);
+                            let p_hat = (l.acc_ema / l.tri_ema.max(1e-3)).clamp(0.05, 0.96);
+                            let t_base = std::env::var("NANO_MTP_TBASE")
+                                .ok()
+                                .and_then(|v| v.parse::<f32>().ok())
+                                .unwrap_or(16.0);
+                            let t_step = std::env::var("NANO_MTP_TSTEP")
+                                .ok()
+                                .and_then(|v| v.parse::<f32>().ok())
+                                .unwrap_or(3.3);
+                            let (mut best_k, mut best_tps) = (1usize, 0.0f32);
+                            let mut p_pow = 1.0f32;
+                            let mut e_tok = 1.0f32;
+                            for k_cand in 1..=max_k {
+                                p_pow *= p_hat;
+                                e_tok += p_pow;
+                                let tps = e_tok / (t_base + t_step * (k_cand as f32));
+                                if tps > best_tps {
+                                    best_tps = tps;
+                                    best_k = k_cand;
+                                }
+                            }
+                            l.mtp_k = best_k;
+                            let on_p = std::env::var("NANO_DF2_ON_P")
+                                .ok()
+                                .and_then(|v| v.parse::<f32>().ok())
+                                .unwrap_or(0.80);
+                            if p_hat >= on_p {
+                                l.streak = l.streak.saturating_add(1);
                             } else {
-                                (accepted + 1).clamp(1, max_k)
-                            };
+                                l.streak = 0;
+                            }
+                            if df2_adapt_greedy_enabled()
+                                && self.engine.dflash2.is_some()
+                                && !l.use_df2_greedy
+                                && l.ids.len() >= 16
+                                && l.streak >= 3
+                            {
+                                l.use_df2_greedy = true;
+                                l.df2_ema = 2.95;
+                            }
+                        } else if accepted == target_k {
+                            l.streak = 0;
+                            l.miss_streak = 0;
+                            l.mtp_k = (l.mtp_k + 1).min(max_k);
+                        } else if accepted == 0 {
+                            l.streak = 0;
+                            l.miss_streak = l.miss_streak.saturating_add(1);
+                            if l.miss_streak >= 2 {
+                                l.mtp_k = 1;
+                            } else {
+                                l.mtp_k = l.mtp_k.saturating_sub(1).max(2).min(max_k);
+                            }
+                        } else {
+                            l.streak = 0;
+                            l.miss_streak = 0;
+                            l.mtp_k = (accepted + 1).clamp(2, max_k);
                         }
                     }
                 }
@@ -1561,6 +1728,17 @@ impl Session<'_> {
                 if l.req.stream {
                     emit(*tag, &l.ids[begin..]);
                 }
+                if single && l.active() {
+                    single_sync = Some((*slot, l.ids.len() - begin, l.position()));
+                }
+            }
+            if df2_adapt_greedy_enabled()
+                && let Some((slot, emitted, pos)) = single_sync
+                && let Some(df2) = &mut self.engine.dflash2
+                && slot < df2.lane_ctx_len.len()
+                && df2.lane_ctx_len[slot] + emitted == pos
+            {
+                df2.ingest_taps(g, slot, 0, emitted)?;
             }
             return Ok(());
         }
@@ -1569,7 +1747,8 @@ impl Session<'_> {
             self.engine.token().offset(OUT_OFF_BYTES),
             &mut results[..n * 12],
         )?;
-        for ((_, tag, start, l), row) in live.iter_mut().zip(results.chunks_exact(12)) {
+        let mut single_sync: Option<(usize, usize, usize)> = None;
+        for ((slot, tag, start, l), row) in live.iter_mut().zip(results.chunks_exact(12)) {
             let first = u32::from_le_bytes(row[..4].try_into()?);
             let bonus = u32::from_le_bytes(row[4..8].try_into()?);
             let proposal = u32::from_le_bytes(row[8..].try_into()?);
@@ -1587,20 +1766,35 @@ impl Session<'_> {
                 // Accepted: switch active state bank to alt (zero rollback copy on miss!).
                 l.parity ^= 1;
                 if adapt {
-                    l.streak = l.streak.saturating_add(1);
-                    if l.streak >= 2 {
-                        l.mtp_k = 2.min(max_k);
-                        l.streak = 0;
-                    }
+                    l.miss_streak = 0;
+                    l.acc_ema = 0.78 * l.acc_ema + 0.22;
+                    l.tri_ema = 0.78 * l.tri_ema + 0.22;
+                    l.mtp_k = 2.min(max_k);
+                    l.streak = 0;
                 }
             } else if adapt {
-                l.mtp_k = 1;
+                l.miss_streak = l.miss_streak.saturating_add(1);
+                l.acc_ema *= 0.78;
+                l.tri_ema = 0.78 * l.tri_ema + 0.22;
+                let p_hat = l.acc_ema / l.tri_ema.max(1e-3);
+                l.mtp_k = if p_hat >= 0.45 { 2.min(max_k) } else { 1 };
                 l.streak = 0;
             }
             l.end = start.elapsed().as_secs_f64();
             if l.req.stream {
                 emit(*tag, &l.ids[begin..]);
             }
+            if single && l.active() {
+                single_sync = Some((*slot, l.ids.len() - begin, l.position()));
+            }
+        }
+        if df2_adapt_greedy_enabled()
+            && let Some((slot, emitted, pos)) = single_sync
+            && let Some(df2) = &mut self.engine.dflash2
+            && slot < df2.lane_ctx_len.len()
+            && df2.lane_ctx_len[slot] + emitted == pos
+        {
+            df2.ingest_taps(g, slot, 0, emitted)?;
         }
         Ok(())
     }
@@ -1651,13 +1845,15 @@ impl Session<'_> {
             let token = one["ids"][0].as_u64().context("missing first token")? as u32;
             let e = &self.engine;
             if i != 0 {
+                let row_b = e.kv_row_bytes();
+                let copy_b = e.kv_copy_bytes(prompt_len);
                 g.copy_d2d_async(e.recurrent, e.recurrent.offset(i * REC), REC, stream)?;
                 for j in 0..9 {
-                    let from = e.kv.offset(j * e.cap as usize * 1280);
+                    let from = e.kv.offset(j * e.cap as usize * row_b);
                     g.copy_d2d_async(
                         from,
-                        from.offset(i * bank * 1280),
-                        prompt_len * 1280,
+                        from.offset(i * bank * row_b),
+                        copy_b,
                         stream,
                     )?;
                 }

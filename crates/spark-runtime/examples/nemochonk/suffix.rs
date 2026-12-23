@@ -108,11 +108,11 @@ impl SuffixCache {
         &self.tokens[start..]
     }
 
-    /// Propose up to `max_k` (<= 7) high-confidence continuation tokens from exact prior
+    /// Propose up to `max_k` (<= 15) high-confidence continuation tokens from exact prior
     /// suffix matches in this lane's own token history. Returns `(tokens, match_ngram_len)`.
     pub(super) fn propose(&self, max_k: usize) -> (Vec<u32>, usize) {
         let n = self.tokens.len();
-        let max_k = max_k.min(7);
+        let max_k = max_k.min(15);
         if n < 4 || max_k < 2 {
             return (Vec::new(), 0);
         }
@@ -190,7 +190,7 @@ impl SuffixCache {
                 }
             } else if cnt >= 2 {
                 // Require consensus across the matches (or across the 2 most recent) for >= 2 tokens.
-                let out = self.consensus_or_recent(&cands[..cnt], max_k, false);
+                let out = self.consensus_or_recent(&cands[..cnt], max_k.min(7), false);
                 if out.len() >= 2 {
                     return (out, 3);
                 }

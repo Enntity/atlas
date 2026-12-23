@@ -19,6 +19,69 @@ extern "C" __global__ void nano_conv_rows(const B *__restrict__ x,const B *__res
         u=v; v=z; z=a;
     }
 }
+// Vectorized 128-bit uint4 (8 BF16 channels/thread) fused Q+K+V 4-tap conv1d + SiLU + history commit.
+// Single launch per layer (16,896 channels = 2,112 x 8-channel groups -> 9 blocks x ceil(rows/64)).
+// Grid: (16896/(256*8), ceil(rows/64), 1), Block: (256, 1, 1). Bit-identical to 3x nano_conv_rows + copy!
+extern "C" __global__ void nano_conv_qkv_vec(
+    const B* __restrict__ q_in, const B* __restrict__ k_in, const B* __restrict__ v_in,
+    const B* __restrict__ q_w, const B* __restrict__ k_w, const B* __restrict__ v_w,
+    B* __restrict__ hist_base,
+    B* __restrict__ q_out, B* __restrict__ k_out, B* __restrict__ v_out,
+    int rows
+) {
+    const int g8 = blockIdx.x * 256 + threadIdx.x;
+    const int ch0 = g8 * 8;
+    if (ch0 >= 16896) return;
+    const int r0 = blockIdx.y * 64;
+    if (r0 >= rows) return;
+    const int r1 = min(r0 + 64, rows);
+
+    const B *x, *w;
+    B *y, *hist;
+    int dim, c0;
+    if (ch0 < 3072) {
+        x = q_in; w = q_w; y = q_out; hist = hist_base; dim = 3072; c0 = ch0;
+    } else if (ch0 < 12288) {
+        x = k_in; w = k_w; y = k_out; hist = hist_base + 3 * 3072; dim = 9216; c0 = ch0 - 3072;
+    } else {
+        x = v_in; w = v_w; y = v_out; hist = hist_base + 3 * 12288; dim = 4608; c0 = ch0 - 12288;
+    }
+
+    float w0[8], w1[8], w2[8], w3[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint2 wv = *reinterpret_cast<const uint2*>(w + 4 * (c0 + j));
+        const __nv_bfloat162* hb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        const float2 a0 = __bfloat1622float2(hb[0]);
+        const float2 a1 = __bfloat1622float2(hb[1]);
+        w0[j] = a0.x; w1[j] = a0.y; w2[j] = a1.x; w3[j] = a1.y;
+    }
+
+    auto load8 = [&](const B* ptr) -> uint4 {
+        return *reinterpret_cast<const uint4*>(ptr);
+    };
+    uint4 u4 = (r0 >= 3) ? load8(x + (size_t)(r0 - 3) * dim + c0) : load8(hist + (size_t)r0 * dim + c0);
+    uint4 v4 = (r0 >= 2) ? load8(x + (size_t)(r0 - 2) * dim + c0) : load8(hist + (size_t)(r0 + 1) * dim + c0);
+    uint4 z4 = (r0 >= 1) ? load8(x + (size_t)(r0 - 1) * dim + c0) : load8(hist + (size_t)(r0 + 2) * dim + c0);
+
+    for (int r = r0; r < r1; ++r) {
+        const uint4 a4 = load8(x + (size_t)r * dim + c0);
+        const B* ub = reinterpret_cast<const B*>(&u4);
+        const B* vb = reinterpret_cast<const B*>(&v4);
+        const B* zb = reinterpret_cast<const B*>(&z4);
+        const B* ab = reinterpret_cast<const B*>(&a4);
+        uint4 o4;
+        B* ob = reinterpret_cast<B*>(&o4);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float s = float(ub[j]) * w0[j] + float(vb[j]) * w1[j]
+                          + float(zb[j]) * w2[j] + float(ab[j]) * w3[j];
+            ob[j] = B(s * sig(s));
+        }
+        *reinterpret_cast<uint4*>(y + (size_t)r * dim + c0) = o4;
+        u4 = v4; v4 = z4; z4 = a4;
+    }
+}
 // Packed multi-request 4-tap conv1d (32-row register-tiled). Grid: (dim/256, ceil(max_len/32), batch), Block: 256.
 // segs[4*b + {0,1,2,3}] = {slot, tok0, len, parity}.
 extern "C" __global__ void nano_conv_varlen(

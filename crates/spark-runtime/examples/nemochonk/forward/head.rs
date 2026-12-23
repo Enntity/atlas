@@ -36,6 +36,7 @@ pub(super) fn init_sidecars(
     cert_mode: bool,
     cert_q4: bool,
     cert_dual: bool,
+    q2_greedy: bool,
 ) -> Result<[P; 8]> {
     if cert_mode {
         let (cq, cs, ce) = if cert_q4 {
@@ -61,14 +62,14 @@ pub(super) fn init_sidecars(
         } else {
             [P::NULL; 3]
         };
-        let (codes, scales) = if draft {
+        let (codes, scales) = if draft || q2_greedy {
             let c = gpu.alloc(VOCAB as usize * 3072 / 4)?;
-            let s = gpu.alloc(VOCAB as usize * 3072 / 8)?;
+            let s = gpu.alloc(VOCAB as usize * 3072 / 16)?;
             launch(
                 gpu,
                 Q2,
                 "lm_head_q2_quantize",
-                [VOCAB / 16, 96, 1],
+                [VOCAB / 16, 48, 1],
                 32,
                 &[w, c, s],
                 &[VOCAB, 3072],
@@ -80,12 +81,12 @@ pub(super) fn init_sidecars(
         Ok([codes, scales, cq, cs, ce, i8q, i8s, i8e])
     } else if screen {
         let codes = gpu.alloc(VOCAB as usize * 3072 / 4)?;
-        let scales = gpu.alloc(VOCAB as usize * 3072 / 8)?;
+        let scales = gpu.alloc(VOCAB as usize * 3072 / 16)?;
         launch(
             gpu,
             Q2,
             "lm_head_q2_quantize",
-            [VOCAB / 16, 96, 1],
+            [VOCAB / 16, 48, 1],
             32,
             &[w, codes, scales],
             &[VOCAB, 3072],
@@ -239,6 +240,41 @@ impl Engine<'_> {
                 &[out, max, count, ids],
                 &[scan, VOCAB],
             )?;
+            if scan == VOCAB {
+                launch(
+                    self.gpu,
+                    Q2,
+                    "lm_head_q2_check_overflow",
+                    [1, 1, 1],
+                    64,
+                    &[max, count],
+                    &[rows],
+                )?;
+                for base in (0..rows).step_by(32) {
+                    let batch = (rows - base).min(32);
+                    let kname = if batch <= 8 {
+                        "lm_head_cert_q4_overflow_8"
+                    } else if batch <= 16 {
+                        "lm_head_cert_q4_overflow_16"
+                    } else {
+                        "lm_head_cert_q4_overflow_32"
+                    };
+                    launch(
+                        self.gpu,
+                        CERT_Q4,
+                        kname,
+                        [VOCAB / 128, 1, 1],
+                        256,
+                        &[
+                            x.offset(base as usize * 6144),
+                            w,
+                            out.offset(base as usize * VOCAB as usize * 4),
+                            count.offset(base as usize * 8),
+                        ],
+                        &[batch, VOCAB, 3072],
+                    )?;
+                }
+            }
             self.op(
                 "nano_refine",
                 512,
@@ -452,7 +488,9 @@ impl Engine<'_> {
             self.slot(22),
             self.slot(23),
         );
-        if screen && !self.cert_q.is_null() {
+        if screen && self.q2_greedy && !self.codes.is_null() {
+            self.run_q2_screen(x, w, out, refined, max, count, ids, rows, scan, false)?;
+        } else if screen && !self.cert_q.is_null() {
             self.run_cert_screen(x, w, out, refined, max, count, ids, rows, P::NULL)?;
         } else if screen {
             ensure!(!self.codes.is_null(), "screening disabled at load");
