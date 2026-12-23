@@ -248,9 +248,8 @@ impl Draft {
         let decode = |w: [u32; 4]| -> Option<(u32, usize, Option<usize>, usize, usize, usize)> {
             let rows = (w[3] & 0xFF) as usize;
             let mt = ((w[3] >> 8) & 0xFF) as usize;
-            let mp = ((w[3] >> 16) & 0xFF) as usize;
+            let max_passes = ((w[3] >> 16) & 0xFF) as usize;
             let max_total = if mt == 0 { rows } else { mt };
-            let max_passes = if mp == 0 { 1 } else { mp };
             match w[0] {
                 0 => None,
                 1 => Some((w[1], w[2] as usize, None, rows, max_total, max_passes)),

@@ -104,6 +104,19 @@ impl Block {
                 stream,
             );
         }
+        // Fast 100% GPU-resident Wide SM121 L3 MoE path (17 <= rows <= 640,
+        // zero host sync, overlapped SPLIT_ROUTE for 17 <= rows <= 64, single `all_reduce_bf16`).
+        if own.is_none() && self.can_moe_l3_wide(rows) {
+            return self.moe_l3_wide(
+                gpu,
+                rows,
+                row_token_ids,
+                comm,
+                pre_quantized,
+                async_hc_ffn,
+                stream,
+            );
+        }
         profile::stage(gpu, stream, "route", || {
             if kept == 0 {
                 return Ok(());
@@ -133,11 +146,6 @@ impl Block {
                 stream,
             )
         })?;
-        // Fast 100% GPU-resident Wide SM121 L3 MoE path (17 <= rows <= 128,
-        // zero host sync, single `all_reduce_bf16`).
-        if own.is_none() && self.can_moe_l3_wide(rows) {
-            return self.moe_l3_wide(gpu, rows, comm, pre_quantized, async_hc_ffn, stream);
-        }
         // A large batch's experts go to the block-scaled tensor cores, which
         // read the input in codes: the rows here rounded once, for the routed
         // experts and the shared one. When slabs are L3-tiled, any batch > 16

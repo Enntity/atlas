@@ -718,7 +718,8 @@ pub fn markov_round_fp8_top2_ptr_range(
 }
 
 /// Dual-Exact BF16 Top-K rescore candidate count inside Markov reduction CTAs
-/// (`ATLAS_DSV41_MARKOV_RESCORE`, default `16`, `0` disables exact rescore).
+/// (`ATLAS_DSV41_MARKOV_RESCORE`, default `0` = disabled; MXFP6 draft head
+/// achieves exact-grade acceptance without per-step BF16 rescore overhead).
 pub fn markov_rescore_k() -> usize {
     static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *K.get_or_init(|| {
@@ -726,7 +727,7 @@ pub fn markov_rescore_k() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|k| k.min(16))
-            .unwrap_or(16)
+            .unwrap_or(0)
     })
 }
 

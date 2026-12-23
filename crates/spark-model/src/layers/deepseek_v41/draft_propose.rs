@@ -16,6 +16,19 @@ use crate::layers::dflash_head::SequenceGeneration;
 use crate::model::DraftAssist;
 use crate::speculative::{DraftProposer, ProposerState};
 
+/// Minimum prior accepted drafts to take the single-CUDA-graph exact linear
+/// path instead of `pass_tree` (avoids the ungraphed depth-0 sync + H2D bubble
+/// on locked-in code/JSON streaks while keeping tree branching on prose).
+fn hot_linear_min_lever() -> usize {
+    static MIN_ACC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_ACC.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_HOT_LINEAR_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(6)
+    })
+}
+
 /// Maximum chained in-distribution `block_size=5` DSpark passes (`1..=3`,
 /// default `1`: single-pass adaptive `5 -> 7 -> 11` with `[t0, N×(k-1)]` + CPU
 /// `graft_tail` up to 15; `2..=3` enables single-anchor 5-row chaining).
@@ -173,6 +186,10 @@ impl DraftProposer for Draft {
         let plan = seq
             .as_ref()
             .and_then(|seq| seq.lock().expect("draft sequence").plan(position));
+        let use_linear_fast = self.tree_enabled()
+            && max_passes == 1
+            && last_accepted >= hot_linear_min_lever();
+        let pass_mode = if use_linear_fast { 0 } else { max_passes };
         let said = plan.as_ref().map(|_| {
             (
                 last_token,
@@ -180,14 +197,14 @@ impl DraftProposer for Draft {
                 batch_idx,
                 active_rows,
                 max_total,
-                max_passes,
+                pass_mode,
             )
         });
         self.agree(gpu, comm, Some(said), stream)?;
         let (Some(seq), Some(plan)) = (seq, plan) else {
             return Ok(Vec::new());
         };
-        if self.tree_enabled() {
+        if self.tree_enabled() && pass_mode > 0 {
             let mut chain = {
                 let mut seq = seq.lock().expect("draft sequence");
                 self.pass_tree(
@@ -226,6 +243,7 @@ impl DraftProposer for Draft {
             }
             return Ok(chain);
         }
+        *self.last_tree.lock().expect("dsv41 last_tree") = None;
         {
             let mut seq = seq.lock().expect("draft sequence");
             self.pass(
@@ -309,7 +327,7 @@ impl DraftAssist for Draft {
         let plan = seq.plan(len).with_context(|| {
             format!("deepseek_v41: a draft pass after {len} tokens, which this rank's layers have not run")
         })?;
-        if self.tree_enabled() {
+        if self.tree_enabled() && max_passes > 0 {
             let _ = self.pass_tree(
                 gpu,
                 Some(comm),

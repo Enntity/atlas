@@ -4241,6 +4241,154 @@ struct Dsv41MoeWideUnion {
     unsigned char mt_mask[512];    // 4-bit M-tile occupancy mask per active expert (M <= 64)
 };
 
+// Fused top-k pick + Dsv41MoeWideUnion build in 1 CTA (`1 <= M <= 64`,
+// `experts <= 512`, `top_k <= 8`) supporting TP-gathered `[PARTS, M, part_e]`
+// scores (`part_e > 0`) so `SPLIT_ROUTE` overlaps router gather + pick + union
+// on `sc.beside` behind `shared_up + shared_w2` on `stream` (-1.5..-2.0 ms/step
+// on C=4/C=8).
+extern "C" __global__ void __launch_bounds__(256) dsv41_moe_pick_union_wide(
+    const float* __restrict__ score,
+    const float* __restrict__ bias,
+    const float* __restrict__ bias_vl,
+    const unsigned int* __restrict__ token_ids,
+    unsigned int image_token_id,
+    Dsv41MoeWideUnion* __restrict__ u,
+    unsigned short* __restrict__ row_pair,
+    unsigned int M,
+    unsigned int experts,
+    unsigned int top_k,
+    float route_scale,
+    unsigned int part_e,
+    const unsigned long long* __restrict__ live_mask_ptr) {
+    atlas_pdl_enter_serial();
+    const unsigned long long live_mask = (live_mask_ptr != nullptr) ? *live_mask_ptr : ~0ull;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5, lane = tid & 31u;
+    __shared__ float s_b_def[512];
+    __shared__ float s_b_vl[512];
+    __shared__ unsigned int counts[512];
+    __shared__ unsigned int cursor[512];
+    __shared__ unsigned short s_chosen[64][8];
+    __shared__ float s_weights[64][8];
+
+    const bool check_vl = (bias_vl != nullptr && token_ids != nullptr && image_token_id != 0u);
+    for (unsigned int i = tid; i < experts; i += 256u) {
+        s_b_def[i] = __ldg(bias + i);
+        if (check_vl) s_b_vl[i] = __ldg(bias_vl + i);
+        counts[i] = 0u;
+    }
+    __syncthreads();
+
+    for (unsigned int r = warp; r < M; r += 8u) {
+        if (r < 64u && (((live_mask >> r) & 1ull) == 0ull)) {
+            if (lane < top_k) {
+                s_chosen[r][lane] = (unsigned short)0xFFFFu;
+                s_weights[r][lane] = 0.0f;
+            }
+            continue;
+        }
+        const bool use_vl = check_vl && (token_ids[r] == image_token_id);
+        const float* sb = use_vl ? s_b_vl : s_b_def;
+        unsigned int my_e;
+        float my_sc;
+        if (experts <= 128u) {
+            dsv41_pick_topk_warp<4>(score, sb, r, M, part_e, lane, experts, top_k, my_e, my_sc);
+        } else if (experts <= 384u) {
+            dsv41_pick_topk_warp<12>(score, sb, r, M, part_e, lane, experts, top_k, my_e, my_sc);
+        } else {
+            dsv41_pick_topk_warp<16>(score, sb, r, M, part_e, lane, experts, top_k, my_e, my_sc);
+        }
+        float sum = (lane < top_k) ? my_sc : 0.0f;
+        sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+        if (lane < top_k) {
+            const float inv = route_scale / (sum + 1e-20f);
+            s_chosen[r][lane] = (my_e < experts) ? (unsigned short)my_e : (unsigned short)0xFFFFu;
+            s_weights[r][lane] = (my_e < experts) ? (my_sc * inv) : 0.0f;
+        }
+        __syncwarp();
+        if (lane == 0u) {
+            // Sort row `r`'s picks in ascending expert order so downstream
+            // `pairs_sum_parts` sums experts in deterministic ascending order.
+            for (unsigned int k = 1u; k < top_k; ++k) {
+                const unsigned short ke = s_chosen[r][k];
+                const float kw = s_weights[r][k];
+                unsigned int at = k;
+                while (at > 0u && s_chosen[r][at - 1u] > ke) {
+                    s_chosen[r][at] = s_chosen[r][at - 1u];
+                    s_weights[r][at] = s_weights[r][at - 1u];
+                    --at;
+                }
+                s_chosen[r][at] = ke;
+                s_weights[r][at] = kw;
+            }
+            for (unsigned int k = 0u; k < top_k; ++k) {
+                const unsigned int e = (unsigned int)s_chosen[r][k];
+                if (e < experts) atomicAdd(&counts[e], 1u);
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        unsigned int n = 0u;
+        unsigned int acc = 0u;
+        for (unsigned int e = 0u; e < experts; ++e) {
+            const unsigned int c = counts[e];
+            if (c > 0u) {
+                u->experts[n] = (unsigned short)e;
+                u->pair_off[n] = (unsigned short)acc;
+                cursor[e] = acc;
+                acc += c;
+                ++n;
+            }
+        }
+        u->pair_off[n] = (unsigned short)acc;
+        u->num_active = n;
+        u->total_pairs = acc;
+    }
+    __syncthreads();
+    const unsigned int pairs = M * top_k;
+    for (unsigned int idx = tid; idx < pairs; idx += 256u) {
+        const unsigned int r = idx / top_k;
+        const unsigned int k = idx - r * top_k;
+        const unsigned int e = (unsigned int)s_chosen[r][k];
+        if (e < experts) {
+            const unsigned int p = atomicAdd(&cursor[e], 1u);
+            u->tok_list[p] = (unsigned short)r;
+            u->tok_w[p] = s_weights[r][k];
+            u->pair_of[idx] = (unsigned short)p;
+        } else {
+            u->pair_of[idx] = (unsigned short)0xFFFFu;
+        }
+    }
+    if (row_pair != nullptr) {
+        __syncthreads();
+        const unsigned int n_active = u->num_active;
+        uint4* rp4 = reinterpret_cast<uint4*>(row_pair);
+        const unsigned int total8 = n_active * 8u;
+        const uint4 empty = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        for (unsigned int idx = tid; idx < total8; idx += 256u) {
+            rp4[idx] = empty;
+        }
+        __syncthreads();
+        for (unsigned int ai = tid; ai < n_active; ai += 256u) {
+            const unsigned int p0 = (unsigned int)u->pair_off[ai];
+            const unsigned int p1 = (unsigned int)u->pair_off[ai + 1u];
+            unsigned int mask = 0u;
+            unsigned short* dst = row_pair + (size_t)ai * 64u;
+            for (unsigned int p = p0; p < p1; ++p) {
+                const unsigned int r = (unsigned int)u->tok_list[p];
+                if (r < 64u) {
+                    dst[r] = (unsigned short)p;
+                    mask |= (1u << (r >> 4));
+                }
+            }
+            u->mt_mask[ai] = (unsigned char)mask;
+        }
+    }
+}
+
 // Build Dsv41MoeWideUnion (+ optional `[512][64]` `row_pair` lookup for M <= 64) in 1 CTA.
 extern "C" __global__ void __launch_bounds__(256) dsv41_moe_union_wide(
     const unsigned int* __restrict__ chosen,

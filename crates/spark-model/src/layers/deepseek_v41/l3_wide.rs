@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! 100% GPU-resident Wide SM121 L3 MoE launchers (`17 <= M <= 128`, zero host
-//! sync, zero 128-row padding waste, single `all_reduce_bf16`).
+//! 100% GPU-resident Wide SM121 L3 MoE launchers (`17 <= M <= 256`, zero host
+//! sync, zero 128-row padding waste, single `all_reduce_bf16`), handing larger
+//! multi-prompt prefills to the CUDA 13.5 `PREFILL_FAST` + `w1w3_ef` pipeline
+//! (informed by GB10 SM121 prefill/wide-M studies in `knapcio/ds41-fast` and
+//! `christopherowen/spark-ds41f`).
 
 use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
@@ -16,13 +19,13 @@ use super::weights::{ExpertSlab, Slice};
 pub const L3_WIDE_L1_MAX_M: usize = 64;
 
 /// Maximum row count served by the 100% GPU-resident Wide L3 MoE kernels.
-/// Covers C=1..C=4 short prefill bursts (148..640 tokens, beating bulk prefill
-/// by -51 ms at M=593), while handing C=8 (1192 tokens) to `PREFILL_FAST` +
-/// `w1w3_ef` (-219 ms vs L3_WIDE at M=1192).
-pub const L3_WIDE_MAX_M: usize = 640;
+/// Covers all C=1..C=16 multi-seq verify (`M <= 128`) and single-prompt short
+/// prefill (`<= 256`), while handing multi-prompt prefill (`C=2` 296 / `C=4`
+/// 593 / `C=8` 1192 rows) to CUDA 13.5 `PREFILL_FAST` + `w1w3_ef`.
+pub const L3_WIDE_MAX_M: usize = 256;
 
-/// Maximum `(row, chosen_expert)` pairs supported by `Dsv41MoeWideUnion` (`640 * 6 = 3840 <= 4096`).
-pub const L3_WIDE_MAX_PAIRS: usize = 4096;
+/// Maximum `(row, chosen_expert)` pairs supported by `Dsv41MoeWideUnion` (`256 * 6 = 1536 <= 2048`).
+pub const L3_WIDE_MAX_PAIRS: usize = 2048;
 
 /// Minimum row count `M` in `17..=64` to prefer expert-major W2 (`dsv41_moe_down_wide_mx`,
 /// 271.5 GB/s contiguous DRAM streaming) over N-major fused W2 (`dsv41_moe_down_w9_wide_mx`).
@@ -47,17 +50,57 @@ pub fn wide_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("ATLAS_DSV41_NO_L3_WIDE").is_none())
 }
 
-/// Routed Wide SM121 L3 MoE (`17 <= m <= 128`): GPU CSR union -> fused
-/// `w1/w3 + SwiGLU + MXFP8` -> register-resident `w2` -> `pairs_sum_parts`
-/// combining `shared_out [m, hidden]` directly into `SublayerParts [4, m, hidden/4]`.
+/// Fused top-k pick + `Dsv41MoeWideUnion` build in 1 CTA (`1 <= m <= 64`).
+/// `part_e == 0`: contiguous `[m, experts]`; `part_e > 0`: TP-gathered `[PARTS, m, part_e]`.
 #[allow(clippy::too_many_arguments)]
-pub fn moe_wide_mx(
+pub fn moe_pick_union_wide(
+    gpu: &dyn GpuBackend,
+    k: &L3Kernels,
+    sc: &L3Scratch,
+    scores: DevicePtr,
+    bias: DevicePtr,
+    bias_vl: DevicePtr,
+    token_ids: DevicePtr,
+    image_token_id: u32,
+    row_pair: DevicePtr,
+    m: usize,
+    part_e: usize,
+    s: &Shape,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        (1..=L3_WIDE_L1_MAX_M).contains(&m) && s.experts <= L3_WIDE_MAX_EXPERTS && s.top_k <= 8,
+        "dsv41_moe_pick_union_wide: m={m} experts={} top_k={}",
+        s.experts,
+        s.top_k
+    );
+    KernelLaunch::new(gpu, k.moe_pick_union_wide)
+        .grid([1, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(scores)
+        .arg_ptr(bias)
+        .arg_ptr(bias_vl)
+        .arg_ptr(token_ids)
+        .arg_u32(image_token_id)
+        .arg_ptr(sc.moe_union)
+        .arg_ptr(row_pair)
+        .arg_u32(m as u32)
+        .arg_u32(s.experts as u32)
+        .arg_u32(s.top_k as u32)
+        .arg_f32(s.route_scale)
+        .arg_u32(part_e as u32)
+        .arg_ptr(sc.live_mask)
+        .launch(stream)
+}
+
+/// Routed Wide SM121 L3 MoE (`17 <= m <= 640`) assuming `sc.moe_union` is
+/// already populated (either by `moe_union_wide` or overlapped `moe_pick_union_wide`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_wide_routed_mx(
     gpu: &dyn GpuBackend,
     k: &L3Kernels,
     sc: &L3Scratch,
     slab: &ExpertSlab,
-    chosen: DevicePtr,
-    weights: DevicePtr,
     shared_out: DevicePtr,
     out_parts: DevicePtr,
     m: usize,
@@ -67,31 +110,6 @@ pub fn moe_wide_mx(
     let (slab_data, slab_scales) = slab.layout();
     let inter_part = (slab_data * 2) / s.hidden;
     let pairs = m * s.top_k;
-    ensure!(
-        (L3_DECODE_MAX_M + 1..=L3_WIDE_MAX_M).contains(&m)
-            && pairs <= L3_WIDE_MAX_PAIRS
-            && s.experts <= L3_WIDE_MAX_EXPERTS
-            && slab.l3
-            && inter_part.is_multiple_of(64)
-            && s.hidden.is_multiple_of(64)
-            && (s.hidden / PARTS).is_multiple_of(8),
-        "dsv41_moe_wide_mx: m={m} pairs={pairs} experts={} l3={} inter_part={inter_part} hidden={}",
-        s.experts,
-        slab.l3,
-        s.hidden
-    );
-    KernelLaunch::new(gpu, k.moe_union_wide)
-        .grid([1, 1, 1])
-        .block([256, 1, 1])
-        .arg_ptr(chosen)
-        .arg_ptr(weights)
-        .arg_ptr(sc.moe_union)
-        .arg_ptr(DevicePtr::NULL)
-        .arg_u32(m as u32)
-        .arg_u32(s.top_k as u32)
-        .arg_u32(s.experts as u32)
-        .arg_ptr(sc.live_mask)
-        .launch(stream)?;
     let max_active = pairs.min(s.experts);
     let null = DevicePtr::NULL;
     KernelLaunch::new(gpu, k.moe_up_mx_wide)
@@ -155,6 +173,54 @@ pub fn moe_wide_mx(
         .launch(stream)
 }
 
+/// Routed Wide SM121 L3 MoE (`17 <= m <= 128`): GPU CSR union -> fused
+/// `w1/w3 + SwiGLU + MXFP8` -> register-resident `w2` -> `pairs_sum_parts`
+/// combining `shared_out [m, hidden]` directly into `SublayerParts [4, m, hidden/4]`.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_wide_mx(
+    gpu: &dyn GpuBackend,
+    k: &L3Kernels,
+    sc: &L3Scratch,
+    slab: &ExpertSlab,
+    chosen: DevicePtr,
+    weights: DevicePtr,
+    shared_out: DevicePtr,
+    out_parts: DevicePtr,
+    m: usize,
+    s: &Shape,
+    stream: u64,
+) -> Result<()> {
+    let (slab_data, _) = slab.layout();
+    let inter_part = (slab_data * 2) / s.hidden;
+    let pairs = m * s.top_k;
+    ensure!(
+        (L3_DECODE_MAX_M + 1..=L3_WIDE_MAX_M).contains(&m)
+            && pairs <= L3_WIDE_MAX_PAIRS
+            && s.experts <= L3_WIDE_MAX_EXPERTS
+            && slab.l3
+            && inter_part.is_multiple_of(64)
+            && s.hidden.is_multiple_of(64)
+            && (s.hidden / PARTS).is_multiple_of(8),
+        "dsv41_moe_wide_mx: m={m} pairs={pairs} experts={} l3={} inter_part={inter_part} hidden={}",
+        s.experts,
+        slab.l3,
+        s.hidden
+    );
+    KernelLaunch::new(gpu, k.moe_union_wide)
+        .grid([1, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(chosen)
+        .arg_ptr(weights)
+        .arg_ptr(sc.moe_union)
+        .arg_ptr(DevicePtr::NULL)
+        .arg_u32(m as u32)
+        .arg_u32(s.top_k as u32)
+        .arg_u32(s.experts as u32)
+        .arg_ptr(sc.live_mask)
+        .launch(stream)?;
+    moe_wide_routed_mx(gpu, k, sc, slab, shared_out, out_parts, m, s, stream)
+}
+
     /// Run M-split fused L1 shared-expert gate/up + SwiGLU -> MXFP8 (`17 <= m <= 64`).
 #[allow(clippy::too_many_arguments)]
 pub fn moe_shared_up_wide_mx(
@@ -182,6 +248,80 @@ pub fn moe_shared_up_wide_mx(
         .arg_u32(inter_part as u32)
         .arg_u32(s.hidden as u32)
         .arg_f32(s.swiglu_limit)
+        .launch(stream)
+}
+
+/// Routed + fused-down half of [`moe_wide_fused_mx`] assuming `sc.moe_union`,
+/// `sc.wide_row_pair`, and `sc.shared_q`/`sc.shared_sf` are already populated.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_wide_fused_routed_mx(
+    gpu: &dyn GpuBackend,
+    k: &L3Kernels,
+    sc: &L3Scratch,
+    slab: &ExpertSlab,
+    shared_l1: [Slice; 3],
+    out_parts: DevicePtr,
+    m: usize,
+    s: &Shape,
+    stream: u64,
+) -> Result<()> {
+    let (slab_data, slab_scales) = slab.layout();
+    let inter_part = (slab_data * 2) / s.hidden;
+    let max_active = (m * s.top_k).min(s.experts);
+    let null = DevicePtr::NULL;
+    KernelLaunch::new(gpu, k.moe_up_mx_wide)
+        .grid([(inter_part / 32) as u32, max_active as u32, 1])
+        .block([256, 1, 1])
+        .arg_ptr(sc.act_q)
+        .arg_ptr(sc.act_sf)
+        .arg_ptr(slab.base)
+        .arg_ptr(sc.moe_union)
+        .arg_ptr(null)
+        .arg_ptr(null)
+        .arg_ptr(null)
+        .arg_ptr(null)
+        .arg_ptr(sc.inner_q)
+        .arg_ptr(sc.inner_sf)
+        .arg_ptr(null)
+        .arg_ptr(null)
+        .arg_u32(m as u32)
+        .arg_u32(inter_part as u32)
+        .arg_u32(s.hidden as u32)
+        .arg_u64(slab.stride() as u64)
+        .arg_u32(slab_data as u32)
+        .arg_u32(slab_scales as u32)
+        .arg_f32(s.swiglu_limit)
+        .arg_ptr(slab.scale_code)
+        .arg_u32(slab.code_mat_stride as u32)
+        .arg_ptr(slab.scale_exc)
+        .launch(stream)?;
+    let (down_kern, down_blk) = if inter_part == 768 {
+        (k.moe_down_w12_wide_mx, 384u32)
+    } else {
+        (k.moe_down_w9_wide_mx, 288u32)
+    };
+    KernelLaunch::new(gpu, down_kern)
+        .grid([(s.hidden / 16) as u32, 1, 1])
+        .block([down_blk, 1, 1])
+        .arg_ptr(sc.inner_q)
+        .arg_ptr(sc.inner_sf)
+        .arg_ptr(sc.shared_q)
+        .arg_ptr(sc.shared_sf)
+        .arg_ptr(slab.base)
+        .arg_ptr(sc.moe_union)
+        .arg_ptr(sc.wide_row_pair)
+        .arg_ptr(shared_l1[2].data)
+        .arg_ptr(shared_l1[2].scales)
+        .arg_ptr(out_parts)
+        .arg_u32(m as u32)
+        .arg_u32(s.hidden as u32)
+        .arg_u32(inter_part as u32)
+        .arg_u64(slab.stride() as u64)
+        .arg_u32(slab_data as u32)
+        .arg_u32(slab_scales as u32)
+        .arg_ptr(slab.scale_code)
+        .arg_u32(slab.code_mat_stride as u32)
+        .arg_ptr(slab.scale_exc)
         .launch(stream)
 }
 

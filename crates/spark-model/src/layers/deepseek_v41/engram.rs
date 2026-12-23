@@ -4,7 +4,14 @@
 //! n-gram hash ids fetch rows of a table, a projection turns the rows into a
 //! key per copy of the stream and one value, and the value is added into
 //! each copy through a gate that compares the copy with its key (`Engram` in
-//! the release's `inference/model.py`).
+//! DeepSeek's MIT-licensed reference `inference/engram.py` / `inference/model.py`).
+//!
+//! For small-batch decode (`1 <= tokens <= 64`), the lossless distributed
+//! Engram gate path (`apply_distributed_decode_gate`) splits the `[5*H, 6144]`
+//! projection across ranks (TP=3 and TP=4) and gathers only the `[V_local, 48B]`
+//! partial inner products `(hh, kk, hk)` — inspired by distributed Engram
+//! communication reductions explored across community GB10 engines (including
+//! `knapcio/ds41-fast`).
 //!
 //! The table is 384 million rows of 256 FP8 values, 101 GB a layer. This
 //! takes the rows a token reads, as the table stores them and wherever they
@@ -71,6 +78,10 @@ pub struct EngramWeights {
     pub weight: DevicePtr,
     /// Rows a token reads: one per n-gram size and hash head.
     pub columns: usize,
+    /// True when `wkv_l1[held.first]` stores 5 stacked slices of `d_range`
+    /// (`[K0..K3, V]`) for the lossless Distributed Engram Gate (`5×` smaller
+    /// collective on TP=4 and `10×` less wire traffic vs TP=3 AllReduce).
+    pub dist_gate: bool,
 }
 
 impl EngramWeights {
@@ -95,15 +106,47 @@ impl EngramWeights {
         let (mut wkv, mut wkv_l1, mut gemm): (Parted, Parted, _) =
             ([None; PARTS], [None; PARTS], [None; PARTS]);
         let mut gemm_whole = None;
+        let can_dist_gate = held.count == 1
+            && !held.is_whole()
+            && l3::enabled()
+            && shape.hc.copies == 4
+            && shape.hidden.is_multiple_of(32)
+            && (shape.hidden / 8) <= 640
+            && (shape.hidden / 8).is_multiple_of(32)
+            && k.is_multiple_of(64);
+        let mut dist_gate = false;
+        let build_dist_wkv_l1 = |lk: &L3Kernels, at: usize| -> Result<Slice> {
+            let d_range = held.padded_row_range(shape.hidden, 16, at);
+            let d_local = d_range.len();
+            let rows_local = 5 * d_local;
+            let tmp = Slice {
+                data: gpu.alloc(rows_local * k)?,
+                scales: gpu.alloc(rows_local * (k / 32))?,
+            };
+            for c in 0..5 {
+                let src = whole.rows_from(c * shape.hidden + d_range.start);
+                gpu.copy_d2d(src.data, tmp.data.offset(c * d_local * k), d_local * k)?;
+                gpu.copy_d2d(
+                    src.scales,
+                    tmp.scales.offset(c * d_local * (k / 32)),
+                    d_local * (k / 32),
+                )?;
+            }
+            let tiled = l3::alloc_l1_fp8(gpu, lk, tmp, rows_local, k, stream)?;
+            gpu.synchronize(stream)?;
+            gpu.free(tmp.data)?;
+            gpu.free(tmp.scales)?;
+            Ok(tiled)
+        };
         if held.is_three() {
             // 3-rank hybrid Engram:
-            //   - decode (`tokens <= 64`): column-split `wkv_l1` `[25600, 2048]`
-            //     reads 3× fewer weight bytes with zero input gather.
+            //   - decode (`tokens <= 64`): Distributed Engram Gate `wkv_l1`
+            //     `[5 * d_local, 6144]` computes local `(hh, kk, hk)` + `V_local`
+            //     and gathers only `3472 B/tok` (10× less wire traffic vs BF16 AR).
             //   - prefill (`tokens > 64`): Token-Owner `gemm_whole` `[25600, 6144]`
             //     routes raw FP8 table rows (`264 B/col`, 24× smaller than BF16
             //     `25600`-wide output) to row owners and eliminates BF16 RS.
             let k_local = held.part_even(k);
-            let slice_kernel = gpu.kernel("dsv41_parts", "dsv41_slice_columns")?;
             let l3_k = if l3::enabled() && rows.is_multiple_of(8) && k_local.is_multiple_of(64) {
                 Some(L3Kernels::load(gpu)?)
             } else {
@@ -113,53 +156,56 @@ impl EngramWeights {
             if gemms() {
                 gemm_whole = Some(operand(gpu, whole.rows_from(0), rows, k, stream)?);
             }
-            for at in held.range() {
-                let col_range = held.even_range(k, at);
-                let slice = Slice {
-                    data: gpu.alloc(rows * k_local)?,
-                    scales: gpu.alloc(rows * k_local / 32)?,
-                };
-                parts::slice_columns(
-                    gpu,
-                    slice_kernel,
-                    whole.w.data,
-                    slice.data,
-                    rows,
-                    k,
-                    col_range.start,
-                    k_local,
-                    stream,
-                )?;
-                parts::slice_columns(
-                    gpu,
-                    slice_kernel,
-                    whole.w.scales,
-                    slice.scales,
-                    rows,
-                    k / 32,
-                    col_range.start / 32,
-                    k_local / 32,
-                    stream,
-                )?;
-                if let Some(lk) = &l3_k {
-                    wkv_l1[at] = Some(l3::alloc_l1_fp8(gpu, lk, slice, rows, k_local, stream)?);
-                }
-                if wkv_l1[at].is_some() && gemm_whole.is_some() {
-                    // `wkv_l1` covers 1..=L3_WIDE_L1_MAX_M (64) and `gemm_whole`
-                    // covers >= GEMM_ROWS (16); row-major `wkv[at]` is unreachable
-                    // (~54 MiB/layer reclaimed).
-                    gpu.synchronize(stream)?;
-                    gpu.free(slice.data)?;
-                    gpu.free(slice.scales)?;
-                } else {
-                    wkv[at] = Some(slice);
+            if can_dist_gate && let Some(lk) = &l3_k {
+                let at = held.first;
+                wkv_l1[at] = Some(build_dist_wkv_l1(lk, at)?);
+                dist_gate = true;
+            } else {
+                let slice_kernel = gpu.kernel("dsv41_parts", "dsv41_slice_columns")?;
+                for at in held.range() {
+                    let col_range = held.even_range(k, at);
+                    let slice = Slice {
+                        data: gpu.alloc(rows * k_local)?,
+                        scales: gpu.alloc(rows * k_local / 32)?,
+                    };
+                    parts::slice_columns(
+                        gpu,
+                        slice_kernel,
+                        whole.w.data,
+                        slice.data,
+                        rows,
+                        k,
+                        col_range.start,
+                        k_local,
+                        stream,
+                    )?;
+                    parts::slice_columns(
+                        gpu,
+                        slice_kernel,
+                        whole.w.scales,
+                        slice.scales,
+                        rows,
+                        k / 32,
+                        col_range.start / 32,
+                        k_local / 32,
+                        stream,
+                    )?;
+                    if let Some(lk) = &l3_k {
+                        wkv_l1[at] = Some(l3::alloc_l1_fp8(gpu, lk, slice, rows, k_local, stream)?);
+                    }
+                    if wkv_l1[at].is_some() && gemm_whole.is_some() {
+                        gpu.synchronize(stream)?;
+                        gpu.free(slice.data)?;
+                        gpu.free(slice.scales)?;
+                    } else {
+                        wkv[at] = Some(slice);
+                    }
                 }
             }
         } else {
-            // 1/2/4-rank row-split for decode (`tokens <= 64`), plus Token-Owner
-            // `gemm_whole` on TP=4 (`held.count == 1 && !held.is_whole()`) so
-            // prefill uses 1 raw-FP8 `owned::to_owners` collective instead of
-            // AllGather + 4x unpack + second AlltoAll (~90 ms faster at 32k!).
+            // 1/2/4-rank row-split for decode (`tokens <= 64`, Distributed Engram
+            // Gate on TP=4 cuts the output gather 5×), plus Token-Owner `gemm_whole`
+            // on TP=4 (`held.count == 1 && !held.is_whole()`) for prefill.
             let part_rows = rows / PARTS;
             let l3_k = if l3::enabled() && part_rows.is_multiple_of(8) && k.is_multiple_of(64) {
                 Some(L3Kernels::load(gpu)?)
@@ -180,7 +226,12 @@ impl EngramWeights {
                 gpu.copy_d2d(from.scales, slice.scales, part_rows * k / 32)?;
                 wkv[at] = Some(slice);
                 if let Some(lk) = &l3_k {
-                    wkv_l1[at] = Some(l3::alloc_l1_fp8(gpu, lk, slice, part_rows, k, stream)?);
+                    if can_dist_gate {
+                        wkv_l1[at] = Some(build_dist_wkv_l1(lk, at)?);
+                        dist_gate = true;
+                    } else {
+                        wkv_l1[at] = Some(l3::alloc_l1_fp8(gpu, lk, slice, part_rows, k, stream)?);
+                    }
                 }
                 if gemms() {
                     gemm[at] = Some(operand(gpu, slice, part_rows, k, stream)?);
@@ -222,6 +273,7 @@ impl EngramWeights {
             rows,
             k,
             weight,
+            dist_gate,
         })
     }
 }
@@ -263,7 +315,7 @@ impl Engram {
         } else {
             weights.k
         };
-        let act_k = if held.is_three() && weights.gemm_whole.is_some() {
+        let act_k = if weights.dist_gate || (held.is_three() && weights.gemm_whole.is_some()) {
             weights.k
         } else {
             local_k
@@ -430,7 +482,114 @@ impl Engram {
         let per = self.per_part();
         let (width, part_n) = (per * ENGRAM_DIM, w.rows / PARTS);
         let use_l1 = (1..=L3_WIDE_L1_MAX_M).contains(&tokens)
+            && (!w.dist_gate || owned.is_none())
             && self.held.range().all(|p| w.wkv_l1[p].is_some());
+        if use_l1 && w.dist_gate {
+            // Lossless Distributed Engram Gate (TP=3 & TP=4 decode/verify,
+            // `1 <= tokens <= 64`): gather raw 264B/col FP8 rows, project local
+            // `[5 * d_local, 6144]` slices, reduce local `(hh, kk, hk)` partials
+            // in FP32, gather only `[V_local, 48B]` (`5×` smaller than full `kv`,
+            // `10×` less wire traffic vs TP=3 BF16 AllReduce), and gate in place.
+            const REC_BYTES: usize = ENGRAM_DIM + ENGRAM_DIM / ENGRAM_SCALE_GROUP;
+            let part = self.held.first;
+            let raw_bytes = tokens * per * REC_BYTES;
+            side::engram_pack_fp8(
+                gpu,
+                k.side.engram_pack_fp8,
+                rows,
+                scales,
+                row_slots,
+                scale_slots,
+                b.values.offset(part * raw_bytes),
+                tokens * per,
+                stream,
+            )?;
+            if let Some(ev) = after_rows {
+                gpu.record_event(ev, stream)?;
+            }
+            parts::gather(
+                gpu,
+                comm,
+                self.held,
+                b.values,
+                b.gather_recv,
+                raw_bytes,
+                raw_bytes,
+                stream,
+            )?;
+            side::engram_unpack_fp8_strided(
+                gpu,
+                k.side.engram_unpack_fp8_strided,
+                b.values,
+                b.act_q,
+                b.act_sf,
+                tokens,
+                tokens,
+                0,
+                self.held.total,
+                per,
+                stream,
+            )?;
+            let d_range = self.held.padded_row_range(s.hidden, 16, part);
+            let d_local = d_range.len();
+            let d_stride = self.held.padded_row_stride(s.hidden, 16);
+            let w_l1 = w.wkv_l1[part].context("held dist-gate L1 Engram wkv")?;
+            let kv_local = b.gather_recv;
+            l3::fp8_gemv_mx(
+                gpu,
+                &k.l3,
+                b.act_q,
+                b.act_sf,
+                w_l1,
+                kv_local,
+                tokens,
+                5 * d_local,
+                w.k,
+                5 * d_local,
+                GemvOutMode::Bf16RowMajor,
+                stream,
+            )?;
+            let pack_rec = d_stride * 2 + 48;
+            let slice_bytes = tokens * pack_rec;
+            side::engram_partial_pack(
+                gpu,
+                k.side.engram_partial_pack,
+                streams,
+                kv_local,
+                w.weight,
+                b.kv.offset(part * slice_bytes),
+                tokens,
+                s.hidden,
+                d_range.start,
+                d_local,
+                d_stride,
+                stream,
+            )?;
+            parts::gather(
+                gpu,
+                comm,
+                self.held,
+                b.kv,
+                b.gather_recv,
+                slice_bytes,
+                slice_bytes,
+                stream,
+            )?;
+            return side::engram_gate_apply(
+                gpu,
+                k.side.engram_gate_apply,
+                streams,
+                b.kv,
+                token_ids.unwrap_or(DevicePtr::NULL),
+                s.image_token_id,
+                tokens,
+                s.hidden,
+                d_stride,
+                self.held.total,
+                s.norm_eps,
+                stream,
+            );
+        }
         let use_gemm = !use_l1
             && tokens >= GEMM_ROWS
             && if self.held.is_three() {

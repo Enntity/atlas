@@ -275,28 +275,59 @@ impl Block {
         }
 
         let began = profile::begin(gpu, stream)?;
-        for group in 0..CQ_GROUPS {
-            let block = g.wo_a[group].as_ref().context("cqsp64 wo_a group")?;
-            let act = MxAct {
-                q: codes.offset(group * code_stride),
-                sf: sfs.offset(group * sf_stride),
-            };
-            block.gemm(
-                act,
-                sc.o_low.offset(group * kept * s.o_rank * 2),
+        static WO_A_CUBLAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let force_wo_a_cublas = *WO_A_CUBLAS
+            .get_or_init(|| std::env::var("ATLAS_DSV41_WO_A_CUBLAS").as_deref() == Ok("1"));
+        let act = if !force_wo_a_cublas
+            && s.o_groups == CQ_GROUPS
+            && s.o_rank > 0
+            && s.o_rank.is_multiple_of(128)
+            && group_in == 4096
+            && kept >= 256
+        {
+            let (act_q, act_sf) = sc.gemm.act_ptrs();
+            cq.wo_a_grouped(
+                gpu,
+                codes,
+                sfs,
+                w.wo_a.w.data,
+                w.wo_a.w.scales,
+                act_q,
+                act_sf,
+                0,
                 kept,
+                code_stride,
+                sf_stride,
+                s.o_rank,
                 stream,
             )?;
-        }
-        let low_in = Input {
-            x: sc.o_low,
-            stride: s.o_rank,
-            piece: s.o_rank,
-            piece_stride: kept * s.o_rank,
+            MxAct {
+                q: act_q,
+                sf: act_sf,
+            }
+        } else {
+            for group in 0..CQ_GROUPS {
+                let block = g.wo_a[group].as_ref().context("cqsp64 wo_a group")?;
+                let act = MxAct {
+                    q: codes.offset(group * code_stride),
+                    sf: sfs.offset(group * sf_stride),
+                };
+                block.gemm(
+                    act,
+                    sc.o_low.offset(group * kept * s.o_rank * 2),
+                    kept,
+                    stream,
+                )?;
+            }
+            let low_in = Input {
+                x: sc.o_low,
+                stride: s.o_rank,
+                piece: s.o_rank,
+                piece_stride: kept * s.o_rank,
+            };
+            sc.gemm
+                .quantize(gpu, low_in, kept, CQ_GROUPS * s.o_rank, stream)?
         };
-        let act = sc
-            .gemm
-            .quantize(gpu, low_in, kept, CQ_GROUPS * s.o_rank, stream)?;
         let part_n = s.hidden / PARTS;
         for (part, block) in g.wo_b.iter().flatten().enumerate() {
             let out = sc.attn_out.offset((part * rows + at) * part_n * 2);

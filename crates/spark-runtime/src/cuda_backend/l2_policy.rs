@@ -20,9 +20,11 @@ const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: u32 = 6;
 /// `CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW`.
 #[cfg(not(atlas_scale))]
 const CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW: u32 = 1;
-/// `CU_ACCESS_PROPERTY_STREAMING` / `CU_ACCESS_PROPERTY_PERSISTING`.
+/// `CU_ACCESS_PROPERTY_NORMAL` / `CU_ACCESS_PROPERTY_PERSISTING`.
+/// Misses MUST stay `NORMAL` (not `STREAMING`) so non-pinned weight tiles
+/// (`W2` across M-tiles) keep sharing the remaining normal L2 partition.
 #[cfg(not(atlas_scale))]
-const CU_ACCESS_PROPERTY_STREAMING: u32 = 1;
+const CU_ACCESS_PROPERTY_NORMAL: u32 = 0;
 #[cfg(not(atlas_scale))]
 const CU_ACCESS_PROPERTY_PERSISTING: u32 = 2;
 /// GB10 safe persisting L2 partition ceiling (13 MiB; >=14 MiB hits a 3.6x L2 cliff
@@ -88,7 +90,7 @@ pub(super) fn set_window(stream: u64, ptr: DevicePtr, bytes: usize, capturing: b
                 0.0
             },
             hit_prop: CU_ACCESS_PROPERTY_PERSISTING,
-            miss_prop: CU_ACCESS_PROPERTY_STREAMING,
+            miss_prop: CU_ACCESS_PROPERTY_NORMAL,
             _pad: [0u32; 9],
         };
         unsafe {

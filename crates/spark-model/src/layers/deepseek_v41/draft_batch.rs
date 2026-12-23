@@ -489,7 +489,9 @@ impl Draft {
             None
         };
 
-        let batch_rows = if num_drafts > self.rows && batch <= 2 {
+        let batch_rows = if num_drafts > self.rows
+            && batch * MAX_BATCH_WIDE_ROWS <= l3::L3_WIDE_L1_MAX_M
+        {
             MAX_BATCH_WIDE_ROWS
         } else {
             self.rows
@@ -536,10 +538,10 @@ impl Draft {
                 .map_or(true, |t| t > 0.0)
                 || std::env::var("ATLAS_MTP_DCUT_ADAPTIVE").as_deref() == Ok("1")
         });
-        // DeadRows disables itself at C<=2 (`dead_rows_tau(<= 2) -> None`), so
-        // only defer batch pruning to `mtp_dcut` when `batch >= 3`; C=2 runs
-        // `gate_choice` directly here and stays inside `M <= 16` fast L3 MoE.
-        let dcut_handles_batch = out_conf.is_some() && dead_rows_on && batch >= 3;
+        // Defer batch pruning to `mtp_dcut` for all `batch >= 2` when DeadRows
+        // is active so `C=2`, `C=4`, and `C=8` all use the exact 248 GB/s physics
+        // optimizer and compact CUDA-graph buckets `{8, 12, 16, 20, 24, ...}`.
+        let dcut_handles_batch = out_conf.is_some() && dead_rows_on && batch >= 2;
         for i in 0..batch {
             let base = i * batch_rows;
             let mut d: Vec<u32> = all_drafts[base..base + active_markov]

@@ -380,13 +380,16 @@ impl Scratch {
             .map_or(rows, |b| {
                 b.from.max(super::moe_grouped::DEVICE_ROWS).min(rows)
             });
-        // MoE-only buffers (`inner_parts`, `shared_gate_up`, `route_scores`)
-        // and Indexer-only score buffers (`scores_f32`, `scores`) never overlap
-        // with Attention (`attended`) or with each other; alias them into
-        // `attended` when large enough (saves ~650-850 MiB at prefill sizes).
+        // MoE-only buffers (`inner_parts`, `shared_gate_up`) and Indexer-only
+        // score buffers (`scores_f32`, `scores`) never overlap with Attention
+        // (`attended`) or with each other; alias them into `attended` when
+        // large enough (saves ~600-800 MiB at prefill sizes).
+        // `route_scores` is NOT aliased into `attended` because `block_pipe`
+        // writes `route_scores` during its 4-quarter loop while `attended`
+        // still holds live CQSP-64 `(codes, sfs)` for later quarters.
         // When `has_expert_gemm` is active, large batches store FP8 codes+scales
         // (`Sent::new`, 1.03125 B/elem) rather than BF16 (2 B/elem), keeping
-        // Rank 0's `moe_alias_need` (`385 MiB`) inside its `537 MiB` `attended`.
+        // Rank 0's `moe_alias_need` (`270 MiB`) inside its `537 MiB` `attended`.
         let align256 = |n: usize| n.next_multiple_of(256);
         let inner_bytes = if has_expert_gemm {
             let sent_bytes =
@@ -398,18 +401,14 @@ impl Scratch {
         };
         let shared_gu_bytes = rows * 2 * inter_part * 2;
         let route_bytes = rows * s.experts * 4;
-        let moe_alias_need = align256(inner_bytes) + align256(shared_gu_bytes) + route_bytes;
-        let (inner_parts, shared_gate_up, route_scores) = if moe_alias_need <= attended_bytes {
+        let moe_alias_need = align256(inner_bytes) + shared_gu_bytes;
+        let (inner_parts, shared_gate_up) = if moe_alias_need <= attended_bytes {
             let off_gu = align256(inner_bytes);
-            let off_rt = off_gu + align256(shared_gu_bytes);
-            (attended, attended.offset(off_gu), attended.offset(off_rt))
+            (attended, attended.offset(off_gu))
         } else {
-            (
-                gpu.alloc(inner_bytes)?,
-                gpu.alloc(shared_gu_bytes)?,
-                gpu.alloc(route_bytes)?,
-            )
+            (gpu.alloc(inner_bytes)?, gpu.alloc(shared_gu_bytes)?)
         };
+        let route_scores = gpu.alloc(route_bytes)?;
         let scores_f32_bytes = score_rows * max_groups * 4;
         let scores_bf16_bytes = score_rows * max_groups * 2;
         let (scores_f32, scores) = if align256(scores_f32_bytes) + scores_bf16_bytes

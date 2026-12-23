@@ -313,16 +313,89 @@ impl TransformerLayer for Layer {
         if chunks.is_empty() {
             self.block.flush_pending_expand(ctx.gpu, stream)?;
         }
-        let defer = !self.last && chunks.len() == 1;
-        for (first, rows) in chunks {
+        // When an owned prefill prompt isn't aligned to `world * 8` (e.g. 31,544 ->
+        // [(0, 31536), (31536, 8)]), keep Chunk 0's `defer_expand` active across
+        // tiny Chunk 1 (`rem <= 32`, `can_async_hc == true`) by spilling only the
+        // `<= 330 KiB` prefix of `sc.moe_out`/`sc.post`/`sc.comb` into idle
+        // `sc.attn_partial` (`5 MiB`) for Chunk 1's duration (~2 us vs -75..83 ms saved!).
+        let preserve_tail = !self.last
+            && chunks.len() == 2
+            && chunks[1].1 <= 32
+            && self.owned(chunks[0].1, ctx).is_some()
+            && self.owned(chunks[1].1, ctx).is_none()
+            && self.block.can_async_hc(chunks[1].1, None);
+        let defer_first = !self.last && (chunks.len() == 1 || preserve_tail);
+        for (ci, &(first, rows)) in chunks.iter().enumerate() {
             let at = hidden.offset(first * width);
+            if ci == 1 && preserve_tail {
+                let shared = &self.block.shared;
+                let (s, sc) = (&shared.shape, &shared.scratch);
+                let saved = shared
+                    .handoff
+                    .lock()
+                    .expect("handoff")
+                    .pending_expand
+                    .take();
+                let (out_b, post_off, post_b, comb_off, comb_b) = {
+                    let ob = rows * s.hidden * 2;
+                    let po = (ob + 255) & !255;
+                    let pb = rows * s.hc.copies * 4;
+                    let co = (po + pb + 255) & !255;
+                    let cb = rows * s.hc.copies * s.hc.copies * 4;
+                    (ob, po, pb, co, cb)
+                };
+                if saved.is_some() {
+                    ctx.gpu
+                        .copy_d2d_async(sc.moe_out, sc.attn_partial, out_b, stream)?;
+                    ctx.gpu.copy_d2d_async(
+                        sc.post,
+                        sc.attn_partial.offset(post_off),
+                        post_b,
+                        stream,
+                    )?;
+                    ctx.gpu.copy_d2d_async(
+                        sc.comb,
+                        sc.attn_partial.offset(comb_off),
+                        comb_b,
+                        stream,
+                    )?;
+                }
+                self.run_with(
+                    at,
+                    rows,
+                    state,
+                    seq_len_start + first,
+                    skip_compress,
+                    false,
+                    ctx,
+                    stream,
+                )?;
+                if let Some(p) = saved {
+                    ctx.gpu
+                        .copy_d2d_async(sc.attn_partial, sc.moe_out, out_b, stream)?;
+                    ctx.gpu.copy_d2d_async(
+                        sc.attn_partial.offset(post_off),
+                        sc.post,
+                        post_b,
+                        stream,
+                    )?;
+                    ctx.gpu.copy_d2d_async(
+                        sc.attn_partial.offset(comb_off),
+                        sc.comb,
+                        comb_b,
+                        stream,
+                    )?;
+                    shared.handoff.lock().expect("handoff").pending_expand = Some(p);
+                }
+                continue;
+            }
             self.run_with(
                 at,
                 rows,
                 state,
                 seq_len_start + first,
                 skip_compress,
-                defer,
+                ci == 0 && defer_first,
                 ctx,
                 stream,
             )?;

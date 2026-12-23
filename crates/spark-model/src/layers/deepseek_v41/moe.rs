@@ -26,6 +26,7 @@ pub struct MoeKernels {
     pub tile_bf16_8x64: KernelHandle,
     pub scores_tc_tiled: KernelHandle,
     pub pick: KernelHandle,
+    pub soften_pick_warp: KernelHandle,
     /// A batch's scores from its logits.
     pub soften: KernelHandle,
     /// Every expert of a token in three launches (`dsv41_expert.cu`).
@@ -65,6 +66,7 @@ impl MoeKernels {
             tile_bf16_8x64: kernel("dsv41_tile_bf16_8x64")?,
             scores_tc_tiled: kernel("dsv41_moe_scores_tc_tiled")?,
             pick: kernel("dsv41_moe_pick")?,
+            soften_pick_warp: kernel("dsv41_moe_soften_pick_warp")?,
             soften: kernel("dsv41_moe_soften")?,
             expert_in: gpu.kernel("dsv41_expert", "dsv41_expert_in")?,
             expert_act: gpu.kernel("dsv41_expert", "dsv41_expert_act")?,
@@ -173,26 +175,39 @@ pub fn route_fast(
         "dsv41_moe_pick: {experts} experts, top {top_k}"
     );
     match batch {
-        // The logits as one GEMM, in FP32.
+        // The logits as one GEMM, in FP32, then fused barrier-free warp soften+pick.
         true => {
             let (m, n, k) = (tokens as u32, experts as u32, hidden as u32);
             crate::layers::ops::bf16_gemm_f32out(x, gate.row_major.0, scores, m, n, k, stream)?;
-            elementwise(gpu, kernels.soften, tokens * experts)
+            return KernelLaunch::new(gpu, kernels.soften_pick_warp)
+                .grid([div_ceil(tokens as u32, 8), 1, 1])
+                .block([THREADS, 1, 1])
                 .arg_ptr(scores)
-                .arg_u32((tokens * experts) as u32)
-                .launch(stream)?;
+                .arg_ptr(bias)
+                .arg_ptr(bias_vl)
+                .arg_ptr(token_ids)
+                .arg_u32(image_token_id)
+                .arg_ptr(chosen)
+                .arg_ptr(weights)
+                .arg_u32(tokens as u32)
+                .arg_u32(experts as u32)
+                .arg_u32(top_k as u32)
+                .arg_f32(route_scale)
+                .arg_u32(u32::from(by_expert))
+                .launch(stream);
         }
         false
-            if (1..=16).contains(&tokens)
+            if (1..=64).contains(&tokens)
                 && experts.is_multiple_of(8)
-                && hidden.is_multiple_of(64) =>
+                && hidden.is_multiple_of(64)
+                && (tokens <= 16 || gate.l2.is_some()) =>
         {
-            let (kern, weight, blk) = match gate.l2 {
-                Some(l2) => (kernels.scores_tc_tiled, l2, 256u32),
-                None => (kernels.scores_tc, gate.row_major, THREADS),
+            let (kern, weight, blk, grid_y) = match gate.l2 {
+                Some(l2) => (kernels.scores_tc_tiled, l2, 256u32, div_ceil(tokens as u32, 16)),
+                None => (kernels.scores_tc, gate.row_major, THREADS, 1u32),
             };
             KernelLaunch::new(gpu, kern)
-                .grid([(experts / 8) as u32, 1, 1])
+                .grid([(experts / 8) as u32, grid_y, 1])
                 .block([blk, 1, 1])
                 .arg_ptr(x)
                 .arg_ptr(weight)

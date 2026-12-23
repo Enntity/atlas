@@ -305,29 +305,48 @@ impl Block {
                 s.swiglu_limit,
                 stream,
             )?;
-            let [w1, w3, _] = shared(part)?;
-            let act = sc.gemm.coded(gpu, codes, scales, rows, s.hidden, stream)?;
-            let up = sc.shared_gate_up.offset(rows * part_rows * 2);
-            w1.gemm(act, sc.shared_gate_up, rows, stream)?;
-            w3.gemm(act, up, rows, stream)?;
-            let gate_up = GateUp {
-                base: sc.shared_gate_up,
-                up_offset: rows * part_rows,
-                row_stride: part_rows,
-            };
             let to = inner(part).offset(sent.shared);
-            moe_grouped::activate_codes(
-                gpu,
-                &k.moe,
-                gate_up,
-                spark_runtime::gpu::DevicePtr::NULL,
-                to,
-                to.offset(rows * part_rows),
-                rows,
-                part_rows,
-                s.swiglu_limit,
-                stream,
-            )?;
+            if prefill.can_shared_w1w3(part_rows, s.hidden) {
+                let sw1 = super::weights::row_part_held(&w.shared_w1, held, part);
+                let sw3 = super::weights::row_part_held(&w.shared_w3, held, part);
+                prefill.shared_w1w3_swiglu_mx(
+                    gpu,
+                    codes,
+                    scales,
+                    sw1,
+                    sw3,
+                    to,
+                    to.offset(rows * part_rows),
+                    rows,
+                    part_rows,
+                    s.hidden,
+                    s.swiglu_limit,
+                    stream,
+                )?;
+            } else {
+                let [w1, w3, _] = shared(part)?;
+                let act = sc.gemm.coded(gpu, codes, scales, rows, s.hidden, stream)?;
+                let up = sc.shared_gate_up.offset(rows * part_rows * 2);
+                w1.gemm(act, sc.shared_gate_up, rows, stream)?;
+                w3.gemm(act, up, rows, stream)?;
+                let gate_up = GateUp {
+                    base: sc.shared_gate_up,
+                    up_offset: rows * part_rows,
+                    row_stride: part_rows,
+                };
+                moe_grouped::activate_codes(
+                    gpu,
+                    &k.moe,
+                    gate_up,
+                    spark_runtime::gpu::DevicePtr::NULL,
+                    to,
+                    to.offset(rows * part_rows),
+                    rows,
+                    part_rows,
+                    s.swiglu_limit,
+                    stream,
+                )?;
+            }
         }
         profile::end(gpu, stream, "experts in", began)?;
 
@@ -371,8 +390,17 @@ impl Block {
                 }
             })
         };
+        let use_pin512 = use_direct
+            && !use_sub20
+            && rows > 4096
+            && std::env::var_os("ATLAS_DSV41_W2_NO_PIN").is_none();
         let (pin_ptr, pin_bytes) = if use_sub20 {
             (sc.shared_out, sub_bytes_256)
+        } else if use_pin512 {
+            (
+                sc.shared_out,
+                rows.min(super::moe_prefill::PM_BAND_M) * 512 * 2,
+            )
         } else if !use_direct {
             (prefill.band_ptr(), prefill.band_pin_bytes(rows))
         } else {
@@ -383,11 +411,11 @@ impl Block {
         }
         let w2_res = (|| -> Result<()> {
             if use_direct && !use_sub20 {
-                // Direct L2-banded BF16 W2 straight into `y_stripe` (`[rows, 1280]`):
-                // `rows <= 8192` runs `NT=5` (1 launch/stripe, 4 launches/layer);
-                // `rows > 8192` runs 2x 16.5K bands x `NT=2,2,1` (`16.1 MiB` L2-hot),
-                // eliminating `scatter_sub256_ef` and halving `act_codes` DRAM reads,
-                // followed by 4 clean overlapped ReduceScatter collectives.
+                // Direct L2-banded BF16 W2:
+                // - `rows > 4096`: L2-pinned contiguous `[band_rows, 512]` at `sc.shared_out`
+                //   (`<= 16.1 MiB`, `missProp = NORMAL` so W2 weights share remaining normal L2)
+                //   with 1-barrier BF16 epilogue + `scatter_band_ef` into `y_stripe` (-110..125 ms!).
+                // - `rows <= 4096`: `[rows, 1280]` (`<= 10 MiB`) fits directly in L2 (`NT=5`).
                 let part = held.first;
                 let slab = slab(part)?;
                 let sh_w2 = w.shared_w2[part].context("held shared_w2")?;
@@ -395,23 +423,43 @@ impl Block {
                 let sh_scales = sh_codes.offset(rows * part_rows);
                 for stripe in 0..PARTS {
                     let y_stripe = sc.moe_out.offset(stripe * stripe_bytes);
-                    prefill.w2_sub_stripe_fused(
-                        gpu,
-                        &slab,
-                        inner(part),
-                        inner(part).offset(sent.scales),
-                        sh_codes,
-                        sh_scales,
-                        sh_w2,
-                        y_stripe,
-                        rows,
-                        s.top_k,
-                        stripe * part_n,
-                        part_n / 256,
-                        part_n,
-                        stripe,
-                        stream,
-                    )?;
+                    if use_pin512 {
+                        prefill.w2_sub_stripe_pinned(
+                            gpu,
+                            &slab,
+                            inner(part),
+                            inner(part).offset(sent.scales),
+                            sh_codes,
+                            sh_scales,
+                            sh_w2,
+                            sc.shared_out,
+                            y_stripe,
+                            rows,
+                            s.top_k,
+                            stripe * part_n,
+                            part_n / 256,
+                            part_n,
+                            stream,
+                        )?;
+                    } else {
+                        prefill.w2_sub_stripe_fused(
+                            gpu,
+                            &slab,
+                            inner(part),
+                            inner(part).offset(sent.scales),
+                            sh_codes,
+                            sh_scales,
+                            sh_w2,
+                            y_stripe,
+                            rows,
+                            s.top_k,
+                            stripe * part_n,
+                            part_n / 256,
+                            part_n,
+                            stripe,
+                            stream,
+                        )?;
+                    }
                     if can_overlap {
                         send_rs(stripe, y_stripe, slice_bytes, stripe_bytes, use_rs)?;
                     }

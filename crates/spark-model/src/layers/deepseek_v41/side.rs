@@ -20,6 +20,8 @@ pub struct SideKernels {
     pub engram_unpack_fp8_strided: KernelHandle,
     pub engram_fetch_fp8: KernelHandle,
     pub engram_gate: KernelHandle,
+    pub engram_partial_pack: KernelHandle,
+    pub engram_gate_apply: KernelHandle,
 }
 
 impl SideKernels {
@@ -35,6 +37,8 @@ impl SideKernels {
             engram_unpack_fp8_strided: kernel("dsv41_engram_unpack_fp8_strided")?,
             engram_fetch_fp8: kernel("dsv41_engram_fetch_fp8")?,
             engram_gate: kernel("dsv41_engram_gate")?,
+            engram_partial_pack: kernel("dsv41_engram_partial_pack")?,
+            engram_gate_apply: kernel("dsv41_engram_gate_apply")?,
         })
     }
 }
@@ -374,6 +378,71 @@ pub fn engram_gate_slice(
         .arg_f32(eps)
         .arg_u32(kv_tokens as u32)
         .arg_u32(kv_row_offset as u32)
+        .launch(stream)
+}
+
+/// Distributed Engram Gate phase 1: compute local FP32 partial inner products
+/// `(hh, kk, hk)` across `[d_start .. d_start + d_local)` and pack alongside
+/// `V_local` (padded to `d_stride`) for a single 5× smaller gather.
+#[allow(clippy::too_many_arguments)]
+pub fn engram_partial_pack(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    stream_buf: DevicePtr,
+    kv_local: DevicePtr,
+    weight: DevicePtr,
+    out_slot: DevicePtr,
+    tokens: usize,
+    hidden: usize,
+    d_start: usize,
+    d_local: usize,
+    d_stride: usize,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([tokens as u32, 1, 1])
+        .block([THREADS, 1, 1])
+        .arg_ptr(stream_buf)
+        .arg_ptr(kv_local)
+        .arg_ptr(weight)
+        .arg_ptr(out_slot)
+        .arg_u32(tokens as u32)
+        .arg_u32(hidden as u32)
+        .arg_u32(d_start as u32)
+        .arg_u32(d_local as u32)
+        .arg_u32(d_stride as u32)
+        .launch(stream)
+}
+
+/// Distributed Engram Gate phase 2: reduce gathered per-rank `(hh, kk, hk)` in
+/// deterministic rank order and apply `stream += gate * V` in place.
+#[allow(clippy::too_many_arguments)]
+pub fn engram_gate_apply(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    stream_buf: DevicePtr,
+    gathered: DevicePtr,
+    token_ids: DevicePtr,
+    image_token_id: u32,
+    tokens: usize,
+    hidden: usize,
+    d_stride: usize,
+    n_parts: usize,
+    eps: f32,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([tokens as u32, 1, 1])
+        .block([(hidden / 8) as u32, 1, 1])
+        .arg_ptr(stream_buf)
+        .arg_ptr(gathered)
+        .arg_ptr(token_ids)
+        .arg_u32(image_token_id)
+        .arg_u32(tokens as u32)
+        .arg_u32(hidden as u32)
+        .arg_u32(d_stride as u32)
+        .arg_u32(n_parts as u32)
+        .arg_f32(eps)
         .launch(stream)
 }
 

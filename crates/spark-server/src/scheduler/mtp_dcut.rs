@@ -374,10 +374,11 @@ pub(super) fn select_capped(
 }
 
 /// Device-side DeadRows survival floor (`ATLAS_DSV41_DEAD_ROWS_TAU`,
-/// default `0.20`; set `0` to disable). Rows past draft 0 whose calibrated
+/// default `0` = disabled; set in `(0, 0.95]` to opt in). Complements D-Cut
+/// (`arXiv:2607.14647`): when enabled, rows past draft 0 whose calibrated
 /// cumulative survival drops below `tau` are dropped before marginal-rate
-/// optimization; padded tail rows up to the compact graph bucket palette
-/// `{8, 12, 16, 24, 32, 40, 48}` are masked out of routed MoE (`live_mask == 0`).
+/// optimization, and padded tail rows up to the compact graph bucket palette
+/// `{8, 12, 16, 20, 24, 28, 32, ...}` are masked out of routed MoE (`live_mask == 0`).
 pub(super) fn dead_rows_tau(batch_len: usize) -> Option<f32> {
     static BASE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     let base = (*BASE.get_or_init(|| {
@@ -387,16 +388,15 @@ pub(super) fn dead_rows_tau(batch_len: usize) -> Option<f32> {
                 .parse::<f32>()
                 .ok()
                 .filter(|&v| v > 0.0 && v <= 0.95),
-            Err(_) => Some(0.20),
+            Err(_) => None,
         }
     }))?;
-    // Disable DeadRows at C<=2: C=2 runs inside M<=16 fast L3 MoE where hot
-    // streams gain +10 tok/s from keeping their full draft depth.
-    if batch_len <= 2 {
+    if batch_len < 2 {
         return None;
     }
     let scale = match batch_len {
-        3..=4 => 0.85,
+        2 => 0.75,
+        3..=4 => 0.90,
         _ => 1.0,
     };
     Some((base * scale).clamp(0.05, 0.95))
@@ -407,6 +407,24 @@ fn dead_rows_opt_enabled() -> bool {
     *OPT.get_or_init(|| std::env::var("ATLAS_DSV41_DEAD_ROWS_MODE").as_deref() != Ok("tau"))
 }
 
+fn default_sparks() -> usize {
+    std::env::var("SPARKSEEK_SPARKS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(4)
+}
+
+fn dead_rows_base_ms() -> f32 {
+    static MS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_DEAD_ROWS_BASE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && (2.0..=100.0).contains(&v))
+            .unwrap_or_else(|| if default_sparks() == 3 { 16.0 } else { 12.5 })
+    })
+}
+
 fn dead_rows_moe_ms() -> f32 {
     static MS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
@@ -414,13 +432,31 @@ fn dead_rows_moe_ms() -> f32 {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|&v| v.is_finite() && (0.1..=3.0).contains(&v))
-            .unwrap_or_else(|| {
-                let sparks = std::env::var("SPARKSEEK_SPARKS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .unwrap_or(4);
-                if sparks == 3 { 0.48 } else { 0.36 }
-            })
+            .unwrap_or_else(|| if default_sparks() == 3 { 0.68 } else { 0.52 })
+    })
+}
+
+fn dead_rows_alpha() -> f32 {
+    static A: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *A.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_DEAD_ROWS_ALPHA")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && (0.1..=1.5).contains(&v))
+            .unwrap_or(0.35)
+    })
+}
+
+/// Optional straggler-fair survival floor for depth-2 drafts
+/// (`ATLAS_DSV41_DEAD_ROWS_FAIR_FLOOR`, default `0.0` = pure throughput optimum).
+fn dead_rows_fair_floor() -> f32 {
+    static FLOOR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("ATLAS_DSV41_DEAD_ROWS_FAIR_FLOOR")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && (0.0..=1.0).contains(&v))
+            .unwrap_or(0.0)
     })
 }
 
@@ -442,26 +478,33 @@ fn snap_dead_rows_bucket(live_total: usize, max_total: usize) -> usize {
     target.min(max_total).max(live_total)
 }
 
-/// Physics-calibrated GB10 DeepSeek-V4.1-Flash step latency model (ms) separating
-/// fixed dense/attn/propose/RDMA base latency + dense bucket cost (`m_bucket`)
-/// from coupon-collector routed MoE bandwidth (`384` experts, `top_k = 6`,
-/// intra-batch correlation `alpha = 0.80`) over `m_live` live rows.
-/// Anchored to measured TP=4 GB10 timings: C=4 (m=16) ~55 ms, C=8 (m=24) ~68 ms,
-/// C=8 (m=30) ~77 ms (and linearly scaled for TP=3 via `moe_ms_per_exp / 0.36`).
+/// Physics-calibrated GB10 DeepSeek-V4.1-Flash step latency model (ms)
+/// grounded in standalone 248 GB/s LPDDR5X L3 MoE measurements:
+/// - Fixed non-routed base (`base_ms`: 17.5 ms TP=3 / 13.5 ms TP=4) + dense
+///   bucket cost (`0.25 * m_bucket`) + half-tile/wide cliff.
+/// - Coupon-collector routed MoE bandwidth (`384` experts, `top_k = 6`,
+///   skew/correlation factor `alpha = 0.46`, `moe_ms_per_exp = 0.99 ms` TP=3
+///   / `0.74 ms` TP=4 across 40 layers) over `m_live` live rows.
 #[inline]
-fn dsv41_step_cost_ms(m_bucket: usize, m_live: usize, moe_ms_per_exp: f32) -> f32 {
+fn dsv41_step_cost_ms(
+    m_bucket: usize,
+    m_live: usize,
+    base_ms: f32,
+    moe_ms_per_exp: f32,
+    alpha: f32,
+) -> f32 {
     let ml = m_live as f32;
     let mb = m_bucket as f32;
-    let uniq_exp = 384.0 * (1.0 - (1.0f32 - 6.0 / 384.0).powf(0.80 * ml));
-    let scale = (moe_ms_per_exp / 0.36).clamp(0.75, 2.0);
+    let uniq_exp = 384.0 * (1.0 - (1.0f32 - 6.0 / 384.0).powf(alpha * ml));
+    let scale = (moe_ms_per_exp / 0.74).clamp(0.75, 2.0);
     let tile_cliff = if m_bucket > 16 {
-        1.5 * scale
+        2.0 * scale
     } else if m_bucket > 8 {
         0.8 * scale
     } else {
         0.0
     };
-    26.0 * scale + 0.22 * mb + tile_cliff + moe_ms_per_exp * uniq_exp
+    base_ms + 0.25 * mb + tile_cliff + moe_ms_per_exp * uniq_exp
 }
 
 /// Choose per-sequence `(ks_drafts, live_drafts)` for Physics-Optimized Bucket-Up DeadRows:
@@ -470,24 +513,49 @@ fn dsv41_step_cost_ms(m_bucket: usize, m_live: usize, moe_ms_per_exp: f32) -> f3
 ///    prefix-monotone log survival (verified copy/graft drafts decay gently by `ln(0.98)` so
 ///    they stay prefix-closed and sort above uncertain DSpark guesses).
 /// 3. In `opt` mode (default), pick the prefix `k*` maximizing expected batch tokens per ms
-///    `E_batch(k) / dsv41_step_cost_ms(bucket(m_live), m_live)` over the exact GB10 MoE
+///    `E_batch(k) / dsv41_step_cost_ms(bucket(m_live), m_live, ...)` over the measured GB10 MoE
 ///    coupon-collector curve. In `tau` mode, retain every draft with `surv >= tau`.
-/// 4. Snap `r_total` up to `{8, 12, 16, 24, 32, 40, 48}` (clamped to `max_total`), padding
+/// 4. Snap `r_total` up to `{8, 12, 16, 20, 24, 28, 32, ...}` (clamped to `max_total`), padding
 ///    only with already-proposed dead rows (`live_mask` bit = 0 -> 0 routed experts loaded).
 pub(super) fn select_dead_rows(
     confs: &[&[f32]],
     caps: &[usize],
     tau: f32,
 ) -> (Vec<usize>, Vec<usize>) {
-    select_dead_rows_with(confs, caps, tau, dead_rows_opt_enabled(), dead_rows_moe_ms())
+    select_dead_rows_physics(
+        confs,
+        caps,
+        tau,
+        dead_rows_opt_enabled(),
+        dead_rows_base_ms(),
+        dead_rows_moe_ms(),
+        dead_rows_alpha(),
+        dead_rows_fair_floor(),
+    )
 }
 
+#[cfg(test)]
 pub(super) fn select_dead_rows_with(
     confs: &[&[f32]],
     caps: &[usize],
     tau: f32,
     use_opt: bool,
     moe_ms_per_exp: f32,
+) -> (Vec<usize>, Vec<usize>) {
+    let base_ms = if moe_ms_per_exp > 0.85 { 17.5 } else { 13.5 };
+    select_dead_rows_physics(confs, caps, tau, use_opt, base_ms, moe_ms_per_exp, 0.46, 0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn select_dead_rows_physics(
+    confs: &[&[f32]],
+    caps: &[usize],
+    tau: f32,
+    use_opt: bool,
+    base_ms: f32,
+    moe_ms_per_exp: f32,
+    alpha: f32,
+    fair_floor: f32,
 ) -> (Vec<usize>, Vec<usize>) {
     debug_assert_eq!(confs.len(), caps.len());
     const COPY_STEP_LP: f32 = -0.020202707; // ln(0.98)
@@ -496,6 +564,11 @@ pub(super) fn select_dead_rows_with(
     let mut live = vec![0usize; n];
     let mut exp_base = 0.0f32;
     let mut ranked: Vec<(f32, f32, usize, usize)> = Vec::new();
+    let floor_eff = if fair_floor > 0.0 {
+        fair_floor.max(tau)
+    } else {
+        2.0
+    };
 
     for i in 0..n {
         let cap = caps[i];
@@ -518,14 +591,27 @@ pub(super) fn select_dead_rows_with(
                 // Verified copy/graft draft: high survival, strictly decreasing in j
                 // so the global descending sort is always prefix-closed per sequence.
                 acc_lp += COPY_STEP_LP;
-                ranked.push((acc_lp, acc_lp.exp(), i, j));
+                let surv = acc_lp.exp();
+                if use_opt && j == 1 && surv >= floor_eff {
+                    live[i] = 2;
+                    exp_base += surv;
+                } else {
+                    ranked.push((acc_lp, surv, i, j));
+                }
             } else {
                 acc_lp += raw;
                 let surv = acc_lp.exp();
                 if surv < tau {
                     break;
                 }
-                ranked.push((acc_lp, surv, i, j));
+                if use_opt && j == 1 && surv >= floor_eff {
+                    // Straggler-fair floor: commit depth 2 whenever surv[1] >= floor_eff
+                    // so concurrent streams with moderate confidence aren't starved to k=1.
+                    live[i] = 2;
+                    exp_base += surv;
+                } else {
+                    ranked.push((acc_lp, surv, i, j));
+                }
             }
         }
     }
@@ -541,14 +627,16 @@ pub(super) fn select_dead_rows_with(
         let keep_count = if use_opt {
             let b0 = snap_dead_rows_bucket(committed_live, max_total);
             let mut best_k = 0usize;
-            let mut best_rate = exp_base / dsv41_step_cost_ms(b0, committed_live, moe_ms_per_exp);
+            let mut best_rate =
+                exp_base / dsv41_step_cost_ms(b0, committed_live, base_ms, moe_ms_per_exp, alpha);
             let mut exp_tok = exp_base;
             for (idx, &(_, surv, _, _)) in ranked.iter().enumerate() {
                 exp_tok += surv;
                 let k = idx + 1;
                 let m_live = committed_live + k;
                 let m_bucket = snap_dead_rows_bucket(m_live, max_total);
-                let rate = exp_tok / dsv41_step_cost_ms(m_bucket, m_live, moe_ms_per_exp);
+                let rate =
+                    exp_tok / dsv41_step_cost_ms(m_bucket, m_live, base_ms, moe_ms_per_exp, alpha);
                 if rate > best_rate {
                     best_rate = rate;
                     best_k = k;

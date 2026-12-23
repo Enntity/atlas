@@ -607,3 +607,155 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_engram_unpack_fp8_stride
     act_q[((size_t)tok * total_cols + col) * 256ull + tid] = src[tid];
     if (tid < 8u) act_sf[((size_t)tok * total_cols + col) * 8ull + tid] = src[256u + tid];
 }
+
+// Distributed Engram Gate phase 1 (lossless 5x smaller collective on TP=3/TP=4):
+// each rank owns `d_local` elements `[d_start .. d_start + d_local)` of each of
+// the 4 keys and value (`kv_local [tokens, 5 * d_local]` BF16). Computes exact
+// FP32 partial inner products `(hh, kk, hk)` across `d_local` for all 4 copies
+// and packs `[V_local (padded to d_stride BF16), hh[4], kk[4], hk[4]]`
+// (`rec_bytes = d_stride * 2 + 48`, 16B-aligned) into `out_slot` for one gather.
+// Grid (tokens, 1, 1), Block 256 (8 warps).
+extern "C" __global__ void __launch_bounds__(256) dsv41_engram_partial_pack(
+    const __nv_bfloat16* __restrict__ stream,
+    const __nv_bfloat16* __restrict__ kv_local,
+    const float* __restrict__ weight,
+    unsigned char* __restrict__ out_slot,
+    unsigned int tokens,
+    unsigned int H,
+    unsigned int d_start,
+    unsigned int d_local,
+    unsigned int d_stride) {
+    atlas_pdl_enter();
+    const unsigned int t = blockIdx.x, tid = threadIdx.x;
+    if (t >= tokens) return;
+    const unsigned int rec_bytes = d_stride * 2u + 48u;
+    unsigned char* rec = out_slot + (size_t)t * rec_bytes;
+    const unsigned int d8_local = d_local >> 3;
+    const unsigned int d8_stride = d_stride >> 3;
+    const unsigned int d8_start = d_start >> 3;
+
+    // Pack local value slice V_local into record prefix (zero-pad tail on uneven TP=3 rank).
+    uint4* v_dst = reinterpret_cast<uint4*>(rec);
+    const uint4* v_src =
+        reinterpret_cast<const uint4*>(kv_local + ((size_t)t * 5u + 4u) * d_local);
+    for (unsigned int i = tid; i < d8_stride; i += 256u) {
+        v_dst[i] = (i < d8_local) ? v_src[i] : make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    __shared__ float wred[3][8];
+    float* sums_out = reinterpret_cast<float*>(rec + (size_t)d_stride * 2u);
+    const unsigned int warp = tid >> 5, lane = tid & 31u;
+    for (unsigned int cj = 0u; cj < 4u; ++cj) {
+        const uint4* h4 =
+            reinterpret_cast<const uint4*>(stream + ((size_t)t * 4u + cj) * H) + d8_start;
+        const uint4* k4 =
+            reinterpret_cast<const uint4*>(kv_local + ((size_t)t * 5u + cj) * d_local);
+        const float4* w4 = reinterpret_cast<const float4*>(weight + (size_t)cj * H + d_start);
+        float hh = 0.0f, kk = 0.0f, hk = 0.0f;
+        for (unsigned int i = tid; i < d8_local; i += 256u) {
+            const uint4 hv = h4[i];
+            const uint4 kvv = k4[i];
+            const float4 wa = w4[2u * i], wb = w4[2u * i + 1u];
+            float hf[8], kf[8];
+            dsv41_unpack2(hv.x, hf[0], hf[1]); dsv41_unpack2(hv.y, hf[2], hf[3]);
+            dsv41_unpack2(hv.z, hf[4], hf[5]); dsv41_unpack2(hv.w, hf[6], hf[7]);
+            dsv41_unpack2(kvv.x, kf[0], kf[1]); dsv41_unpack2(kvv.y, kf[2], kf[3]);
+            dsv41_unpack2(kvv.z, kf[4], kf[5]); dsv41_unpack2(kvv.w, kf[6], kf[7]);
+            const float wf[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                hh += hf[q] * hf[q];
+                kk += kf[q] * kf[q];
+                hk += hf[q] * wf[q] * kf[q];
+            }
+        }
+        #pragma unroll
+        for (unsigned int o = 16u; o > 0u; o >>= 1) {
+            hh += __shfl_xor_sync(0xffffffffu, hh, o);
+            kk += __shfl_xor_sync(0xffffffffu, kk, o);
+            hk += __shfl_xor_sync(0xffffffffu, hk, o);
+        }
+        if (lane == 0u) {
+            wred[0][warp] = hh;
+            wred[1][warp] = kk;
+            wred[2][warp] = hk;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            float sh = (lane < 8u) ? wred[0][lane] : 0.0f;
+            float sk = (lane < 8u) ? wred[1][lane] : 0.0f;
+            float shk = (lane < 8u) ? wred[2][lane] : 0.0f;
+            #pragma unroll
+            for (unsigned int o = 4u; o > 0u; o >>= 1) {
+                sh += __shfl_xor_sync(0xffffffffu, sh, o);
+                sk += __shfl_xor_sync(0xffffffffu, sk, o);
+                shk += __shfl_xor_sync(0xffffffffu, shk, o);
+            }
+            if (lane == 0u) {
+                sums_out[cj] = sh;
+                sums_out[4u + cj] = sk;
+                sums_out[8u + cj] = shk;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Distributed Engram Gate phase 2: sums per-rank `(hh, kk, hk)` in deterministic
+// ascending rank order, computes the exact 4 copy gates, reads gathered `V`
+// once per thread, and updates all 4 copies of `stream` in place.
+// Grid (tokens, 1, 1), Block (H / 8) = 640 threads.
+extern "C" __global__ void __launch_bounds__(640) dsv41_engram_gate_apply(
+    __nv_bfloat16* __restrict__ stream,
+    const unsigned char* __restrict__ gathered,
+    const unsigned int* __restrict__ token_ids,
+    unsigned int image_token_id,
+    unsigned int tokens,
+    unsigned int H,
+    unsigned int d_stride,
+    unsigned int n_parts,
+    float eps) {
+    atlas_pdl_enter();
+    const unsigned int t = blockIdx.x, tid = threadIdx.x;
+    if (t >= tokens || tid >= (H >> 3)) return;
+    if (token_ids != nullptr && image_token_id != 0u && token_ids[t] == image_token_id) return;
+    const unsigned int rec_bytes = d_stride * 2u + 48u;
+    __shared__ float s_gate[4];
+    if (tid < 4u) {
+        float sh = 0.0f, sk = 0.0f, shk = 0.0f;
+        for (unsigned int p = 0u; p < n_parts; ++p) {
+            const float* sp = reinterpret_cast<const float*>(
+                gathered + ((size_t)p * tokens + t) * rec_bytes + (size_t)d_stride * 2u);
+            sh += sp[tid];
+            sk += sp[4u + tid];
+            shk += sp[8u + tid];
+        }
+        const float rstd = rsqrtf(sh / (float)H + eps) * rsqrtf(sk / (float)H + eps);
+        const float dot = shk * rstd * rsqrtf((float)H);
+        const float root = copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot);
+        s_gate[tid] = 1.0f / (1.0f + expf(-root));
+    }
+    __syncthreads();
+    const unsigned int d8_stride = d_stride >> 3;
+    const unsigned int p = tid / d8_stride;
+    const unsigned int off8 = tid - p * d8_stride;
+    const uint4 vv = reinterpret_cast<const uint4*>(
+        gathered + ((size_t)p * tokens + t) * rec_bytes)[off8];
+    float vf[8];
+    dsv41_unpack2(vv.x, vf[0], vf[1]); dsv41_unpack2(vv.y, vf[2], vf[3]);
+    dsv41_unpack2(vv.z, vf[4], vf[5]); dsv41_unpack2(vv.w, vf[6], vf[7]);
+    #pragma unroll
+    for (unsigned int cj = 0u; cj < 4u; ++cj) {
+        const float g = s_gate[cj];
+        uint4* dst = reinterpret_cast<uint4*>(stream + ((size_t)t * 4u + cj) * H) + tid;
+        const uint4 hv = *dst;
+        float hf[8];
+        dsv41_unpack2(hv.x, hf[0], hf[1]); dsv41_unpack2(hv.y, hf[2], hf[3]);
+        dsv41_unpack2(hv.z, hf[4], hf[5]); dsv41_unpack2(hv.w, hf[6], hf[7]);
+        *dst = make_uint4(
+            dsv41_pack2(hf[0] + g * vf[0], hf[1] + g * vf[1]),
+            dsv41_pack2(hf[2] + g * vf[2], hf[3] + g * vf[3]),
+            dsv41_pack2(hf[4] + g * vf[4], hf[5] + g * vf[5]),
+            dsv41_pack2(hf[6] + g * vf[6], hf[7] + g * vf[7]));
+    }
+}

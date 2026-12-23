@@ -10,7 +10,7 @@ use super::super::shape::Shape;
 use super::super::weights::{ExpertSlab, Slice};
 use super::{L3_DECODE_MAX_M, L3Kernels, L3Scratch, MAX_ACTIVE_EXPERTS};
 
-/// Compute `experts` router gate scores (`1 <= m <= 16`) into `scores`.
+/// Compute `experts` router gate scores (`1 <= m <= 64`) into `scores`.
 #[allow(clippy::too_many_arguments)]
 pub fn route_scores_l3(
     gpu: &dyn GpuBackend,
@@ -25,30 +25,42 @@ pub fn route_scores_l3(
     stream: u64,
 ) -> Result<()> {
     ensure!(
-        (1..=L3_DECODE_MAX_M).contains(&m)
+        (1..=super::L3_WIDE_L1_MAX_M).contains(&m)
             && experts.is_multiple_of(8)
             && hidden.is_multiple_of(64),
         "route_scores_l3: m={m} experts={experts} hidden={hidden}"
     );
-    let (kern, grid_x, blk_x, weight) = if (1..=6).contains(&m) && hidden.is_multiple_of(8) {
+    let (kern, grid_x, grid_y, blk_x, weight) = if (1..=6).contains(&m) && hidden.is_multiple_of(8) {
         (
             moe_k.scores_vec_bf16,
             experts as u32,
+            1u32,
             128u32,
             gate_row_major,
         )
     } else if let Some(l2) = gate_l2 {
-        (moe_k.scores_tc_tiled, (experts / 8) as u32, 256u32, l2)
+        (
+            moe_k.scores_tc_tiled,
+            (experts / 8) as u32,
+            div_ceil(m as u32, 16),
+            256u32,
+            l2,
+        )
     } else {
+        ensure!(
+            m <= L3_DECODE_MAX_M,
+            "route_scores_l3: m={m} requires gate_l2"
+        );
         (
             moe_k.scores_tc,
             (experts / 8) as u32,
+            1u32,
             256u32,
             gate_row_major,
         )
     };
     KernelLaunch::new(gpu, kern)
-        .grid([grid_x, 1, 1])
+        .grid([grid_x, grid_y, 1])
         .block([blk_x, 1, 1])
         .arg_ptr(x)
         .arg_ptr(weight)

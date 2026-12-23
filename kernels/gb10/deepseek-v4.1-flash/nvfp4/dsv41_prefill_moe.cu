@@ -474,31 +474,39 @@ static __device__ __forceinline__ void w1w3_compute_kp(
         constexpr unsigned short K32 = decltype(k32_tag)::value;
         constexpr unsigned short B0 = (K32 & 1) ? 2 : 0;
         constexpr unsigned short B1 = (K32 & 1) ? 3 : 1;
-        unsigned int a0[4], a1[4], a2[4];
-        pm_ldmatrix_x4(a0, a_st + r0 * 128u + (((K32 * 2u + a_lane_c) ^ (r0 & 7u)) << 4));
-        pm_ldmatrix_x4(a1, a_st + r1 * 128u + (((K32 * 2u + a_lane_c) ^ (r1 & 7u)) << 4));
-        pm_ldmatrix_x4(a2, a_st + r2 * 128u + (((K32 * 2u + a_lane_c) ^ (r2 & 7u)) << 4));
-        auto step_col = [&](float (&ac)[3][4][4], int ni, unsigned int w, unsigned int sb, auto bid) {
-            constexpr unsigned short BID = decltype(bid)::value;
-            const unsigned int blo = (w & 0x0F0F0F0Fu) << 2;
-            const unsigned int bhi = (w & 0xF0F0F0F0u) >> 2;
-            pm_mma_fp4_c<K32, BID>(ac[0][ni], a0, blo, bhi, sa0, sb);
-            pm_mma_fp4_c<K32, BID>(ac[1][ni], a1, blo, bhi, sa1, sb);
-            pm_mma_fp4_c<K32, BID>(ac[2][ni], a2, blo, bhi, sa2, sb);
-        };
         const unsigned int off0 = w_off + wi_bytes;
         const unsigned int sb1_0 = pm_ld_smem_u32(sf1_sm + sf_off);
-        uint2 c = pm_ld_smem_u2(w1_st + off0);
-        step_col(acc1, 0, c.x, sb1_0, PmTag<B0>{}); step_col(acc1, 1, c.y, sb1_0, PmTag<B1>{});
         const unsigned int sb3_0 = pm_ld_smem_u32(sf3_sm + sf_off);
-        c = pm_ld_smem_u2(w3_st + off0);
-        step_col(acc3, 0, c.x, sb3_0, PmTag<B0>{}); step_col(acc3, 1, c.y, sb3_0, PmTag<B1>{});
         const unsigned int sb1_1 = pm_ld_smem_u32(sf1_sm + 64u + sf_off);
-        c = pm_ld_smem_u2(w1_st + 1024u + off0);
-        step_col(acc1, 2, c.x, sb1_1, PmTag<B0>{}); step_col(acc1, 3, c.y, sb1_1, PmTag<B1>{});
         const unsigned int sb3_1 = pm_ld_smem_u32(sf3_sm + 64u + sf_off);
-        c = pm_ld_smem_u2(w3_st + 1024u + off0);
-        step_col(acc3, 2, c.x, sb3_1, PmTag<B0>{}); step_col(acc3, 3, c.y, sb3_1, PmTag<B1>{});
+        const uint2 w1a = pm_ld_smem_u2(w1_st + off0);
+        const uint2 w3a = pm_ld_smem_u2(w3_st + off0);
+        const uint2 w1b = pm_ld_smem_u2(w1_st + 1024u + off0);
+        const uint2 w3b = pm_ld_smem_u2(w3_st + 1024u + off0);
+
+        auto do_m = [&](int mi, unsigned int rr, unsigned int sa) {
+            unsigned int a[4];
+            pm_ldmatrix_x4(a, a_st + rr * 128u + (((K32 * 2u + a_lane_c) ^ (rr & 7u)) << 4));
+            pm_mma_fp4_c<K32, B0>(
+                acc1[mi][0], a, (w1a.x & 0x0F0F0F0Fu) << 2, (w1a.x & 0xF0F0F0F0u) >> 2, sa, sb1_0);
+            pm_mma_fp4_c<K32, B1>(
+                acc1[mi][1], a, (w1a.y & 0x0F0F0F0Fu) << 2, (w1a.y & 0xF0F0F0F0u) >> 2, sa, sb1_0);
+            pm_mma_fp4_c<K32, B0>(
+                acc3[mi][0], a, (w3a.x & 0x0F0F0F0Fu) << 2, (w3a.x & 0xF0F0F0F0u) >> 2, sa, sb3_0);
+            pm_mma_fp4_c<K32, B1>(
+                acc3[mi][1], a, (w3a.y & 0x0F0F0F0Fu) << 2, (w3a.y & 0xF0F0F0F0u) >> 2, sa, sb3_0);
+            pm_mma_fp4_c<K32, B0>(
+                acc1[mi][2], a, (w1b.x & 0x0F0F0F0Fu) << 2, (w1b.x & 0xF0F0F0F0u) >> 2, sa, sb1_1);
+            pm_mma_fp4_c<K32, B1>(
+                acc1[mi][3], a, (w1b.y & 0x0F0F0F0Fu) << 2, (w1b.y & 0xF0F0F0F0u) >> 2, sa, sb1_1);
+            pm_mma_fp4_c<K32, B0>(
+                acc3[mi][2], a, (w3b.x & 0x0F0F0F0Fu) << 2, (w3b.x & 0xF0F0F0F0u) >> 2, sa, sb3_1);
+            pm_mma_fp4_c<K32, B1>(
+                acc3[mi][3], a, (w3b.y & 0x0F0F0F0Fu) << 2, (w3b.y & 0xF0F0F0F0u) >> 2, sa, sb3_1);
+        };
+        do_m(0, r0, sa0);
+        do_m(1, r1, sa1);
+        do_m(2, r2, sa2);
     };
     do_half(PmTag<K32_LO>{}, 0u);
     do_half(PmTag<K32_HI>{}, 8u);
@@ -555,9 +563,10 @@ static __device__ __forceinline__ void dsv41_mxg_w1w3_96x192_impl(
     unsigned int* sm_row = reinterpret_cast<unsigned int*>(sm_w1 + W1_OFF_ROW);
     float* sm_wt = reinterpret_cast<float*>(sm_w1 + W1_OFF_WT);
     __shared__ PmScParams sm_sc;
-    __shared__ unsigned int sm_sc_meta[3]; // [expert, n16_base, n_kp]
+    __shared__ unsigned int sm_sc_meta[4]; // [expert, n16_base, n_kp, n16_valid]
     __shared__ unsigned int sm_sc_b[2];    // [base_w1, base_w3]
     __shared__ unsigned int sm_cf[2][96];  // 2-stage async prefetch of compact cw/fw
+    __shared__ const unsigned char* sm_expert;
     const unsigned int sm_cf_at = (unsigned int)__cvta_generic_to_shared(&sm_cf[0][0]);
 
     if (tid == 0u) {
@@ -565,6 +574,8 @@ static __device__ __forceinline__ void dsv41_mxg_w1w3_96x192_impl(
         sm_sc_meta[0] = wk.expert;
         sm_sc_meta[1] = n16_base;
         sm_sc_meta[2] = n_kp;
+        sm_sc_meta[3] = n16_valid;
+        sm_expert = slab + (size_t)wk.expert * slab_stride;
         if (scale_code != nullptr) {
             const unsigned char* c0 =
                 scale_code + (size_t)(wk.expert * 3u + 0u) * code_mat_stride;
@@ -595,46 +606,16 @@ static __device__ __forceinline__ void dsv41_mxg_w1w3_96x192_impl(
     }
     __syncthreads();
 
-    const unsigned int a_mr0 = tid >> 3, a_c = tid & 7u, a_mr1 = a_mr0 + 48u;
-    const unsigned char* a_p0 =
-        (a_mr0 < count) ? (codes + (size_t)sm_row[a_mr0] * K + (a_c << 4)) : nullptr;
-    const unsigned char* a_p1 =
-        (a_mr1 < count) ? (codes + (size_t)sm_row[a_mr1] * K + (a_c << 4)) : nullptr;
-    const unsigned int b_ln0 = tid >> 6, b_off = tid & 63u, b_ln1 = b_ln0 + 6u;
-    const unsigned char* expert = slab + (size_t)wk.expert * slab_stride;
-    const size_t ln_st = (size_t)n_kp * 512ull;
-    const unsigned char* w1_p0 = (b_ln0 < n16_valid)
-        ? (expert + w1_data_off + (size_t)(n16_base + b_ln0) * ln_st + (b_off << 4)) : nullptr;
-    const unsigned char* w1_p1 = (b_ln1 < n16_valid)
-        ? (w1_p0 + 6ull * ln_st) : nullptr;
-    const size_t w3_delta = (size_t)(w3_data_off - w1_data_off);
-
-    const unsigned char* sc_p = nullptr;
-    unsigned int sc_sm = 0u;
-    unsigned int sc_mode = 0u;
-    if (tid < count) {
-        sc_p = sfa + (size_t)sm_row[tid] * sb_k;
-        sc_sm = W1_OFF_SFA + tid * 4u;
-        sc_mode = 1u;
-    } else if (tid >= 96u && tid < 192u) {
-        const unsigned int is3 = (tid >= 144u) ? 1u : 0u;
-        const unsigned int u = is3 ? (tid - 144u) : (tid - 96u);
-        const unsigned int ln = u >> 2, v = u & 3u;
-        if (ln < n16_valid) {
-            sc_p = expert + (is3 ? w3_sf_off : w1_sf_off)
-                 + (size_t)(n16_base + ln) * n_kp * 32ull + (v << 4);
-            sc_sm = (is3 ? W1_OFF_SF3 : W1_OFF_SF1) + (u << 4);
-            sc_mode = 2u;
-        }
-    }
-
+    // Recompute GMEM pointers from SMEM inside issue_aw to keep persistent
+    // register pressure well below the 168-reg ceiling (-54 ms TP=3, -46 ms TP=4).
     auto issue_cf = [&](unsigned int cf_st, unsigned int ks_step) {
-        if (sc_mode != 2u) return;
+        if (tid < 96u || tid >= 192u) return;
         const unsigned char* sc = sm_sc.scale_code;
         if (sc == nullptr) return;
         const unsigned int is3 = (tid >= 144u) ? 1u : 0u;
         const unsigned int u = is3 ? (tid - 144u) : (tid - 96u);
         const unsigned int ln = u >> 2, v = u & 3u;
+        if (ln >= sm_sc_meta[3]) return;
         const unsigned char* cmat =
             sc + (size_t)(sm_sc_meta[0] * 3u + is3) * sm_sc.code_mat_stride;
         const size_t tidx =
@@ -649,23 +630,26 @@ static __device__ __forceinline__ void dsv41_mxg_w1w3_96x192_impl(
         if (tid < 96u || tid >= 192u) return;
         const unsigned char* sc = sm_sc.scale_code;
         if (sc == nullptr) return;
-        const unsigned int my_word = (sc_mode == 2u) ? sm_cf[cf_st][tid - 96u] : 0u;
-        const unsigned int peer_word = __shfl_xor_sync(0xffffffffu, my_word, 1);
-        if (sc_mode != 2u) return;
         const unsigned int is3 = (tid >= 144u) ? 1u : 0u;
         const unsigned int u = is3 ? (tid - 144u) : (tid - 96u);
         const unsigned int ln = u >> 2, v = u & 3u;
+        const bool ok = (ln < sm_sc_meta[3]);
+        const unsigned int my_word = ok ? sm_cf[cf_st][tid - 96u] : 0u;
+        const unsigned int peer_word = __shfl_xor_sync(0xffffffffu, my_word, 1);
+        if (!ok) return;
         const unsigned int half16 = v & 1u;
         const unsigned int cw = half16 ? peer_word : my_word;
         const unsigned int fw = half16 ? my_word : peer_word;
         const size_t tidx =
             (size_t)(sm_sc_meta[1] + ln) * sm_sc_meta[2] + (v >> 1) + (ks_step << 1);
-        const unsigned int rw = (fw >> (tidx & 31u)) & 1u;
-        if (rw) {
+        const unsigned int sc_sm = (is3 ? W1_OFF_SF3 : W1_OFF_SF1) + (u << 4);
+        if ((fw >> (tidx & 31u)) & 1u) {
             const unsigned char* exc = sm_sc.scale_exc;
             const unsigned char* src = exc
                 ? (exc + (size_t)cw * 32ull + (size_t)half16 * 16ull)
-                : (sc_p + (size_t)(ks_step << 1) * 32ull);
+                : (sm_expert + (is3 ? w3_sf_off : w1_sf_off)
+                   + (size_t)(sm_sc_meta[1] + ln) * sm_sc_meta[2] * 32ull
+                   + (v << 4) + (size_t)(ks_step << 1) * 32ull);
             pm_cp16(sm_at + sc_sm + sf_st * W1_SFB_STAGE, src);
         } else {
             const unsigned int b = sm_sc_b[is3];
@@ -682,36 +666,61 @@ static __device__ __forceinline__ void dsv41_mxg_w1w3_96x192_impl(
     auto issue_aw = [&](unsigned int st, unsigned int ks) {
         const unsigned int a_dst = sm_at + W1_OFF_A + st * W1_A_STAGE;
         const unsigned int k_off = ks << 7;
-        if (a_p0) pm_cp16(a_dst + a_mr0 * 128u + ((a_c ^ (a_mr0 & 7u)) << 4), a_p0 + k_off);
-        if (a_p1) pm_cp16(a_dst + a_mr1 * 128u + ((a_c ^ (a_mr1 & 7u)) << 4), a_p1 + k_off);
-        const size_t wk_off = (size_t)(ks << 1) * 512ull;
+        const unsigned int a_mr0 = tid >> 3, a_c = tid & 7u, a_mr1 = a_mr0 + 48u;
+        if (a_mr0 < count) {
+            pm_cp16(
+                a_dst + a_mr0 * 128u + ((a_c ^ (a_mr0 & 7u)) << 4),
+                codes + (size_t)sm_row[a_mr0] * K + k_off + (a_c << 4));
+        }
+        if (a_mr1 < count) {
+            pm_cp16(
+                a_dst + a_mr1 * 128u + ((a_c ^ (a_mr1 & 7u)) << 4),
+                codes + (size_t)sm_row[a_mr1] * K + k_off + (a_c << 4));
+        }
+        const unsigned int b_ln0 = tid >> 6, b_off = tid & 63u, b_ln1 = b_ln0 + 6u;
+        const size_t ln_st = (size_t)sm_sc_meta[2] * 512ull;
+        const size_t wk_off = (size_t)(ks << 1) * 512ull + (b_off << 4);
+        const unsigned char* ex = sm_expert;
         const unsigned int w1_dst = sm_at + W1_OFF_W1 + st * W1_B_STAGE;
         const unsigned int w3_dst = sm_at + W1_OFF_W3 + st * W1_B_STAGE;
-        if (w1_p0) {
+        if (b_ln0 < sm_sc_meta[3]) {
+            const size_t row_off = (size_t)(sm_sc_meta[1] + b_ln0) * ln_st + wk_off;
             if constexpr (W_EF) {
-                pm_cp16_ef(w1_dst + b_ln0 * 1024u + (b_off << 4), w1_p0 + wk_off, ef);
-                pm_cp16_ef(w3_dst + b_ln0 * 1024u + (b_off << 4), w1_p0 + w3_delta + wk_off, ef);
+                pm_cp16_ef(w1_dst + b_ln0 * 1024u + (b_off << 4), ex + w1_data_off + row_off, ef);
+                pm_cp16_ef(w3_dst + b_ln0 * 1024u + (b_off << 4), ex + w3_data_off + row_off, ef);
             } else {
-                pm_cp16(w1_dst + b_ln0 * 1024u + (b_off << 4), w1_p0 + wk_off);
-                pm_cp16(w3_dst + b_ln0 * 1024u + (b_off << 4), w1_p0 + w3_delta + wk_off);
+                pm_cp16(w1_dst + b_ln0 * 1024u + (b_off << 4), ex + w1_data_off + row_off);
+                pm_cp16(w3_dst + b_ln0 * 1024u + (b_off << 4), ex + w3_data_off + row_off);
             }
         }
-        if (w1_p1) {
+        if (b_ln1 < sm_sc_meta[3]) {
+            const size_t row_off = (size_t)(sm_sc_meta[1] + b_ln1) * ln_st + wk_off;
             if constexpr (W_EF) {
-                pm_cp16_ef(w1_dst + b_ln1 * 1024u + (b_off << 4), w1_p1 + wk_off, ef);
-                pm_cp16_ef(w3_dst + b_ln1 * 1024u + (b_off << 4), w1_p1 + w3_delta + wk_off, ef);
+                pm_cp16_ef(w1_dst + b_ln1 * 1024u + (b_off << 4), ex + w1_data_off + row_off, ef);
+                pm_cp16_ef(w3_dst + b_ln1 * 1024u + (b_off << 4), ex + w3_data_off + row_off, ef);
             } else {
-                pm_cp16(w1_dst + b_ln1 * 1024u + (b_off << 4), w1_p1 + wk_off);
-                pm_cp16(w3_dst + b_ln1 * 1024u + (b_off << 4), w1_p1 + w3_delta + wk_off);
+                pm_cp16(w1_dst + b_ln1 * 1024u + (b_off << 4), ex + w1_data_off + row_off);
+                pm_cp16(w3_dst + b_ln1 * 1024u + (b_off << 4), ex + w3_data_off + row_off);
             }
         }
-        if (sc_mode == 1u) {
-            pm_cp4(sm_at + sc_sm + st * W1_SFA_STAGE, sc_p + (ks << 2));
-        } else if (sc_mode == 2u && sm_sc.scale_code == nullptr) {
-            if constexpr (W_EF) {
-                pm_cp16_ef(sm_at + sc_sm + st * W1_SFB_STAGE, sc_p + (size_t)(ks << 1) * 32ull, ef);
-            } else {
-                pm_cp16(sm_at + sc_sm + st * W1_SFB_STAGE, sc_p + (size_t)(ks << 1) * 32ull);
+        if (tid < count) {
+            pm_cp4(
+                sm_at + W1_OFF_SFA + tid * 4u + st * W1_SFA_STAGE,
+                sfa + (size_t)sm_row[tid] * sb_k + (ks << 2));
+        } else if (tid >= 96u && tid < 192u && sm_sc.scale_code == nullptr) {
+            const unsigned int is3 = (tid >= 144u) ? 1u : 0u;
+            const unsigned int u = is3 ? (tid - 144u) : (tid - 96u);
+            const unsigned int ln = u >> 2, v = u & 3u;
+            if (ln < sm_sc_meta[3]) {
+                const unsigned char* src = ex + (is3 ? w3_sf_off : w1_sf_off)
+                    + (size_t)(sm_sc_meta[1] + ln) * sm_sc_meta[2] * 32ull
+                    + (v << 4) + (size_t)(ks << 1) * 32ull;
+                const unsigned int sc_sm = (is3 ? W1_OFF_SF3 : W1_OFF_SF1) + (u << 4);
+                if constexpr (W_EF) {
+                    pm_cp16_ef(sm_at + sc_sm + st * W1_SFB_STAGE, src, ef);
+                } else {
+                    pm_cp16(sm_at + sc_sm + st * W1_SFB_STAGE, src);
+                }
             }
         }
     };
@@ -1445,7 +1454,7 @@ static __device__ __forceinline__ void pm_mma_fp8_c(
           "r"(sb), "n"((unsigned short)0), "n"((unsigned short)0));
 }
 
-template <unsigned int W2_K>
+template <unsigned int W2_K, bool BAND_LOCAL = false>
 static __device__ __forceinline__ void dsv41_w2_shared_bf16_impl(
     const unsigned char* __restrict__ sh_act_codes,
     const unsigned char* __restrict__ sh_act_sf,
@@ -1486,7 +1495,6 @@ static __device__ __forceinline__ void dsv41_w2_shared_bf16_impl(
 
     unsigned int* sm_sfa = reinterpret_cast<unsigned int*>(sm_w2f + W2_OFF_SFA);
     unsigned int* sm_sfb = reinterpret_cast<unsigned int*>(sm_w2f + OFF_SFB);
-    float* sm_out = reinterpret_cast<float*>(sm_w2f);
 
     const unsigned int sh_a_stage = W2_M_TILE * 64u;
     const unsigned int sh_b_off = 2u * sh_a_stage;
@@ -1611,53 +1619,31 @@ static __device__ __forceinline__ void dsv41_w2_shared_bf16_impl(
     __syncthreads();
 
     const unsigned int col_out = col_in_stripe + nt_loc * W2_N_TILE;
-    for (unsigned int c_idx = 0u; c_idx < 2u; ++c_idx) {
-        const unsigned int r_base = c_idx * 64u;
-        const unsigned int chunk_valid =
-            (m_valid > r_base) ? min(64u, m_valid - r_base) : 0u;
-        if (chunk_valid == 0u) break;
-        if (mw == c_idx) {
-            #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
-                const unsigned int lr0 = (unsigned int)mi * 16u + g, lr1 = lr0 + 8u;
-                #pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    const unsigned int lc = wn + (unsigned int)ni * 8u + 2u * t;
-                    const unsigned int c4 = lc >> 2, sub = lc & 3u;
-                    if (lr0 < chunk_valid) {
-                        *reinterpret_cast<float2*>(
-                            &sm_out[lr0 * W2_N_TILE + w2_out_vec(lr0, c4) * 4u + sub]) =
-                            make_float2(acc[mi][ni][0], acc[mi][ni][1]);
-                    }
-                    if (lr1 < chunk_valid) {
-                        *reinterpret_cast<float2*>(
-                            &sm_out[lr1 * W2_N_TILE + w2_out_vec(lr1, c4) * 4u + sub]) =
-                            make_float2(acc[mi][ni][2], acc[mi][ni][3]);
-                    }
-                }
+    unsigned int* sm_bf16x2 = reinterpret_cast<unsigned int*>(sm_w2f);
+    #pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        const unsigned int r_lo = wm + (unsigned int)mi * 16u + g;
+        const unsigned int r_hi = r_lo + 8u;
+        const unsigned int m_lo = (r_lo & 7u) << 2;
+        const unsigned int m_hi = (r_hi & 7u) << 2;
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const unsigned int c2 = (wn >> 1) + (unsigned int)ni * 4u + t;
+            if (r_lo < m_valid) {
+                sm_bf16x2[r_lo * 128u + (c2 ^ m_lo)] = pm_pack2(acc[mi][ni][0], acc[mi][ni][1]);
+            }
+            if (r_hi < m_valid) {
+                sm_bf16x2[r_hi * 128u + (c2 ^ m_hi)] = pm_pack2(acc[mi][ni][2], acc[mi][ni][3]);
             }
         }
-        __syncthreads();
-        #pragma unroll
-        for (unsigned int rs = 0u; rs < 4u; ++rs) {
-            const unsigned int lr = warp + rs * 16u;
-            if (lr >= chunk_valid) continue;
-            const unsigned int tok = tok_base + row0 + r_base + lr;
-            const float* sm_row = sm_out + lr * W2_N_TILE;
-            const float4 v0 = *reinterpret_cast<const float4*>(
-                sm_row + w2_out_vec(lr, lane * 2u) * 4u);
-            const float4 v1 = *reinterpret_cast<const float4*>(
-                sm_row + w2_out_vec(lr, lane * 2u + 1u) * 4u);
-            uint4* dst_u4 = reinterpret_cast<uint4*>(
-                y_out + (size_t)tok * part_n + col_out);
-            pm_st_u4_pol(
-                dst_u4 + lane,
-                make_uint4(
-                    pm_pack2(v0.x, v0.y), pm_pack2(v0.z, v0.w),
-                    pm_pack2(v1.x, v1.y), pm_pack2(v1.z, v1.w)),
-                el);
-        }
-        __syncthreads();
+    }
+    __syncthreads();
+    const uint4* sm_u4 = reinterpret_cast<const uint4*>(sm_bf16x2);
+    for (unsigned int lr = warp; lr < m_valid; lr += 16u) {
+        const unsigned int tok = BAND_LOCAL ? (row0 + lr) : (tok_base + row0 + lr);
+        const uint4 v = sm_u4[lr * 32u + (lane ^ (lr & 7u))];
+        uint4* dst_u4 = reinterpret_cast<uint4*>(y_out + (size_t)tok * part_n + col_out);
+        pm_st_u4_pol(dst_u4 + lane, v, el);
     }
 }
 
@@ -1672,7 +1658,7 @@ extern "C" __global__ __maxnreg__(128) void dsv41_w2_shared_bf16(
     unsigned int tok_base,
     unsigned int band_rows,
     unsigned int part_n) {
-    dsv41_w2_shared_bf16_impl<576u>(
+    dsv41_w2_shared_bf16_impl<576u, false>(
         sh_act_codes, sh_act_sf, sh_w2_data, sh_w2_sf, y_out,
         col_base, col_in_stripe, tok_base, band_rows, part_n);
 }
@@ -1688,7 +1674,39 @@ extern "C" __global__ __maxnreg__(128) void dsv41_w2_shared_bf16_k768(
     unsigned int tok_base,
     unsigned int band_rows,
     unsigned int part_n) {
-    dsv41_w2_shared_bf16_impl<768u>(
+    dsv41_w2_shared_bf16_impl<768u, false>(
+        sh_act_codes, sh_act_sf, sh_w2_data, sh_w2_sf, y_out,
+        col_base, col_in_stripe, tok_base, band_rows, part_n);
+}
+
+extern "C" __global__ __maxnreg__(128) void dsv41_w2_shared_bf16_pin(
+    const unsigned char* __restrict__ sh_act_codes,
+    const unsigned char* __restrict__ sh_act_sf,
+    const unsigned char* __restrict__ sh_w2_data,
+    const unsigned char* __restrict__ sh_w2_sf,
+    __nv_bfloat16* __restrict__ y_out,
+    unsigned int col_base,
+    unsigned int col_in_stripe,
+    unsigned int tok_base,
+    unsigned int band_rows,
+    unsigned int part_n) {
+    dsv41_w2_shared_bf16_impl<576u, true>(
+        sh_act_codes, sh_act_sf, sh_w2_data, sh_w2_sf, y_out,
+        col_base, col_in_stripe, tok_base, band_rows, part_n);
+}
+
+extern "C" __global__ __maxnreg__(128) void dsv41_w2_shared_bf16_pin_k768(
+    const unsigned char* __restrict__ sh_act_codes,
+    const unsigned char* __restrict__ sh_act_sf,
+    const unsigned char* __restrict__ sh_w2_data,
+    const unsigned char* __restrict__ sh_w2_sf,
+    __nv_bfloat16* __restrict__ y_out,
+    unsigned int col_base,
+    unsigned int col_in_stripe,
+    unsigned int tok_base,
+    unsigned int band_rows,
+    unsigned int part_n) {
+    dsv41_w2_shared_bf16_impl<768u, true>(
         sh_act_codes, sh_act_sf, sh_w2_data, sh_w2_sf, y_out,
         col_base, col_in_stripe, tok_base, band_rows, part_n);
 }
@@ -1711,7 +1729,8 @@ static __device__ __forceinline__ void dsv41_mxg_w2_direct_impl(
     const unsigned char* __restrict__ scale_code,
     const unsigned char* __restrict__ scale_exc,
     unsigned int code_mat_stride,
-    unsigned int slab_data) {
+    unsigned int slab_data,
+    unsigned int tok_base = 0u) {
     if (blockIdx.x >= *d_num_tiles) return;
 
     constexpr unsigned int K_BLKS = W2_K / 32u;
@@ -1741,7 +1760,7 @@ static __device__ __forceinline__ void dsv41_mxg_w2_direct_impl(
     unsigned int* sm_sfa = reinterpret_cast<unsigned int*>(sm_w2 + W2_OFF_SFA);
     unsigned int* sm_sfb = reinterpret_cast<unsigned int*>(sm_w2 + OFF_SFB);
     unsigned int* sm_tok = reinterpret_cast<unsigned int*>(sm_w2 + OFF_TOK);
-    float* sm_out = reinterpret_cast<float*>(sm_w2);
+    unsigned int* sm_bf16x2 = reinterpret_cast<unsigned int*>(sm_w2);
 
     const PmTile tile = tiles[blockIdx.x];
     const unsigned int m_valid = tile.count;
@@ -1753,7 +1772,7 @@ static __device__ __forceinline__ void dsv41_mxg_w2_direct_impl(
     const unsigned int f_off = c2 ? pm_sc_flags_off(slab_data) : 0u;
 
     if (tid < m_valid) {
-        sm_tok[tid] = (unsigned int)__ldg(row_of + tile.first + tid);
+        sm_tok[tid] = (unsigned int)__ldg(row_of + tile.first + tid) - tok_base;
     }
     if (tid >= 384u) {
         const unsigned int r = tid - 384u;
@@ -1924,40 +1943,38 @@ static __device__ __forceinline__ void dsv41_mxg_w2_direct_impl(
 
         const unsigned int col_out = col_in_stripe + ns * W2_N_TILE;
         #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const unsigned int r_base = (unsigned int)half * 64u;
-            if (r_base >= m_valid) break;
-            if (mw >= (unsigned int)half * 2u && mw < (unsigned int)half * 2u + 2u) {
-                const unsigned int lr_base = (mw - (unsigned int)half * 2u) * 32u;
-                #pragma unroll
-                for (int mi = 0; mi < 2; ++mi) {
-                    const unsigned int r_lo = lr_base + (unsigned int)mi * 16u + g;
-                    const unsigned int r_hi = r_lo + 8u;
-                    #pragma unroll
-                    for (int ni = 0; ni < 8; ++ni) {
-                        const unsigned int col = wn + (unsigned int)ni * 8u + 2u * t;
-                        *reinterpret_cast<float2*>(&sm_out[r_lo * W2_N_TILE + col]) =
-                            make_float2(acc[mi][ni][0], acc[mi][ni][1]);
-                        *reinterpret_cast<float2*>(&sm_out[r_hi * W2_N_TILE + col]) =
-                            make_float2(acc[mi][ni][2], acc[mi][ni][3]);
-                    }
+        for (int mi = 0; mi < 2; ++mi) {
+            const unsigned int r_lo = wm + (unsigned int)mi * 16u + g;
+            const unsigned int r_hi = r_lo + 8u;
+            const unsigned int m_lo = (r_lo & 7u) << 2;
+            const unsigned int m_hi = (r_hi & 7u) << 2;
+            #pragma unroll
+            for (int ni = 0; ni < 8; ++ni) {
+                const unsigned int c2 = (wn >> 1) + (unsigned int)ni * 4u + t;
+                if (r_lo < m_valid) {
+                    sm_bf16x2[r_lo * 128u + (c2 ^ m_lo)] =
+                        pm_pack2(acc[mi][ni][0], acc[mi][ni][1]);
+                }
+                if (r_hi < m_valid) {
+                    sm_bf16x2[r_hi * 128u + (c2 ^ m_hi)] =
+                        pm_pack2(acc[mi][ni][2], acc[mi][ni][3]);
                 }
             }
-            __syncthreads();
-            const unsigned int rows_this = min(64u, m_valid - r_base);
-            for (unsigned int lr = warp; lr < rows_this; lr += 16u) {
-                const unsigned int tok = sm_tok[r_base + lr];
-                const float* src = sm_out + lr * W2_N_TILE;
-                unsigned int* dst = reinterpret_cast<unsigned int*>(
-                    y_out + (size_t)tok * part_n + col_out);
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const unsigned int c2i = (unsigned int)k * 32u + lane;
-                    pm_red_bf16x2(dst + c2i, pm_pack2(src[c2i * 2u], src[c2i * 2u + 1u]));
-                }
-            }
-            __syncthreads();
         }
+        __syncthreads();
+        for (unsigned int lr = warp; lr < m_valid; lr += 16u) {
+            const unsigned int tok = sm_tok[lr];
+            const unsigned int m_sw = (lr & 7u) << 2;
+            const unsigned int* src = sm_bf16x2 + lr * 128u;
+            unsigned int* dst = reinterpret_cast<unsigned int*>(
+                y_out + (size_t)tok * part_n + col_out);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const unsigned int c2i = (unsigned int)k * 32u + lane;
+                pm_red_bf16x2(dst + c2i, src[c2i ^ m_sw]);
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -2221,6 +2238,130 @@ extern "C" __global__ void __launch_bounds__(160) dsv41_prefill_moe_repack20(
     moe_out[((size_t)stripe * rows + tok) * 160ull + c] = v;
 }
 
+// Scatter one contiguous [band_rows, src_u4_cols * 8] BF16 band slice from
+// L2-pinned `y_pin` into rows `[tok_base .. tok_base + band_rows)`, columns
+// `[dst_u4_col_off .. dst_u4_col_off + src_u4_cols)` of `[rows, dst_u4_cols * 8]`
+// BF16 `y_stripe` using streaming `L2::evict_first` stores.
+extern "C" __global__ void __launch_bounds__(256) dsv41_prefill_moe_scatter_band_ef(
+    const uint4* __restrict__ src,
+    uint4* __restrict__ dst,
+    unsigned int band_rows,
+    unsigned int src_u4_cols,
+    unsigned int dst_u4_cols,
+    unsigned int dst_u4_col_off,
+    unsigned int tok_base) {
+    const unsigned int idx = blockIdx.x * 256u + threadIdx.x;
+    const unsigned int total = band_rows * src_u4_cols;
+    if (idx >= total) return;
+    const unsigned int r = idx / src_u4_cols;
+    const unsigned int c = idx - r * src_u4_cols;
+    const uint64_t ef = pm_evict_first();
+    const uint4 v = src[idx];
+    pm_st_u4_pol(&dst[(size_t)(tok_base + r) * dst_u4_cols + dst_u4_col_off + c], v, ef);
+}
+
+// Band-local L2-pinned direct W2 kernels (`W_EF = false` so W2 weights share the
+// remaining normal L2 pool across M-tiles while `y_pin` stays L2-persisting).
+extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_pin_nt1(
+    const unsigned char* __restrict__ act_codes,
+    const unsigned char* __restrict__ act_sf,
+    const int* __restrict__ row_of,
+    const unsigned char* __restrict__ slab,
+    const PmTile* __restrict__ tiles,
+    const unsigned int* __restrict__ d_num_tiles,
+    __nv_bfloat16* __restrict__ y_out,
+    unsigned long long slab_stride,
+    unsigned int w2_data_off,
+    unsigned int w2_sf_off,
+    unsigned int col_base,
+    unsigned int col_in_stripe,
+    unsigned int part_n,
+    unsigned int tok_base,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int slab_data) {
+    dsv41_mxg_w2_direct_impl<576u, 1u, true>(
+        act_codes, act_sf, row_of, slab, tiles, d_num_tiles, y_out,
+        slab_stride, w2_data_off, w2_sf_off, col_base, col_in_stripe, part_n,
+        scale_code, scale_exc, code_mat_stride, slab_data, tok_base);
+}
+
+extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_pin_nt2(
+    const unsigned char* __restrict__ act_codes,
+    const unsigned char* __restrict__ act_sf,
+    const int* __restrict__ row_of,
+    const unsigned char* __restrict__ slab,
+    const PmTile* __restrict__ tiles,
+    const unsigned int* __restrict__ d_num_tiles,
+    __nv_bfloat16* __restrict__ y_out,
+    unsigned long long slab_stride,
+    unsigned int w2_data_off,
+    unsigned int w2_sf_off,
+    unsigned int col_base,
+    unsigned int col_in_stripe,
+    unsigned int part_n,
+    unsigned int tok_base,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int slab_data) {
+    dsv41_mxg_w2_direct_impl<576u, 2u, true>(
+        act_codes, act_sf, row_of, slab, tiles, d_num_tiles, y_out,
+        slab_stride, w2_data_off, w2_sf_off, col_base, col_in_stripe, part_n,
+        scale_code, scale_exc, code_mat_stride, slab_data, tok_base);
+}
+
+extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_pin_nt1_k768(
+    const unsigned char* __restrict__ act_codes,
+    const unsigned char* __restrict__ act_sf,
+    const int* __restrict__ row_of,
+    const unsigned char* __restrict__ slab,
+    const PmTile* __restrict__ tiles,
+    const unsigned int* __restrict__ d_num_tiles,
+    __nv_bfloat16* __restrict__ y_out,
+    unsigned long long slab_stride,
+    unsigned int w2_data_off,
+    unsigned int w2_sf_off,
+    unsigned int col_base,
+    unsigned int col_in_stripe,
+    unsigned int part_n,
+    unsigned int tok_base,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int slab_data) {
+    dsv41_mxg_w2_direct_impl<768u, 1u, true>(
+        act_codes, act_sf, row_of, slab, tiles, d_num_tiles, y_out,
+        slab_stride, w2_data_off, w2_sf_off, col_base, col_in_stripe, part_n,
+        scale_code, scale_exc, code_mat_stride, slab_data, tok_base);
+}
+
+extern "C" __global__ __maxnreg__(128) void dsv41_mxg_w2_pin_nt2_k768(
+    const unsigned char* __restrict__ act_codes,
+    const unsigned char* __restrict__ act_sf,
+    const int* __restrict__ row_of,
+    const unsigned char* __restrict__ slab,
+    const PmTile* __restrict__ tiles,
+    const unsigned int* __restrict__ d_num_tiles,
+    __nv_bfloat16* __restrict__ y_out,
+    unsigned long long slab_stride,
+    unsigned int w2_data_off,
+    unsigned int w2_sf_off,
+    unsigned int col_base,
+    unsigned int col_in_stripe,
+    unsigned int part_n,
+    unsigned int tok_base,
+    const unsigned char* __restrict__ scale_code,
+    const unsigned char* __restrict__ scale_exc,
+    unsigned int code_mat_stride,
+    unsigned int slab_data) {
+    dsv41_mxg_w2_direct_impl<768u, 2u, true>(
+        act_codes, act_sf, row_of, slab, tiles, d_num_tiles, y_out,
+        slab_stride, w2_data_off, w2_sf_off, col_base, col_in_stripe, part_n,
+        scale_code, scale_exc, code_mat_stride, slab_data, tok_base);
+}
+
 // Scatter one contiguous [rows, 256] BF16 sub-stripe from L2-pinned `src256`
 // into columns [j*256 .. (j+1)*256) of [rows, 1280] BF16 `dst1280` using
 // streaming L2::evict_first stores so `dst1280` never evicts `src256` from L2.
@@ -2238,4 +2379,229 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_prefill_moe_scatter_sub2
     const uint64_t ef = pm_evict_first();
     const uint4 v = src256[idx];
     pm_st_u4_pol(&dst1280[(size_t)r * 160u + (size_t)j * 32u + c], v, ef);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Wave 3: Fused Shared-Expert W1 + W3 + SwiGLU -> MXFP8 (128x128x128, 512T)
+// ---------------------------------------------------------------------------
+// Replaces `sc.gemm.coded + w1.gemm + w3.gemm + activate_codes` with a single
+// 2-stage async MXFP8 tensor-core kernel (`99,392 B` SMEM <= `101,376 B`),
+// reading activations once and eliminating `14.4 GB` of `shared_gate_up` DRAM
+// traffic (`-42 ms` TP=3 / `-37 ms` TP=4 at 32K cold prefill).
+// Exploits the 32x32 block-scale structure of `shared_w1`/`shared_w3` (`wn` is
+// a multiple of 32, so each N-warp shares one scale word per 128-col K-step).
+// Grid: (div_ceil(part_rows, 128), div_ceil(rows, 128), 1), Block: (512, 1, 1).
+extern "C" __global__ __maxnreg__(128) void dsv41_mxg_shared_w1w3_swiglu_mx(
+    const unsigned char* __restrict__ codes,
+    const unsigned char* __restrict__ sfa,
+    const unsigned char* __restrict__ w1_data,
+    const unsigned char* __restrict__ w1_sf,
+    const unsigned char* __restrict__ w3_data,
+    const unsigned char* __restrict__ w3_sf,
+    unsigned char* __restrict__ out_codes,
+    unsigned char* __restrict__ out_sf,
+    unsigned int rows,
+    unsigned int part_rows,
+    unsigned int K,
+    float act_limit) {
+    const unsigned int n0 = blockIdx.x * 128u;
+    const unsigned int m0 = blockIdx.y * 128u;
+    if (m0 >= rows || n0 >= part_rows) return;
+    const unsigned int m_valid = min(128u, rows - m0);
+    const unsigned int n_valid = min(128u, part_rows - n0);
+
+    extern __shared__ __align__(16) unsigned char sm[];
+    const unsigned int sm_at = (unsigned int)__cvta_generic_to_shared(sm);
+    constexpr unsigned int ST = 128u * 128u;          // 16,384 B
+    constexpr unsigned int OFF_A = 0u;
+    constexpr unsigned int OFF_W1 = 2u * ST;          // 32,768 B
+    constexpr unsigned int OFF_W3 = 4u * ST;          // 65,536 B
+    constexpr unsigned int OFF_SFA = 6u * ST;         // 98,304 B (2 * 512 B = 1,024 B)
+    constexpr unsigned int OFF_SF1 = OFF_SFA + 1024u; // 99,328 B (2 * 16 B = 32 B)
+    constexpr unsigned int OFF_SF3 = OFF_SF1 + 32u;   // 99,360 B (2 * 16 B = 32 B) -> 99,392 B
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    const unsigned int g = lane >> 2;
+    const unsigned int t = lane & 3u;
+    const unsigned int mw = warp >> 2;
+    const unsigned int nw = warp & 3u;
+    const unsigned int wm = mw * 32u;
+    const unsigned int wn = nw * 32u;
+    const unsigned int n_steps = K >> 7;
+    const unsigned int sb_k = K >> 5;
+    const unsigned int act_sb = part_rows >> 5;
+
+    if (m_valid < 128u) {
+        for (unsigned int u = tid + m_valid * 8u; u < 128u * 8u; u += 512u) {
+            const unsigned int mr = u >> 3, c = u & 7u, sw = c ^ (mr & 7u);
+            reinterpret_cast<uint4*>(sm + OFF_A)[mr * 8u + sw] = make_uint4(0u, 0u, 0u, 0u);
+            reinterpret_cast<uint4*>(sm + OFF_A + ST)[mr * 8u + sw] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+
+    auto issue = [&](unsigned int st, unsigned int ks) {
+        const unsigned int k_off = ks << 7;
+        #pragma unroll
+        for (unsigned int it = 0u; it < 2u; ++it) {
+            const unsigned int u = it * 512u + tid;
+            const unsigned int r = u >> 3, c = u & 7u, sw = (c ^ (r & 7u)) << 4;
+            if (r < m_valid) {
+                pm_cp16(
+                    sm_at + OFF_A + st * ST + r * 128u + sw,
+                    codes + (size_t)(m0 + r) * K + k_off + (c << 4));
+            }
+            if (r < n_valid) {
+                pm_cp16(
+                    sm_at + OFF_W1 + st * ST + r * 128u + sw,
+                    w1_data + (size_t)(n0 + r) * K + k_off + (c << 4));
+                pm_cp16(
+                    sm_at + OFF_W3 + st * ST + r * 128u + sw,
+                    w3_data + (size_t)(n0 + r) * K + k_off + (c << 4));
+            }
+        }
+        pm_cp_commit();
+        unsigned int* sfa_s = reinterpret_cast<unsigned int*>(sm + OFF_SFA + st * 512u);
+        unsigned int* sf1_s = reinterpret_cast<unsigned int*>(sm + OFF_SF1 + st * 16u);
+        unsigned int* sf3_s = reinterpret_cast<unsigned int*>(sm + OFF_SF3 + st * 16u);
+        if (tid < 128u) {
+            sfa_s[tid] = (tid < m_valid)
+                ? __ldg(reinterpret_cast<const unsigned int*>(
+                      sfa + (size_t)(m0 + tid) * sb_k + (ks << 2)))
+                : 0x7F7F7F7Fu;
+        } else if (tid < 132u) {
+            const unsigned int nb = tid - 128u;
+            sf1_s[nb] = (nb * 32u < n_valid)
+                ? __ldg(reinterpret_cast<const unsigned int*>(
+                      w1_sf + (size_t)(n0 + nb * 32u) * sb_k + (ks << 2)))
+                : 0x7F7F7F7Fu;
+        } else if (tid < 136u) {
+            const unsigned int nb = tid - 132u;
+            sf3_s[nb] = (nb * 32u < n_valid)
+                ? __ldg(reinterpret_cast<const unsigned int*>(
+                      w3_sf + (size_t)(n0 + nb * 32u) * sb_k + (ks << 2)))
+                : 0x7F7F7F7Fu;
+        }
+    };
+
+    float acc1[2][4][4], acc3[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                acc1[mi][ni][q] = 0.0f;
+                acc3[mi][ni][q] = 0.0f;
+            }
+
+    issue(0u, 0u);
+    pm_cp_wait0();
+    __syncthreads();
+    const unsigned int a_lr = lane & 15u, a_lc = lane >> 4;
+    const unsigned int b_lr = (lane & 7u) + ((lane & 16u) ? 8u : 0u), b_lc = (lane >> 3) & 1u;
+    const unsigned int as_off = g + 8u * (t & 1u);
+    unsigned int cur = 0u;
+
+    #pragma unroll 1
+    for (unsigned int ks = 0u; ks < n_steps; ++ks) {
+        const unsigned int nxt = cur ^ 1u;
+        if (ks + 1u < n_steps) issue(nxt, ks + 1u);
+        const unsigned int a_st = sm_at + OFF_A + cur * ST;
+        const unsigned int w1_st = sm_at + OFF_W1 + cur * ST;
+        const unsigned int w3_st = sm_at + OFF_W3 + cur * ST;
+        const unsigned int* sfa_s = reinterpret_cast<const unsigned int*>(sm + OFF_SFA + cur * 512u);
+        const unsigned int sa0_pk = sfa_s[wm + 0u + as_off];
+        const unsigned int sa1_pk = sfa_s[wm + 16u + as_off];
+        const unsigned int sb1_pk = reinterpret_cast<const unsigned int*>(sm + OFF_SF1 + cur * 16u)[nw];
+        const unsigned int sb3_pk = reinterpret_cast<const unsigned int*>(sm + OFF_SF3 + cur * 16u)[nw];
+        #pragma unroll
+        for (unsigned int k32 = 0u; k32 < 4u; ++k32) {
+            const unsigned int sh = k32 * 8u;
+            const unsigned int sa0 = (sa0_pk >> sh) & 0xFFu;
+            const unsigned int sa1 = (sa1_pk >> sh) & 0xFFu;
+            const unsigned int sb1 = (sb1_pk >> sh) & 0xFFu;
+            const unsigned int sb3 = (sb3_pk >> sh) & 0xFFu;
+            unsigned int a0[4], a1[4], b0[4], b1[4];
+            const unsigned int r0 = wm + 0u + a_lr, r1 = wm + 16u + a_lr;
+            pm_ldmatrix_x4(a0, a_st + r0 * 128u + (((k32 * 2u + a_lc) ^ (r0 & 7u)) << 4));
+            pm_ldmatrix_x4(a1, a_st + r1 * 128u + (((k32 * 2u + a_lc) ^ (r1 & 7u)) << 4));
+            const unsigned int br0 = wn + b_lr, br1 = wn + 16u + b_lr;
+            pm_ldmatrix_x4(b0, w1_st + br0 * 128u + (((k32 * 2u + b_lc) ^ (br0 & 7u)) << 4));
+            pm_ldmatrix_x4(b1, w1_st + br1 * 128u + (((k32 * 2u + b_lc) ^ (br1 & 7u)) << 4));
+            pm_mma_fp8_c(acc1[0][0], a0, b0[0], b0[1], sa0, sb1);
+            pm_mma_fp8_c(acc1[1][0], a1, b0[0], b0[1], sa1, sb1);
+            pm_mma_fp8_c(acc1[0][1], a0, b0[2], b0[3], sa0, sb1);
+            pm_mma_fp8_c(acc1[1][1], a1, b0[2], b0[3], sa1, sb1);
+            pm_mma_fp8_c(acc1[0][2], a0, b1[0], b1[1], sa0, sb1);
+            pm_mma_fp8_c(acc1[1][2], a1, b1[0], b1[1], sa1, sb1);
+            pm_mma_fp8_c(acc1[0][3], a0, b1[2], b1[3], sa0, sb1);
+            pm_mma_fp8_c(acc1[1][3], a1, b1[2], b1[3], sa1, sb1);
+
+            pm_ldmatrix_x4(b0, w3_st + br0 * 128u + (((k32 * 2u + b_lc) ^ (br0 & 7u)) << 4));
+            pm_ldmatrix_x4(b1, w3_st + br1 * 128u + (((k32 * 2u + b_lc) ^ (br1 & 7u)) << 4));
+            pm_mma_fp8_c(acc3[0][0], a0, b0[0], b0[1], sa0, sb3);
+            pm_mma_fp8_c(acc3[1][0], a1, b0[0], b0[1], sa1, sb3);
+            pm_mma_fp8_c(acc3[0][1], a0, b0[2], b0[3], sa0, sb3);
+            pm_mma_fp8_c(acc3[1][1], a1, b0[2], b0[3], sa1, sb3);
+            pm_mma_fp8_c(acc3[0][2], a0, b1[0], b1[1], sa0, sb3);
+            pm_mma_fp8_c(acc3[1][2], a1, b1[0], b1[1], sa1, sb3);
+            pm_mma_fp8_c(acc3[0][3], a0, b1[2], b1[3], sa0, sb3);
+            pm_mma_fp8_c(acc3[1][3], a1, b1[2], b1[3], sa1, sb3);
+        }
+        cur = nxt;
+        if (ks + 1u < n_steps) {
+            pm_cp_wait0();
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+    const uint64_t ef = pm_evict_first();
+    if (wn < n_valid) {
+        const unsigned int out_blk = (n0 + wn) >> 5;
+        auto stage_row = [&](unsigned int r_loc, int mi, int half) {
+            const bool valid = (r_loc < m_valid);
+            float v[8], amax = 0.0f;
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                v[2 * ni] = pm_swiglu_one(
+                    pm_bf16(acc1[mi][ni][half * 2 + 0]),
+                    pm_bf16(acc3[mi][ni][half * 2 + 0]), 1.0f, act_limit);
+                v[2 * ni + 1] = pm_swiglu_one(
+                    pm_bf16(acc1[mi][ni][half * 2 + 1]),
+                    pm_bf16(acc3[mi][ni][half * 2 + 1]), 1.0f, act_limit);
+                amax = fmaxf(amax, fmaxf(fabsf(v[2 * ni]), fabsf(v[2 * ni + 1])));
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            if (!valid) return;
+            const unsigned char sf_byte = pm_fp8_scale_byte(amax);
+            const float inv_s = pm_fp8_inv_scale(sf_byte);
+            unsigned short* dst = reinterpret_cast<unsigned short*>(sm + r_loc * 128u + wn);
+            dst[0u + t] = pm_cvt_f32x2_e4m3x2(v[0] * inv_s, v[1] * inv_s);
+            dst[4u + t] = pm_cvt_f32x2_e4m3x2(v[2] * inv_s, v[3] * inv_s);
+            dst[8u + t] = pm_cvt_f32x2_e4m3x2(v[4] * inv_s, v[5] * inv_s);
+            dst[12u + t] = pm_cvt_f32x2_e4m3x2(v[6] * inv_s, v[7] * inv_s);
+            if (t == 0u) {
+                pm_st_u8_pol(out_sf + (size_t)(m0 + r_loc) * act_sb + out_blk, sf_byte, ef);
+            }
+        };
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            const unsigned int r0 = wm + (unsigned int)mi * 16u + g;
+            stage_row(r0, mi, 0);
+            stage_row(r0 + 8u, mi, 1);
+        }
+    }
+    __syncthreads();
+    const unsigned int n16_valid = n_valid >> 4;
+    const unsigned int tot_u4 = m_valid * n16_valid;
+    for (unsigned int u = tid; u < tot_u4; u += 512u) {
+        const unsigned int r = u / n16_valid;
+        const unsigned int c = u - r * n16_valid;
+        pm_st_u4_pol(
+            reinterpret_cast<uint4*>(out_codes + (size_t)(m0 + r) * part_rows + n0) + c,
+            reinterpret_cast<const uint4*>(sm + r * 128u)[c], ef);
+    }
 }

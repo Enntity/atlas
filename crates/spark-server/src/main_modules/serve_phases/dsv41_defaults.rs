@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Four-GPU GB10 auto-profile for DeepSeek-V4.1-Flash (`deepseek_v41`).
+//! Four-GPU and three-GPU GB10 auto-profile for DeepSeek-V4.1-Flash (`deepseek_v41`).
 //!
 //! Applied from `main` strictly BEFORE the Tokio runtime is built, while the
 //! process is still single-threaded, so `set_var` cannot race a concurrent
 //! `getenv`. Every entry is installed via `set_if_unset`: an explicit user
 //! `ATLAS_*` (including `=0`) always wins. Opt out entirely with
 //! `ATLAS_DSV41_NO_DEFAULTS=1`.
+//!
+//! Attribution: built independently in Atlas (AGPL-3.0-only), informed by
+//! DeepSeek's reference implementation (MIT), D-Cut (`arXiv:2607.14647`), and
+//! public engineering benchmarks/techniques across `knapcio/ds41-fast` (MXFP6
+//! draft head, prefill MoE tiling, CUDA 13.5 SM121 tuning),
+//! `christopherowen/spark-ds41f` (CUDA 13.5 runtime and wide-M prefill routing),
+//! `NVIDIA/hyperflare-inference`, `ALDRISE Engine DSV41`, and `Bonelli Systems Pico`.
 
 use crate::cli::{Cli, Command, ServeArgs};
 use crate::main_modules::serve_phases::{load_model_config, resolve_model_dir};
@@ -49,14 +56,16 @@ const SPECULATIVE: &[Lever] = &[
     ("ATLAS_STRICT_SPEC", "1"),
     ("ATLAS_MTP_DCUT_RATIO", "0.75"),
     ("ATLAS_MTP_DCUT_ADAPTIVE", "0"),
-    ("ATLAS_MTP_DCUT_TAU", "0.20"),
+    ("ATLAS_MTP_DCUT_TAU", "0.10"),
     ("ATLAS_MTP_DCUT_BUCKET", "4"),
-    ("ATLAS_DSV41_DEAD_ROWS_TAU", "0.15"),
+    ("ATLAS_DSV41_DEAD_ROWS_TAU", "0"),
     ("ATLAS_DSV41_DEAD_ROWS_MODE", "opt"),
+    ("ATLAS_DSV41_DEAD_ROWS_ALPHA", "0.35"),
+    ("ATLAS_DSV41_DEAD_ROWS_FAIR_FLOOR", "0.0"),
     ("ATLAS_DSV41_MARKOV_LOCAL", "0"),
     ("ATLAS_DSV41_MARKOV_RESCORE", "0"),
     ("ATLAS_DSV41_ONLINE_CALIB", "1"),
-    ("ATLAS_DSV41_DRAFT_HEAD", "fp4"),
+    ("ATLAS_DSV41_DRAFT_HEAD", "fp6"),
     ("ATLAS_DSV41_MARGIN_GAIN", "2.0"),
     ("ATLAS_DSV41_TREE_ESCAPE_P", "0.85"),
     ("ATLAS_DSV41_COPY_MATCH", "6"),
@@ -69,19 +78,21 @@ const SPECULATIVE: &[Lever] = &[
 const FOUR_RANK: &[Lever] = &[];
 
 const FOUR_RANK_SPECULATIVE: &[Lever] = &[
-    ("ATLAS_DFLASH_TREE_COST", "19.5,2.1,1.7,2.8"),
-    ("ATLAS_DSV41_GATE_MS", "19.5,2.1"),
-    ("ATLAS_MTP_DCUT_COST", "18.0,0.34,3.5"),
+    ("ATLAS_DFLASH_TREE_COST", "12.5,2.4,1.9,3.2"),
+    ("ATLAS_DSV41_GATE_MS", "12.5,2.4"),
+    ("ATLAS_DSV41_DEAD_ROWS_BASE_MS", "12.5"),
+    ("ATLAS_DSV41_DEAD_ROWS_MOE_MS", "0.52"),
+    ("ATLAS_MTP_DCUT_COST", "19.0,0.29,1.5"),
 ];
 
 fn ladder_for(num_drafts: usize) -> String {
     let d = num_drafts.max(1);
     format!(
         "1:{d},2:{},4:{},8:{},16:{}",
-        d.min(7),
         d.min(5),
-        d.min(4),
-        d.min(2)
+        d.min(5),
+        d.min(5),
+        d.min(3)
     )
 }
 
@@ -125,8 +136,8 @@ fn apply(
 const THREE_RANK: &[Lever] = &[
     ("ATLAS_DSV41_ROWS", "32768"),
     ("ATLAS_DSV41_ENGRAM_CACHE_ROWS", "262144"),
-    ("ATLAS_DSV41_GRAPH_MAX_GRAPHS", "192"),
-    ("ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS", "256"),
+    ("ATLAS_DSV41_GRAPH_MAX_GRAPHS", "512"),
+    ("ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS", "1024"),
     ("ATLAS_OOM_WATCHDOG_MB", "1024"),
     ("NCCL_MAX_NCHANNELS", "1"),
     ("NCCL_MIN_NCHANNELS", "1"),
@@ -136,9 +147,11 @@ const THREE_RANK: &[Lever] = &[
 ];
 
 const THREE_RANK_SPECULATIVE: &[Lever] = &[
-    ("ATLAS_DFLASH_TREE_COST", "23.5,3.6,2.8,4.8"),
-    ("ATLAS_DSV41_GATE_MS", "23.5,3.6"),
-    ("ATLAS_MTP_DCUT_COST", "22.0,0.48,4.5"),
+    ("ATLAS_DFLASH_TREE_COST", "16.0,3.2,2.5,4.5"),
+    ("ATLAS_DSV41_GATE_MS", "16.0,3.2"),
+    ("ATLAS_DSV41_DEAD_ROWS_BASE_MS", "16.0"),
+    ("ATLAS_DSV41_DEAD_ROWS_MOE_MS", "0.68"),
+    ("ATLAS_MTP_DCUT_COST", "26.0,0.40,1.0"),
 ];
 
 /// Bound glibc per-thread arena hoarding and disable its dynamic 32 MiB
@@ -247,24 +260,28 @@ mod tests {
         let vars = build_vars(true, 15, false);
         let map: HashMap<_, _> = vars.into_iter().collect();
         assert_eq!(map["ATLAS_DFLASH_TREE"], "16");
-        assert_eq!(map["ATLAS_MTP_K_LADDER"], "1:15,2:7,4:5,8:4,16:2");
+        assert_eq!(map["ATLAS_MTP_K_LADDER"], "1:15,2:5,4:5,8:5,16:3");
         assert_eq!(map["ATLAS_MTP_DCUT_RATIO"], "0.75");
         assert_eq!(map["ATLAS_MTP_DCUT_ADAPTIVE"], "0");
-        assert_eq!(map["ATLAS_MTP_DCUT_TAU"], "0.20");
+        assert_eq!(map["ATLAS_MTP_DCUT_TAU"], "0.10");
         assert_eq!(map["ATLAS_MTP_DCUT_BUCKET"], "4");
-        assert_eq!(map["ATLAS_MTP_DCUT_COST"], "18.0,0.34,3.5");
-        assert_eq!(map["ATLAS_DSV41_DEAD_ROWS_TAU"], "0.15");
+        assert_eq!(map["ATLAS_MTP_DCUT_COST"], "19.0,0.29,1.5");
+        assert_eq!(map["ATLAS_DSV41_DEAD_ROWS_TAU"], "0");
         assert_eq!(map["ATLAS_DSV41_DEAD_ROWS_MODE"], "opt");
+        assert_eq!(map["ATLAS_DSV41_DEAD_ROWS_ALPHA"], "0.35");
+        assert_eq!(map["ATLAS_DSV41_DEAD_ROWS_FAIR_FLOOR"], "0.0");
+        assert_eq!(map["ATLAS_DSV41_DEAD_ROWS_BASE_MS"], "12.5");
+        assert_eq!(map["ATLAS_DSV41_DEAD_ROWS_MOE_MS"], "0.52");
         assert_eq!(map["ATLAS_DSV41_MARKOV_LOCAL"], "0");
         assert_eq!(map["ATLAS_DSV41_MARKOV_RESCORE"], "0");
         assert_eq!(map["ATLAS_DSV41_ONLINE_CALIB"], "1");
-        assert_eq!(map["ATLAS_DSV41_DRAFT_HEAD"], "fp4");
+        assert_eq!(map["ATLAS_DSV41_DRAFT_HEAD"], "fp6");
         assert_eq!(map["ATLAS_DSV41_MARGIN_GAIN"], "2.0");
         assert_eq!(map["ATLAS_DSV41_TREE_ESCAPE_P"], "0.85");
         assert_eq!(map["ATLAS_DSV41_CHAIN_PASSES"], "1");
         assert_eq!(map["ATLAS_DSV41_CHAIN_MIN_SURV"], "0.70");
-        assert_eq!(map["ATLAS_DSV41_GATE_MS"], "19.5,2.1");
-        assert_eq!(map["ATLAS_DFLASH_TREE_COST"], "19.5,2.1,1.7,2.8");
+        assert_eq!(map["ATLAS_DSV41_GATE_MS"], "12.5,2.4");
+        assert_eq!(map["ATLAS_DFLASH_TREE_COST"], "12.5,2.4,1.9,3.2");
         assert_eq!(map["ATLAS_DECODE_SHARE_MAX_CHUNK"], "8192");
         assert_eq!(map["ATLAS_DECODE_SHARE_GRACE_TOKENS"], "16384");
         assert_eq!(map["ATLAS_PREFILL_BURST_MAX_TOKENS"], "4096");
@@ -296,11 +313,13 @@ mod tests {
         assert!(!map.contains_key("ATLAS_RDMA_TOPOLOGY"));
         assert_eq!(map["ATLAS_DSV41_ROWS"], "32768");
         assert_eq!(map["ATLAS_DSV41_ENGRAM_CACHE_ROWS"], "262144");
-        assert_eq!(map["ATLAS_DSV41_GRAPH_MAX_GRAPHS"], "192");
-        assert_eq!(map["ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS"], "256");
-        assert_eq!(map["ATLAS_DFLASH_TREE_COST"], "23.5,3.6,2.8,4.8");
-        assert_eq!(map["ATLAS_DSV41_GATE_MS"], "23.5,3.6");
-        assert_eq!(map["ATLAS_MTP_DCUT_COST"], "22.0,0.48,4.5");
+        assert_eq!(map["ATLAS_DSV41_GRAPH_MAX_GRAPHS"], "512");
+        assert_eq!(map["ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS"], "1024");
+        assert_eq!(map["ATLAS_DFLASH_TREE_COST"], "16.0,3.2,2.5,4.5");
+        assert_eq!(map["ATLAS_DSV41_GATE_MS"], "16.0,3.2");
+        assert_eq!(map["ATLAS_DSV41_DEAD_ROWS_BASE_MS"], "16.0");
+        assert_eq!(map["ATLAS_DSV41_DEAD_ROWS_MOE_MS"], "0.68");
+        assert_eq!(map["ATLAS_MTP_DCUT_COST"], "26.0,0.40,1.0");
         assert_eq!(map["ATLAS_MARCONI_PREFILL_ONLY"], "1");
         assert_eq!(map["ATLAS_OOM_WATCHDOG_MB"], "1024");
         assert_eq!(map["NCCL_MAX_NCHANNELS"], "1");
@@ -336,7 +355,7 @@ mod tests {
         assert_eq!(set_n + kept_n, vars.len());
         assert_eq!(kept_n, 1);
         assert_eq!(env["ATLAS_DFLASH_TREE"], "0");
-        assert_eq!(env["ATLAS_MTP_K_LADDER"], "1:5,2:5,4:5,8:4,16:2");
+        assert_eq!(env["ATLAS_MTP_K_LADDER"], "1:5,2:5,4:5,8:5,16:3");
     }
 
     #[test]

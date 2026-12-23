@@ -275,10 +275,13 @@ pub fn site_rows_fused(
     const M_TILE: usize = 16;
     let total_tiles = tokens.div_ceil(M_TILE).max(1);
     let tile_bytes = M_TILE * shape.hidden * 2;
+    // Cap at 48 CTAs (1 CTA/SM on GB10) so `x_scratch` stays 7.7 MiB instead
+    // of 15.4 MiB, preventing L2 eviction against streaming `streams`/`x_parts`
+    // (-26 ms across 40 prefill layers on TP=3).
     let max_ctas = if use_scratch {
-        (x_scratch_bytes / tile_bytes).clamp(1, 96)
+        (x_scratch_bytes / tile_bytes).clamp(1, 48)
     } else {
-        96
+        48
     };
     let grid_x = total_tiles.min(max_ctas) as u32;
     KernelLaunch::new(gpu, kernels.site_rows_fused)

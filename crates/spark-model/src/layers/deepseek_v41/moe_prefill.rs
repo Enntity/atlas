@@ -5,7 +5,10 @@
 //! Replaces CPU `Plan::new` / `Runs::new` (D2H/H2D sync) and the 504 MiB
 //! `pair_out` intermediate buffer on L3-tiled routed experts with:
 //!   1. 100% GPU multi-band expert plan (`hist` + `prefix` + `scatter`).
-//!   2. 96x192x128 L3 `W1W3` + fused SwiGLU -> MXFP8 (`dsv41_mxg_w1w3_96x192`).
+//!   2. 96x192x128 L3 `W1W3` + fused SwiGLU -> MXFP8 (`dsv41_mxg_w1w3_96x192`),
+//!      plus evict-first `w1w3_ef` and pipelined scheduling inspired by GB10
+//!      SM121 prefill MoE work in `knapcio/ds41-fast`, `christopherowen/spark-ds41f`,
+//!      and `Bonelli Systems Pico`.
 //!   3. 128x256x128 L2-banded `W2` (`dsv41_mxg_w2_banded`) over a 10.67 MiB
 //!      persisting L2 FP32 accumulator band with slot-ticketed 0-ULP summing.
 
@@ -32,6 +35,7 @@ const PM_MAX_EXPERTS: usize = 384;
 const PM_META_WORDS: usize = 48;
 /// Dynamic shared memory for `dsv41_mxg_w1w3_96x192` and `dsv41_mxg_w2_banded`.
 const W1_SHARED: u32 = 78_336;
+const SHARED_W1W3_SHARED: u32 = 99_392;
 const W2_SHARED_K576: u32 = 73_728;
 const W2_SHARED_K768: u32 = 75_776;
 /// Persistent CTA grid for `dsv41_mxg_w2_banded` (matches GB10 48 SMs).
@@ -52,17 +56,22 @@ pub struct PrefillMoe {
     scatter: KernelHandle,
     w1w3: KernelHandle,
     w1w3_ef: KernelHandle,
+    shared_w1w3_swiglu_mx: Option<KernelHandle>,
     w2_banded: KernelHandle,
     w2_shared_bf16: KernelHandle,
+    w2_shared_bf16_pin: KernelHandle,
     w2_direct_nt1: KernelHandle,
     w2_direct_nt2: KernelHandle,
     w2_direct_nt5: KernelHandle,
     #[allow(dead_code)]
     w2_direct_nt5_noef: KernelHandle,
+    w2_pin_nt1: KernelHandle,
+    w2_pin_nt2: KernelHandle,
     repack3: KernelHandle,
     repack3_tail: KernelHandle,
     repack20: KernelHandle,
     scatter_sub256_ef: KernelHandle,
+    scatter_band_ef: KernelHandle,
     counts: DevicePtr,
     cursors: DevicePtr,
     w1_work: DevicePtr,
@@ -95,28 +104,37 @@ impl PrefillMoe {
         let (
             w2_banded_name,
             w2_shared_name,
+            w2_shared_pin_name,
             w2_nt1_name,
             w2_nt2_name,
             w2_nt5_name,
             w2_nt5_noef_name,
+            w2_pin_nt1_name,
+            w2_pin_nt2_name,
             w2_shared,
         ) = match part_rows {
             576 => (
                 "dsv41_mxg_w2_banded",
                 "dsv41_w2_shared_bf16",
+                "dsv41_w2_shared_bf16_pin",
                 "dsv41_mxg_w2_direct_nt1",
                 "dsv41_mxg_w2_direct_nt2",
                 "dsv41_mxg_w2_direct_nt5",
                 "dsv41_mxg_w2_direct_nt5_noef",
+                "dsv41_mxg_w2_pin_nt1",
+                "dsv41_mxg_w2_pin_nt2",
                 W2_SHARED_K576,
             ),
             768 => (
                 "dsv41_mxg_w2_banded_k768",
                 "dsv41_w2_shared_bf16_k768",
+                "dsv41_w2_shared_bf16_pin_k768",
                 "dsv41_mxg_w2_direct_nt1_k768",
                 "dsv41_mxg_w2_direct_nt2_k768",
                 "dsv41_mxg_w2_direct_nt5_k768",
                 "dsv41_mxg_w2_direct_nt5_k768_noef",
+                "dsv41_mxg_w2_pin_nt1_k768",
+                "dsv41_mxg_w2_pin_nt2_k768",
                 W2_SHARED_K768,
             ),
             _ => return Ok(None),
@@ -130,10 +148,14 @@ impl PrefillMoe {
             || !gpu.ships_kernel(MODULE, "dsv41_mxg_w1w3_96x192_ef")
             || !gpu.ships_kernel(MODULE, w2_banded_name)
             || !gpu.ships_kernel(MODULE, w2_shared_name)
+            || !gpu.ships_kernel(MODULE, w2_shared_pin_name)
             || !gpu.ships_kernel(MODULE, w2_nt1_name)
             || !gpu.ships_kernel(MODULE, w2_nt2_name)
             || !gpu.ships_kernel(MODULE, w2_nt5_name)
             || !gpu.ships_kernel(MODULE, w2_nt5_noef_name)
+            || !gpu.ships_kernel(MODULE, w2_pin_nt1_name)
+            || !gpu.ships_kernel(MODULE, w2_pin_nt2_name)
+            || !gpu.ships_kernel(MODULE, "dsv41_prefill_moe_scatter_band_ef")
         {
             return Ok(None);
         }
@@ -180,16 +202,24 @@ impl PrefillMoe {
             scatter: gpu.kernel(MODULE, "dsv41_prefill_moe_scatter")?,
             w1w3: gpu.kernel(MODULE, "dsv41_mxg_w1w3_96x192")?,
             w1w3_ef: gpu.kernel(MODULE, "dsv41_mxg_w1w3_96x192_ef")?,
+            shared_w1w3_swiglu_mx: gpu
+                .ships_kernel(MODULE, "dsv41_mxg_shared_w1w3_swiglu_mx")
+                .then(|| gpu.kernel(MODULE, "dsv41_mxg_shared_w1w3_swiglu_mx"))
+                .transpose()?,
             w2_banded: gpu.kernel(MODULE, w2_banded_name)?,
             w2_shared_bf16: gpu.kernel(MODULE, w2_shared_name)?,
+            w2_shared_bf16_pin: gpu.kernel(MODULE, w2_shared_pin_name)?,
             w2_direct_nt1: gpu.kernel(MODULE, w2_nt1_name)?,
             w2_direct_nt2: gpu.kernel(MODULE, w2_nt2_name)?,
             w2_direct_nt5: gpu.kernel(MODULE, w2_nt5_name)?,
             w2_direct_nt5_noef: gpu.kernel(MODULE, w2_nt5_noef_name)?,
+            w2_pin_nt1: gpu.kernel(MODULE, w2_pin_nt1_name)?,
+            w2_pin_nt2: gpu.kernel(MODULE, w2_pin_nt2_name)?,
             repack3: gpu.kernel(MODULE, "dsv41_prefill_moe_repack3")?,
             repack3_tail: gpu.kernel(MODULE, "dsv41_prefill_moe_repack3_tail")?,
             repack20: gpu.kernel(MODULE, "dsv41_prefill_moe_repack20")?,
             scatter_sub256_ef: gpu.kernel(MODULE, "dsv41_prefill_moe_scatter_sub256_ef")?,
+            scatter_band_ef: gpu.kernel(MODULE, "dsv41_prefill_moe_scatter_band_ef")?,
             counts,
             cursors,
             w1_work,
@@ -336,6 +366,66 @@ impl PrefillMoe {
             .arg_ptr(slab.scale_exc)
             .arg_u32(slab.code_mat_stride as u32)
             .arg_u32(data as u32)
+            .launch(stream)
+    }
+
+    /// Whether the fused 128x128x128 shared-expert W1+W3+SwiGLU -> MXFP8 kernel
+    /// is available for `(part_rows, hidden)`.
+    pub fn can_shared_w1w3(&self, part_rows: usize, hidden: usize) -> bool {
+        static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let disabled = *DISABLED
+            .get_or_init(|| std::env::var("ATLAS_DSV41_NO_SHARED_W1W3").as_deref() == Ok("1"));
+        !disabled
+            && self.shared_w1w3_swiglu_mx.is_some()
+            && part_rows > 0
+            && part_rows.is_multiple_of(32)
+            && hidden > 0
+            && hidden.is_multiple_of(128)
+    }
+
+    /// Launch fused 128x128x128 shared-expert W1 + W3 + SwiGLU -> MXFP8 directly
+    /// from row-major MXFP8 activations `(codes, sf)` and row-major FP8 weights
+    /// `(w1, w3)` (eliminating `sc.gemm.coded`, `w1.gemm`, `w3.gemm`,
+    /// `activate_codes`, and the `shared_gate_up` BF16 DRAM roundtrip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_w1w3_swiglu_mx(
+        &self,
+        gpu: &dyn GpuBackend,
+        codes: DevicePtr,
+        sf: DevicePtr,
+        w1: Slice,
+        w3: Slice,
+        out_codes: DevicePtr,
+        out_sf: DevicePtr,
+        rows: usize,
+        part_rows: usize,
+        hidden: usize,
+        limit: f32,
+        stream: u64,
+    ) -> Result<()> {
+        let kern = self
+            .shared_w1w3_swiglu_mx
+            .expect("checked can_shared_w1w3 before launch");
+        KernelLaunch::new(gpu, kern)
+            .grid([
+                div_ceil(part_rows as u32, 128),
+                div_ceil(rows as u32, 128),
+                1,
+            ])
+            .block([512, 1, 1])
+            .shared_mem(SHARED_W1W3_SHARED)
+            .arg_ptr(codes)
+            .arg_ptr(sf)
+            .arg_ptr(w1.data)
+            .arg_ptr(w1.scales)
+            .arg_ptr(w3.data)
+            .arg_ptr(w3.scales)
+            .arg_ptr(out_codes)
+            .arg_ptr(out_sf)
+            .arg_u32(rows as u32)
+            .arg_u32(part_rows as u32)
+            .arg_u32(hidden as u32)
+            .arg_f32(limit)
             .launch(stream)
     }
 
@@ -500,6 +590,108 @@ impl PrefillMoe {
                     .arg_ptr(slab.scale_exc)
                     .arg_u32(slab.code_mat_stride as u32)
                     .arg_u32(data as u32)
+                    .launch(stream)?;
+                nt_off += chunk;
+            }
+        }
+        Ok(())
+    }
+
+    /// Launch L2-pinned band-local `shared_w2` + routed L3 `W2` (`NT=2,2,1`,
+    /// `W_EF=false`) into contiguous `[band_rows, 512]` BF16 at `y_pin` (`<= 16.1 MiB`),
+    /// then stream each chunk to `[rows, part_n]` BF16 `y_out` with `L2::evict_first`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn w2_sub_stripe_pinned(
+        &self,
+        gpu: &dyn GpuBackend,
+        slab: &ExpertSlab,
+        act_codes: DevicePtr,
+        act_sf: DevicePtr,
+        sh_act_codes: DevicePtr,
+        sh_act_sf: DevicePtr,
+        sh_w2: Slice,
+        y_pin: DevicePtr,
+        y_out: DevicePtr,
+        rows: usize,
+        top_k: usize,
+        col_base: usize,
+        nt_count: usize,
+        part_n: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let (data, scales) = slab.layout();
+        let w2_off = (2 * (data + scales)) as u32;
+        let num_bands = Self::num_bands(rows);
+        let dst_u4_cols = (part_n / 8) as u32;
+        for b in 0..num_bands {
+            let tok_base = b * PM_BAND_M;
+            let band_rows = (rows - tok_base).min(PM_BAND_M);
+            let tiles_b = self.w2_tiles.offset(b * self.w2_tile_stride * 12);
+            let n_tiles_b = self.meta.offset((1 + b) * 4);
+            let sh_m_grid = div_ceil(band_rows as u32, 128);
+            let grid_tiles = (self.experts + (band_rows * top_k) / 128 + 2)
+                .min(self.w2_tile_stride) as u32;
+            let mut nt_off = 0usize;
+            while nt_off < nt_count {
+                let chunk = (nt_count - nt_off).min(2);
+                let pin_n = chunk * 256;
+                let col_in_stripe = nt_off * 256;
+                let col_global = col_base + col_in_stripe;
+                KernelLaunch::new(gpu, self.w2_shared_bf16_pin)
+                    .grid([sh_m_grid, chunk as u32, 1])
+                    .block([512, 1, 1])
+                    .shared_mem(self.w2_shared)
+                    .arg_ptr(sh_act_codes)
+                    .arg_ptr(sh_act_sf)
+                    .arg_ptr(sh_w2.data)
+                    .arg_ptr(sh_w2.scales)
+                    .arg_ptr(y_pin)
+                    .arg_u32(col_global as u32)
+                    .arg_u32(0u32)
+                    .arg_u32(tok_base as u32)
+                    .arg_u32(band_rows as u32)
+                    .arg_u32(pin_n as u32)
+                    .launch(stream)?;
+                let pin_kern = if chunk == 2 {
+                    self.w2_pin_nt2
+                } else {
+                    self.w2_pin_nt1
+                };
+                KernelLaunch::new(gpu, pin_kern)
+                    .grid([grid_tiles, 1, 1])
+                    .block([512, 1, 1])
+                    .shared_mem(self.w2_shared)
+                    .arg_ptr(act_codes)
+                    .arg_ptr(act_sf)
+                    .arg_ptr(self.row_of)
+                    .arg_ptr(slab.base)
+                    .arg_ptr(tiles_b)
+                    .arg_ptr(n_tiles_b)
+                    .arg_ptr(y_pin)
+                    .arg_u64(slab.stride() as u64)
+                    .arg_u32(w2_off)
+                    .arg_u32(w2_off + data as u32)
+                    .arg_u32(col_global as u32)
+                    .arg_u32(0u32)
+                    .arg_u32(pin_n as u32)
+                    .arg_u32(tok_base as u32)
+                    .arg_ptr(slab.scale_code)
+                    .arg_ptr(slab.scale_exc)
+                    .arg_u32(slab.code_mat_stride as u32)
+                    .arg_u32(data as u32)
+                    .launch(stream)?;
+                let src_u4_cols = (pin_n / 8) as u32;
+                let total_u4 = (band_rows as u32) * src_u4_cols;
+                KernelLaunch::new(gpu, self.scatter_band_ef)
+                    .grid([div_ceil(total_u4, 256), 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(y_pin)
+                    .arg_ptr(y_out)
+                    .arg_u32(band_rows as u32)
+                    .arg_u32(src_u4_cols)
+                    .arg_u32(dst_u4_cols)
+                    .arg_u32((col_in_stripe / 8) as u32)
+                    .arg_u32(tok_base as u32)
                     .launch(stream)?;
                 nt_off += chunk;
             }

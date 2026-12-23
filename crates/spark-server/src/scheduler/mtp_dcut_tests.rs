@@ -403,13 +403,22 @@ fn select_dead_rows_keeps_live_and_buckets_up_with_padding() {
     assert_eq!(live2c, vec![1, 1]);
     let r2c: usize = ks2c.iter().map(|d| d + 1).sum();
     assert_eq!(r2c, 8, "4 live rows at C=2 must snap to 8");
-    // C=8 marginal throughput prunes mediocre 0.25-survival tails while keeping high-survival drafts.
+    // C=8 marginal throughput under measured 248 GB/s TP=3 physics (base=17.5, moe=0.99)
+    // prunes mediocre tails (surv[1]=0.375) cleanly down to M_live=16 (fast L1 path!),
+    // while keeping hot streams (0.95^j) at full depth.
     let med = [0.75f32.ln(), 0.50f32.ln(), 0.60f32.ln(), 0.60f32.ln(), 0.60f32.ln()];
     let med_confs: Vec<&[f32]> = vec![&med; 8];
-    let (_, live_med) = select_dead_rows_with(&med_confs, &caps, 0.15, true, 0.62);
+    let (_, live_med) = select_dead_rows_with(&med_confs, &caps, 0.20, true, 0.99);
     let live_med_rows: usize = live_med.iter().map(|d| d + 1).sum();
     assert!(
-        live_med_rows <= 24,
-        "marginal optimizer must prune low-survival C=8 tails, got live_rows={live_med_rows} ({live_med:?})"
+        live_med_rows <= 20,
+        "TP=3 physics optimizer must prune low-survival C=8 tails, got live_rows={live_med_rows} ({live_med:?})"
+    );
+    // Optional straggler-fair floor still preserves depth-2 when explicitly enabled.
+    let (_, live_fair) =
+        select_dead_rows_physics(&med_confs, &caps, 0.20, true, 17.5, 0.99, 0.46, 0.25);
+    assert!(
+        live_fair.iter().all(|&d| d >= 2),
+        "explicit fair_floor=0.25 must preserve depth-2 when surv[1]=0.375 ({live_fair:?})"
     );
 }

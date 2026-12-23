@@ -121,7 +121,8 @@ impl Block {
         let can_wo_a_grouped = !force_wo_a_cublas
             && k.cqsp64.is_some()
             && s.o_groups == CQ_GROUPS
-            && s.o_rank == 256
+            && s.o_rank > 0
+            && s.o_rank.is_multiple_of(128)
             && group_in == 4096;
         let use_wo_b_whole =
             g.wo_b_whole.is_some() && s.hc.copies == 4 && s.hidden.is_multiple_of(64);
@@ -152,6 +153,7 @@ impl Block {
                     q_rows,
                     code_stride,
                     sf_stride,
+                    s.o_rank,
                     stream,
                 )?;
                 MxAct {

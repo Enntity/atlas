@@ -1868,7 +1868,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_hc_mix_fused(
 
 static __device__ __forceinline__ uint4 dsv41_hc_ld_u4_ef(const void* p) {
     uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p));
     return v;
@@ -1882,7 +1882,7 @@ static __device__ __forceinline__ void dsv41_hc_st_u4_ef(void* p, uint4 v) {
 
 static __device__ __forceinline__ void dsv41_hc_cp_async16(void* smem_dst, const void* gmem_src) {
     const unsigned int addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_dst));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n"
+    asm volatile("cp.async.ca.shared.global.L2::256B [%0], [%1], 16;\n"
                  :: "r"(addr), "l"(gmem_src)
                  : "memory");
 }

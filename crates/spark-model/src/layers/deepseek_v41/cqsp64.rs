@@ -19,6 +19,7 @@ pub const CQ_FP4_KV_BYTES: usize = 288;
 pub const CQ_PAIR_BYTES: usize = 356;
 const CQ_SMEM_BYTES: u32 = 100_928;
 const CQ_WOA_SMEM_BYTES: u32 = 50_688;
+const CQ_WOA_128_SMEM_BYTES: u32 = 67_584;
 const CQ_SWA_GRID: u32 = 48;
 
 pub fn disabled_by_env() -> bool {
@@ -37,6 +38,7 @@ pub struct Cqsp64Kernels {
     attn_swa: KernelHandle,
     attn_csa2: KernelHandle,
     wo_a_grouped: KernelHandle,
+    wo_a_grouped_128: Option<KernelHandle>,
 }
 
 impl Cqsp64Kernels {
@@ -53,6 +55,10 @@ impl Cqsp64Kernels {
             attn_swa: gpu.kernel(MODULE, "dsv41_cqsp64_attn_swa")?,
             attn_csa2: gpu.kernel(MODULE, "dsv41_cqsp64_attn_csa2")?,
             wo_a_grouped: gpu.kernel(MODULE, "dsv41_cqsp64_wo_a_grouped")?,
+            wo_a_grouped_128: gpu
+                .ships_kernel(MODULE, "dsv41_cqsp64_wo_a_grouped_128x128")
+                .then(|| gpu.kernel(MODULE, "dsv41_cqsp64_wo_a_grouped_128x128"))
+                .transpose()?,
         }))
     }
 
@@ -235,8 +241,10 @@ impl Cqsp64Kernels {
             .launch(stream)
     }
 
-    /// Grouped 8-group `wo_a` (`[q_rows, 4096] x [256, 4096]^T -> [q_rows, 2048]`
+    /// Grouped 8-group `wo_a` (`[q_rows, 4096] x [o_rank, 4096]^T -> [q_rows, 8 * o_rank]`
     /// MXFP8 + cuBLASLt-swizzled scales directly into `out_q`/`out_sf`).
+    /// Uses the 512-thread 128x128x128 kernel for wide `o_rank` (e.g. 1024) and
+    /// `q_rows >= 256`, and falls back to the 256-thread 64x128x128 kernel otherwise.
     #[allow(clippy::too_many_arguments)]
     pub fn wo_a_grouped(
         self,
@@ -251,10 +259,36 @@ impl Cqsp64Kernels {
         q_rows: usize,
         code_stride: usize,
         sf_stride: usize,
+        o_rank: usize,
         stream: u64,
     ) -> Result<()> {
+        debug_assert!(o_rank > 0 && o_rank.is_multiple_of(128));
+        if let Some(k128) = self.wo_a_grouped_128
+            && (o_rank >= 512 || q_rows >= 256)
+        {
+            return KernelLaunch::new(gpu, k128)
+                .grid([
+                    (o_rank / 128) as u32,
+                    div_ceil(q_rows as u32, 128),
+                    CQ_GROUPS as u32,
+                ])
+                .block([512, 1, 1])
+                .shared_mem(CQ_WOA_128_SMEM_BYTES)
+                .arg_ptr(a_codes_base)
+                .arg_ptr(a_sfs_base)
+                .arg_ptr(w_data_base)
+                .arg_ptr(w_sfs_base)
+                .arg_ptr(out_q)
+                .arg_ptr(out_sf)
+                .arg_u32(q_local as u32)
+                .arg_u32(q_rows as u32)
+                .arg_u64(code_stride as u64)
+                .arg_u64(sf_stride as u64)
+                .arg_u32(o_rank as u32)
+                .launch(stream);
+        }
         KernelLaunch::new(gpu, self.wo_a_grouped)
-            .grid([2, div_ceil(q_rows as u32, 128) * 2, CQ_GROUPS as u32])
+            .grid([(o_rank / 128) as u32, div_ceil(q_rows as u32, 128) * 2, CQ_GROUPS as u32])
             .block([256, 1, 1])
             .shared_mem(CQ_WOA_SMEM_BYTES)
             .arg_ptr(a_codes_base)
@@ -267,6 +301,7 @@ impl Cqsp64Kernels {
             .arg_u32(q_rows as u32)
             .arg_u64(code_stride as u64)
             .arg_u64(sf_stride as u64)
+            .arg_u32(o_rank as u32)
             .launch(stream)
     }
 }

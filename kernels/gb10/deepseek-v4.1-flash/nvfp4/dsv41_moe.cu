@@ -347,7 +347,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_moe_scores_tc(
 
 // Coalesced 8x64-tiled tensor-core router gate (`~240 GB/s` on GB10 LPDDR5X):
 // 8 warps stream contiguous K-slices with kU=2 double-buffered 16-byte loads.
-// Grid (experts / 8, 1, 1), block 256. Requires experts % 8 == 0, H % 64 == 0, 1 <= T <= 16.
+// Grid (experts / 8, ceil(T / 16), 1), block 256. Requires experts % 8 == 0, H % 64 == 0, 1 <= T <= 64.
 extern "C" __global__ void __launch_bounds__(256) dsv41_moe_scores_tc_tiled(
     const __nv_bfloat16* __restrict__ x,
     const unsigned char* __restrict__ gate_l2,
@@ -357,16 +357,17 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_moe_scores_tc_tiled(
     unsigned int T) {
     atlas_pdl_enter_serial();
     const unsigned int n8 = blockIdx.x;
+    const unsigned int t0 = blockIdx.y << 4;
     const unsigned int e0 = n8 << 3;
-    if (e0 >= experts) return;
+    if (e0 >= experts || t0 >= T) return;
     const unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const unsigned int g = lane >> 2, c = lane & 3u;
     const unsigned int n_kp = H >> 6;
     const unsigned int p0 = (n_kp * warp) >> 3;
     const unsigned int p1 = (n_kp * (warp + 1u)) >> 3;
     const unsigned char* w_base = gate_l2 + (size_t)n8 * n_kp * 1024ull + lane * 16u;
-    const __nv_bfloat16* x_lo = (g < T) ? x + (size_t)g * H : nullptr;
-    const __nv_bfloat16* x_hi = (g + 8u < T) ? x + (size_t)(g + 8u) * H : nullptr;
+    const __nv_bfloat16* x_lo = (t0 + g < T) ? x + (size_t)(t0 + g) * H : nullptr;
+    const __nv_bfloat16* x_hi = (t0 + g + 8u < T) ? x + (size_t)(t0 + g + 8u) * H : nullptr;
     const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (p0 < p1) {
@@ -424,7 +425,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_moe_scores_tc_tiled(
     if (warp != 0u) return;
     #pragma unroll
     for (int q = 0; q < 4; ++q) {
-        const unsigned int t = (q < 2) ? g : (g + 8u);
+        const unsigned int t = t0 + ((q < 2) ? g : (g + 8u));
         const unsigned int e_off = 2u * c + (unsigned int)(q & 1);
         if (t < T && e0 + e_off < experts) {
             const float s0 = (red[0][lane][q] + red[1][lane][q]) + (red[2][lane][q] + red[3][lane][q]);
@@ -444,6 +445,137 @@ extern "C" __global__ void dsv41_moe_soften(float* __restrict__ score, unsigned 
     if (i >= count) return;
     const float logit = score[i];
     score[i] = sqrtf(logit > 20.0f ? logit : log1pf(expf(logit)));
+}
+
+static __device__ __forceinline__ unsigned long long dsv41_moe_pack_key(float v, unsigned int e) {
+    if (!(v > -INFINITY)) return 0ull;
+    unsigned int b = __float_as_uint(v);
+    if ((b & 0x7FFFFFFFu) == 0u) b = 0u;
+    const unsigned int uv = (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+    return ((unsigned long long)uv << 16) | (unsigned long long)(0xFFFFu - e);
+}
+
+template <int C>
+static __device__ __forceinline__ void dsv41_soften_pick_one(
+    const float* __restrict__ row,
+    const float* __restrict__ sb,
+    unsigned int lane,
+    unsigned int experts,
+    unsigned int top_k,
+    unsigned int& my_e,
+    float& my_sc) {
+    float sv[C];
+    unsigned long long keys[C];
+    #pragma unroll
+    for (int c = 0; c < C; ++c) {
+        const unsigned int e = lane + ((unsigned int)c << 5);
+        float sc = 0.0f;
+        if (e < experts) {
+            const float logit = __ldg(row + e);
+            sc = sqrtf(logit > 20.0f ? logit : log1pf(expf(logit)));
+        }
+        sv[c] = sc;
+        keys[c] = (e < experts) ? dsv41_moe_pack_key(sc + sb[e], e) : 0ull;
+    }
+    my_e = DSV41_NO_TOKEN;
+    my_sc = 0.0f;
+    for (unsigned int k = 0u; k < top_k; ++k) {
+        unsigned long long best = 0ull;
+        #pragma unroll
+        for (int c = 0; c < C; ++c) best = best > keys[c] ? best : keys[c];
+        #pragma unroll
+        for (unsigned int o = 16u; o > 0u; o >>= 1) {
+            const unsigned long long ov = __shfl_xor_sync(0xffffffffu, best, o);
+            best = best > ov ? best : ov;
+        }
+        const unsigned int bi =
+            (best == 0ull) ? DSV41_NO_TOKEN : (0xFFFFu - (unsigned int)(best & 0xFFFFu));
+        float bsc = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < C; ++c) {
+            if (keys[c] == best && best != 0ull) {
+                bsc = sv[c];
+                keys[c] = 0ull;
+            }
+        }
+        if (bi < experts) bsc = __shfl_sync(0xffffffffu, bsc, bi & 31u);
+        if (lane == k) {
+            my_e = bi;
+            my_sc = (bi < experts) ? bsc : 0.0f;
+        }
+    }
+}
+
+// Fused `soften` + top-k `pick` at 1 warp per token (8 tokens / 256-thread CTA):
+// eliminates the full-scores DRAM round-trip of `dsv41_moe_soften` and replaces
+// 16-warp/12-barrier `dsv41_moe_pick` with barrier-free warp shuffles.
+extern "C" __global__ void __launch_bounds__(256) dsv41_moe_soften_pick_warp(
+    const float* __restrict__ raw_logits,
+    const float* __restrict__ bias,
+    const float* __restrict__ bias_vl,
+    const unsigned int* __restrict__ token_ids,
+    unsigned int image_token_id,
+    unsigned int* __restrict__ chosen,
+    float* __restrict__ weights,
+    unsigned int tokens,
+    unsigned int experts,
+    unsigned int top_k,
+    float route_scale,
+    unsigned int by_expert) {
+    atlas_pdl_enter();
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5, lane = tid & 31u;
+    __shared__ float s_b_def[DSV41_MAX_EXPERTS];
+    __shared__ float s_b_vl[DSV41_MAX_EXPERTS];
+    __shared__ unsigned int w_pick[8][DSV41_MAX_TOPK];
+    __shared__ float w_sc[8][DSV41_MAX_TOPK];
+    const bool check_vl = (bias_vl != nullptr && token_ids != nullptr && image_token_id != 0u);
+    for (unsigned int i = tid; i < experts; i += 256u) {
+        s_b_def[i] = __ldg(bias + i);
+        if (check_vl) s_b_vl[i] = __ldg(bias_vl + i);
+    }
+    __syncthreads();
+    const unsigned int t = (blockIdx.x << 3) + warp;
+    if (t >= tokens) return;
+    const bool use_vl = check_vl && (__ldg(token_ids + t) == image_token_id);
+    const float* sb = use_vl ? s_b_vl : s_b_def;
+    const float* row = raw_logits + (size_t)t * experts;
+    unsigned int my_e;
+    float my_sc;
+    if (experts <= 128u) {
+        dsv41_soften_pick_one<4>(row, sb, lane, experts, top_k, my_e, my_sc);
+    } else if (experts <= 384u) {
+        dsv41_soften_pick_one<12>(row, sb, lane, experts, top_k, my_e, my_sc);
+    } else {
+        dsv41_soften_pick_one<16>(row, sb, lane, experts, top_k, my_e, my_sc);
+    }
+    if (lane < top_k) {
+        w_pick[warp][lane] = my_e;
+        w_sc[warp][lane] = my_sc;
+    }
+    __syncwarp();
+    if (lane != 0u) return;
+    float sum = 0.0f;
+    for (unsigned int k = 0u; k < top_k; ++k) sum += w_sc[warp][k];
+    if (by_expert) {
+        for (unsigned int k = 1u; k < top_k; ++k) {
+            const unsigned int ke = w_pick[warp][k];
+            const float ks = w_sc[warp][k];
+            unsigned int at = k;
+            while (at > 0u && w_pick[warp][at - 1u] > ke) {
+                w_pick[warp][at] = w_pick[warp][at - 1u];
+                w_sc[warp][at] = w_sc[warp][at - 1u];
+                --at;
+            }
+            w_pick[warp][at] = ke;
+            w_sc[warp][at] = ks;
+        }
+    }
+    const float denom = sum + 1e-20f;
+    for (unsigned int k = 0u; k < top_k; ++k) {
+        chosen[(size_t)t * top_k + k] = w_pick[warp][k];
+        weights[(size_t)t * top_k + k] = w_sc[warp][k] / denom * route_scale;
+    }
 }
 
 // The top_k of score + bias and their weights, as `dsv41_moe_route` picks
