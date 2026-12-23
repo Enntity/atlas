@@ -493,11 +493,17 @@ pub fn gate_suffix_choice(
     suffix_conf: &[f32],
     most_extra: usize,
 ) -> (usize, f32, f32) {
+    let cal: Vec<f32> = suffix_conf
+        .iter()
+        .take(most_extra)
+        .enumerate()
+        .map(|(j, &z)| calibrate_conf_logit(j, z))
+        .collect();
     if let Some(floor) = floor_override() {
         let mut survives = prefix_surv;
         let mut exp_tokens = prefix_exp_tok;
         let mut keep = 0usize;
-        for &logit in suffix_conf.iter().take(most_extra) {
+        for &logit in &cal {
             let next_s = survives * (1.0 / (1.0 + (-logit).exp()));
             if next_s < floor {
                 break;
@@ -513,7 +519,7 @@ pub fn gate_suffix_choice(
         prefix_exp_tok,
         prefix_surv,
         prefix_len,
-        suffix_conf,
+        &cal,
         most_extra,
         base_ms,
         row_ms,

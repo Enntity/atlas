@@ -11,7 +11,7 @@ use spark_runtime::weights::WeightStore;
 
 use super::super::block::{Block, BlockKernels, Candidates, Handoff, Scratch, Shape, Shared};
 use super::super::draft_seq;
-use super::super::engram::{Engram, EngramWeights, held_columns};
+use super::super::engram::{Engram, EngramBufs, EngramWeights, held_columns};
 use super::super::engram_table::{EngramHash, EngramTable, Prefetcher};
 use super::super::gemm::{GemmWeights, gemms};
 use super::super::parts::Held;
@@ -115,6 +115,9 @@ pub fn load_layers(
         .copied()
         .collect();
     let mut built: Vec<Layer> = Vec::with_capacity(layers);
+    // Engram layers run sequentially (never concurrently); share one 236 MiB
+    // scratch set across all Engram layers instead of allocating per layer.
+    let mut engram_bufs: Option<EngramBufs> = None;
     for layer in 0..layers {
         let ratio = config.compress_ratios.get(layer).copied().unwrap_or(0);
         let compresses = match config.kv_source_layer_ids.contains(&layer) {
@@ -182,8 +185,16 @@ pub fn load_layers(
                     table.hash.columns(),
                     weights.columns
                 );
+                let bufs = match engram_bufs {
+                    Some(b) => b,
+                    None => {
+                        let b = Engram::alloc_bufs(gpu, held, &weights)?;
+                        engram_bufs = Some(b);
+                        b
+                    }
+                };
                 Some(Lookup {
-                    engram: Engram::new(gpu, shared.kernels, &shape, held, weights)?,
+                    engram: Engram::new_with_bufs(shared.kernels, &shape, held, weights, bufs),
                     table,
                     token_map: token_map()?,
                 })

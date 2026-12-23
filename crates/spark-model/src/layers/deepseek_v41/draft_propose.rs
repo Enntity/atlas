@@ -149,12 +149,17 @@ impl DraftProposer for Draft {
             .as_any()
             .downcast_ref::<Dsv41ProposerState>()
             .map_or(0, |s| s.last_accepted);
-        // Adaptive 1-pass DSpark width: keep prose 100% in-distribution at 5
-        // (`dspark_block_size = 5`) and expand to 7 on code/JSON acceptance
-        // streaks so verify stays inside `M <= 8` single half-tile L3 MoE.
-        let active_rows = match last_accepted {
-            0..=2 => self.rows,
-            _ => 7.min(MAX_SINGLE_ROWS),
+        // Keep Pass #1 100% in-distribution at `dspark_block_size = 5` whenever
+        // multi-pass chaining is enabled (`5 -> 10 -> 15` on hot streaks, zero
+        // OOD stretch on prose); in 1-pass mode, retain the adaptive `5 -> 7`
+        // burst expansion inside `M <= 8` L3 MoE.
+        let active_rows = if max_passes >= 2 {
+            self.rows
+        } else {
+            match last_accepted {
+                0..=2 => self.rows,
+                _ => 7.min(MAX_SINGLE_ROWS),
+            }
         }
         .min(max_total)
         .max(1);

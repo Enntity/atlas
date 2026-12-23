@@ -282,7 +282,40 @@ impl Draft {
         };
         let bf16_head = head.offset(first_h * hidden * 2);
         let quantize = gpu.kernel("mxfp8_gemv", "mxfp8_quantize_bf16")?;
-        let head_fp8 = {
+        let head_fp6 = if l3::enabled() && rows_h.is_multiple_of(16) && hidden.is_multiple_of(64) {
+            Some(HeadFp6::build(gpu, bf16_head, rows_h, hidden, stream)?)
+        } else {
+            None
+        };
+        let head_fp4 = if head_fp6.is_some() {
+            let tiles = (rows_h / 16) * (hidden / 64);
+            let data = gpu.alloc(tiles * 512)?;
+            let scales = gpu.alloc(tiles * 32)?;
+            let qk = gpu.kernel("dsv41_l3", "dsv41_quantize_fp4_l3")?;
+            KernelLaunch::new(gpu, qk)
+                .grid([(rows_h / 16) as u32, (hidden / 64) as u32, 1])
+                .block([32, 1, 1])
+                .arg_ptr(bf16_head)
+                .arg_ptr(data)
+                .arg_ptr(scales)
+                .arg_u32(rows_h as u32)
+                .arg_u32(hidden as u32)
+                .launch(stream)?;
+            gpu.synchronize(stream)?;
+            Some(Slice { data, scales })
+        } else {
+            None
+        };
+        // Skip the 228 MiB/rank FP8 head table when SM121 MXFP6/MXFP4 heads
+        // are built: neither `Draft` (`has_fast_head()`) nor `HeadPick` (`fp6`)
+        // ever touches `head_fp8`.
+        let head_fp8 = if head_fp6.is_some() {
+            Mxfp8Weight {
+                data: DevicePtr::NULL,
+                scales: DevicePtr::NULL,
+                tiled: false,
+            }
+        } else {
             let fp8 = Mxfp8Weight::alloc(gpu, rows_h, hidden)?;
             mxfp8_quantize(
                 gpu, quantize, bf16_head, fp8.data, fp8.scales, rows_h, hidden, stream,
@@ -305,30 +338,6 @@ impl Draft {
             )?;
             gpu.synchronize(stream)?;
             Some(fp8)
-        } else {
-            None
-        };
-        let head_fp6 = if l3::enabled() && rows_h.is_multiple_of(16) && hidden.is_multiple_of(64) {
-            Some(HeadFp6::build(gpu, bf16_head, rows_h, hidden, stream)?)
-        } else {
-            None
-        };
-        let head_fp4 = if head_fp6.is_some() {
-            let tiles = (rows_h / 16) * (hidden / 64);
-            let data = gpu.alloc(tiles * 512)?;
-            let scales = gpu.alloc(tiles * 32)?;
-            let qk = gpu.kernel("dsv41_l3", "dsv41_quantize_fp4_l3")?;
-            KernelLaunch::new(gpu, qk)
-                .grid([(rows_h / 16) as u32, (hidden / 64) as u32, 1])
-                .block([32, 1, 1])
-                .arg_ptr(bf16_head)
-                .arg_ptr(data)
-                .arg_ptr(scales)
-                .arg_u32(rows_h as u32)
-                .arg_u32(hidden as u32)
-                .launch(stream)?;
-            gpu.synchronize(stream)?;
-            Some(Slice { data, scales })
         } else {
             None
         };

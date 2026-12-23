@@ -428,6 +428,8 @@ pub fn fp8_gemv_mx(
         (k.fp8_gemv_mx_w4, (n / 8) as u32, 128u32)
     } else if n >= 1024 && cols >= 2048 {
         (k.fp8_gemv_mx, (n / 8) as u32, 256u32)
+    } else if m >= 8 && cols <= 768 && n.is_multiple_of(32) {
+        (k.fp8_gemv_mx_n32, (n / 32) as u32, 128u32)
     } else if cols < 1536 && n.is_multiple_of(16) {
         (k.fp8_gemv_mx_w4_n16, (n / 16) as u32, 128u32)
     } else {

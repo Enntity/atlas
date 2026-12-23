@@ -468,10 +468,17 @@ impl Model for TransformerModel {
     }
 
     fn align_prefill_chunk(&self, offset: usize, len: usize, total: usize) -> usize {
-        if self.config.model_type == "deepseek_v41" {
+        if self.config.model_type == "deepseek_v41" && offset + len < total {
             let cap = crate::layers::deepseek_v41::batch_rows();
-            if len > cap && offset + len < total {
-                return cap;
+            let mut aligned = len.min(cap);
+            if self.config.ep_world_size == 3 && aligned >= 1024 {
+                // Keep non-last TP=3 chunks on LCM(owned_align(3)=24, block=16)=48
+                // so every full chunk runs as 1 owned pass with `defer_expand=true`
+                // (eliminating the trailing 8-row pass + 20x standalone expand_parts).
+                aligned -= aligned % 48;
+            }
+            if aligned > 0 && aligned < len {
+                return aligned;
             }
         }
         if self.prefill_grid() == 0

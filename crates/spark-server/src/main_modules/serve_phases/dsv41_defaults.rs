@@ -125,8 +125,8 @@ fn apply(
 const THREE_RANK: &[Lever] = &[
     ("ATLAS_DSV41_ROWS", "32768"),
     ("ATLAS_DSV41_ENGRAM_CACHE_ROWS", "262144"),
-    ("ATLAS_DSV41_GRAPH_MAX_GRAPHS", "512"),
-    ("ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS", "1024"),
+    ("ATLAS_DSV41_GRAPH_MAX_GRAPHS", "192"),
+    ("ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS", "256"),
     ("ATLAS_OOM_WATCHDOG_MB", "1024"),
     ("NCCL_MAX_NCHANNELS", "1"),
     ("NCCL_MIN_NCHANNELS", "1"),
@@ -136,9 +136,9 @@ const THREE_RANK: &[Lever] = &[
 ];
 
 const THREE_RANK_SPECULATIVE: &[Lever] = &[
-    ("ATLAS_DFLASH_TREE_COST", "26.5,2.9,2.3,3.5"),
-    ("ATLAS_DSV41_GATE_MS", "26.5,2.9"),
-    ("ATLAS_MTP_DCUT_COST", "24.0,0.45,4.5"),
+    ("ATLAS_DFLASH_TREE_COST", "23.5,3.6,2.8,4.8"),
+    ("ATLAS_DSV41_GATE_MS", "23.5,3.6"),
+    ("ATLAS_MTP_DCUT_COST", "22.0,0.48,4.5"),
 ];
 
 /// Bound glibc per-thread arena hoarding and disable its dynamic 32 MiB
@@ -296,11 +296,11 @@ mod tests {
         assert!(!map.contains_key("ATLAS_RDMA_TOPOLOGY"));
         assert_eq!(map["ATLAS_DSV41_ROWS"], "32768");
         assert_eq!(map["ATLAS_DSV41_ENGRAM_CACHE_ROWS"], "262144");
-        assert_eq!(map["ATLAS_DSV41_GRAPH_MAX_GRAPHS"], "512");
-        assert_eq!(map["ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS"], "1024");
-        assert_eq!(map["ATLAS_DFLASH_TREE_COST"], "26.5,2.9,2.3,3.5");
-        assert_eq!(map["ATLAS_DSV41_GATE_MS"], "26.5,2.9");
-        assert_eq!(map["ATLAS_MTP_DCUT_COST"], "24.0,0.45,4.5");
+        assert_eq!(map["ATLAS_DSV41_GRAPH_MAX_GRAPHS"], "192");
+        assert_eq!(map["ATLAS_DSV41_MULTI_GRAPH_MAX_GRAPHS"], "256");
+        assert_eq!(map["ATLAS_DFLASH_TREE_COST"], "23.5,3.6,2.8,4.8");
+        assert_eq!(map["ATLAS_DSV41_GATE_MS"], "23.5,3.6");
+        assert_eq!(map["ATLAS_MTP_DCUT_COST"], "22.0,0.48,4.5");
         assert_eq!(map["ATLAS_MARCONI_PREFILL_ONLY"], "1");
         assert_eq!(map["ATLAS_OOM_WATCHDOG_MB"], "1024");
         assert_eq!(map["NCCL_MAX_NCHANNELS"], "1");

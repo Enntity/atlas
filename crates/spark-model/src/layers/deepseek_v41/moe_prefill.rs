@@ -152,14 +152,26 @@ impl PrefillMoe {
         let row_of = gpu.alloc(pairs * 4)?;
         let slot_of = gpu.alloc(pairs)?;
         let sorted_weights = gpu.alloc(pairs * 4)?;
-        let out_fp32_band = gpu.alloc(band_cap_rows * 256 * 4)?;
-        let ticket_band = gpu.alloc(band_cap_rows * 4)?;
+        let need_fp32_band = std::env::var_os("ATLAS_DSV41_W2_FP32").is_some()
+            || held.count > 1
+            || s.hidden != 5120
+            || part_n != 1280;
+        let (out_fp32_band, ticket_band) = if need_fp32_band {
+            (
+                gpu.alloc(band_cap_rows * 256 * 4)?,
+                gpu.alloc(band_cap_rows * 4)?,
+            )
+        } else {
+            (DevicePtr::NULL, DevicePtr::NULL)
+        };
 
         // `counts`, `out_fp32_band`, and `ticket_band` are self-resetting after every pass; zero once at init.
         let init_s = gpu.default_stream();
         gpu.memset_zero_async(counts, PM_MAX_BANDS * s.experts * 4, init_s)?;
-        gpu.memset_zero_async(out_fp32_band, band_cap_rows * 256 * 4, init_s)?;
-        gpu.memset_zero_async(ticket_band, band_cap_rows * 4, init_s)?;
+        if need_fp32_band {
+            gpu.memset_zero_async(out_fp32_band, band_cap_rows * 256 * 4, init_s)?;
+            gpu.memset_zero_async(ticket_band, band_cap_rows * 4, init_s)?;
+        }
         gpu.synchronize(init_s)?;
 
         Ok(Some(Self {
@@ -349,6 +361,10 @@ impl PrefillMoe {
         accumulate: bool,
         stream: u64,
     ) -> Result<()> {
+        ensure!(
+            !self.out_fp32_band.is_null(),
+            "prefill_moe: w2_stripe requires ATLAS_DSV41_W2_FP32=1 on direct-BF16 shapes"
+        );
         let (data, scales) = slab.layout();
         let w2_off = (2 * (data + scales)) as u32;
         let part_n = hidden / PARTS;

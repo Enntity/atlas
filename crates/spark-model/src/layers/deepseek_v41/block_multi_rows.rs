@@ -66,6 +66,7 @@ impl Block {
             .pending_expand
             .take();
         let async_hc = self.can_async_hc(r_total, None);
+        let mut attn_site_fused_mx = false;
         if async_hc {
             let before = match pending {
                 Some(p) if p.rows == r_total && p.streams == streams && p.own.is_none() => {
@@ -79,13 +80,28 @@ impl Block {
             };
             self.site_prep_mx(gpu, before, r_total, streams, pre, w.attn.norm, stream)?;
         } else {
-            if let Some(p) = pending {
-                self.run_expand_parts(gpu, p.rows, p.streams, p.own, stream)?;
-            }
-            self.site(
+            let before = match pending {
+                Some(p)
+                    if p.rows == r_total
+                        && p.streams == streams
+                        && p.own.is_none()
+                        && self.gemm.is_some()
+                        && r_total >= GEMM_ROWS =>
+                {
+                    Some(self.moe_parts(r_total))
+                }
+                Some(p) => {
+                    self.run_expand_parts(gpu, p.rows, p.streams, p.own, stream)?;
+                    None
+                }
+                None => None,
+            };
+            attn_site_fused_mx = self.site_for(
                 gpu,
                 &w.hc_attn,
-                None,
+                false,
+                r_total > L3_WIDE_L1_MAX_M,
+                before,
                 r_total,
                 streams,
                 pre,
@@ -106,6 +122,8 @@ impl Block {
                 let act = if async_hc {
                     sc.gemm
                         .coded(gpu, sc.l3.act_q, sc.l3.act_sf, r_total, s.hidden, stream)?
+                } else if attn_site_fused_mx {
+                    sc.gemm.act()
                 } else {
                     let x = Input::rows(sc.quantized, s.hidden);
                     sc.gemm.quantize(gpu, x, r_total, s.hidden, stream)?
@@ -603,7 +621,17 @@ impl Block {
             }
             Ok(())
         } else {
-            self.finish(gpu, r_total, streams, pre, None, comm, None, stream)
+            self.finish_with_defer(
+                gpu,
+                r_total,
+                streams,
+                pre,
+                None,
+                comm,
+                None,
+                defer_expand,
+                stream,
+            )
         }
     }
 }

@@ -141,9 +141,18 @@ impl EngramWeights {
                     k_local / 32,
                     stream,
                 )?;
-                wkv[at] = Some(slice);
                 if let Some(lk) = &l3_k {
                     wkv_l1[at] = Some(l3::alloc_l1_fp8(gpu, lk, slice, rows, k_local, stream)?);
+                }
+                if wkv_l1[at].is_some() && gemm_whole.is_some() {
+                    // `wkv_l1` covers 1..=L3_WIDE_L1_MAX_M (64) and `gemm_whole`
+                    // covers >= GEMM_ROWS (16); row-major `wkv[at]` is unreachable
+                    // (~54 MiB/layer reclaimed).
+                    gpu.synchronize(stream)?;
+                    gpu.free(slice.data)?;
+                    gpu.free(slice.scales)?;
+                } else {
+                    wkv[at] = Some(slice);
                 }
             }
         } else {
@@ -243,13 +252,11 @@ pub struct Engram {
 }
 
 impl Engram {
-    pub fn new(
+    pub fn alloc_bufs(
         gpu: &dyn GpuBackend,
-        kernels: BlockKernels,
-        shape: &Shape,
         held: Held,
-        weights: EngramWeights,
-    ) -> Result<Self> {
+        weights: &EngramWeights,
+    ) -> Result<EngramBufs> {
         const REC_BYTES: usize = ENGRAM_DIM + ENGRAM_DIM / ENGRAM_SCALE_GROUP;
         let local_k = if held.is_three() {
             held.part_even(weights.k)
@@ -262,17 +269,44 @@ impl Engram {
             local_k
         };
         let read = (ENGRAM_ROWS * local_k * 2).max(ENGRAM_ROWS * weights.columns * REC_BYTES);
-        Ok(Self {
+        Ok(EngramBufs {
             values: gpu.alloc(read)?,
             kv: gpu.alloc(ENGRAM_ROWS * weights.rows * 2)?,
             gather_recv: gpu.alloc(read.max(ENGRAM_ROWS * weights.rows * 2))?,
             act_q: gpu.alloc(ENGRAM_ROWS * act_k)?,
             act_sf: gpu.alloc(ENGRAM_ROWS * (act_k / 32))?,
+        })
+    }
+
+    pub fn new(
+        gpu: &dyn GpuBackend,
+        kernels: BlockKernels,
+        shape: &Shape,
+        held: Held,
+        weights: EngramWeights,
+    ) -> Result<Self> {
+        let bufs = Self::alloc_bufs(gpu, held, &weights)?;
+        Ok(Self::new_with_bufs(kernels, shape, held, weights, bufs))
+    }
+
+    pub fn new_with_bufs(
+        kernels: BlockKernels,
+        shape: &Shape,
+        held: Held,
+        weights: EngramWeights,
+        bufs: EngramBufs,
+    ) -> Self {
+        Self {
+            values: bufs.values,
+            kv: bufs.kv,
+            gather_recv: bufs.gather_recv,
+            act_q: bufs.act_q,
+            act_sf: bufs.act_sf,
             kernels,
             shape: *shape,
             held,
             weights,
-        })
+        }
     }
 
     /// The parts of the projection this rank holds.

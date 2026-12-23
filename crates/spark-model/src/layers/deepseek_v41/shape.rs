@@ -384,8 +384,18 @@ impl Scratch {
         // and Indexer-only score buffers (`scores_f32`, `scores`) never overlap
         // with Attention (`attended`) or with each other; alias them into
         // `attended` when large enough (saves ~650-850 MiB at prefill sizes).
+        // When `has_expert_gemm` is active, large batches store FP8 codes+scales
+        // (`Sent::new`, 1.03125 B/elem) rather than BF16 (2 B/elem), keeping
+        // Rank 0's `moe_alias_need` (`385 MiB`) inside its `537 MiB` `attended`.
         let align256 = |n: usize| n.next_multiple_of(256);
-        let inner_bytes = rows * (s.top_k + 1) * (inter_part * held.count) * 2;
+        let inner_bytes = if has_expert_gemm {
+            let sent_bytes =
+                super::moe_gemm::Sent::new(rows * s.top_k, rows, inter_part).bytes * held.count;
+            let small_bytes = gu_rows * (s.top_k + 1) * (inter_part * held.count) * 2;
+            sent_bytes.max(small_bytes)
+        } else {
+            rows * (s.top_k + 1) * (inter_part * held.count) * 2
+        };
         let shared_gu_bytes = rows * 2 * inter_part * 2;
         let route_bytes = rows * s.experts * 4;
         let moe_alias_need = align256(inner_bytes) + align256(shared_gu_bytes) + route_bytes;
@@ -425,6 +435,34 @@ impl Scratch {
         } else {
             gpu.alloc(shared_out_bytes)?
         };
+        // When `held.count == 1`, `q` is dead before `wo_a` writes `o_low`,
+        // and placing `o_low` after `(in_codes, in_scales, shared_out)` avoids
+        // any overlap with `block_pipe`'s gathered MoE inputs or `wo_b_col`'s
+        // `shared_out` staging.
+        let o_low_bytes = rows * (s.o_groups * s.o_rank) * 2;
+        let o_low_off = align256(eg_alias_used) + align256(shared_out_bytes);
+        let o_low = if held.count == 1 && o_low_off + o_low_bytes <= q_bytes {
+            q.offset(o_low_off)
+        } else {
+            gpu.alloc(o_low_bytes)?
+        };
+        // Large prefill (`rows > 4096`) uses fused MXFP8 site outputs and leaves
+        // `quantized` null; smaller non-fused callers (`rows <= 4096`, `at == 0`)
+        // touch at most ~67 MiB at the base of `attended` / MoE alias, disjoint
+        // from the top of `attended`.
+        let quant_bytes = rows * s.hidden * 2;
+        let quantized = if has_expert_gemm
+            && rows >= 8192
+            && attended_bytes >= quant_bytes + (128 << 20)
+        {
+            attended.offset((attended_bytes - quant_bytes) & !255)
+        } else {
+            gpu.alloc(quant_bytes)?
+        };
+        // `attn_out` and `moe_out` have strictly disjoint live ranges across
+        // attention -> FFN site -> MoE -> next-layer attention site.
+        let attn_out = bf16(rows * s.hidden)?;
+        let moe_out = attn_out;
         Ok(Self {
             rows,
             word: gpu.alloc(64)?,
@@ -442,7 +480,7 @@ impl Scratch {
             },
             x: bf16(rows * (s.hidden))?,
             normed: bf16(rows * (s.hidden))?,
-            quantized: bf16(rows * (s.hidden))?,
+            quantized,
             q_low: bf16(rows * (s.q_rank))?,
             q_low_normed: bf16(rows * (s.q_rank))?,
             // The heads of the parts held, the first of them first.
@@ -479,7 +517,7 @@ impl Scratch {
                 if rows >= 2048 { 64 } else { rows },
                 held_heads,
             ))?,
-            o_low: bf16(rows * (s.o_groups * s.o_rank))?,
+            o_low,
             gate_up: bf16((s.top_k + 1) * 2 * inter_part)?,
             // Column-split `w2` computes only held parts' hidden activations (no
             // inter-rank `inner_parts` gather), saving 3/4 of this buffer on TP=4.
@@ -498,8 +536,8 @@ impl Scratch {
                     ),
                 )?
             },
-            attn_out: bf16(rows * s.hidden)?,
-            moe_out: bf16(rows * s.hidden)?,
+            attn_out,
+            moe_out,
             attn_partial: f32s(PARTS * rows.min(PARTIAL_ROWS) * s.hidden)?,
             attn_scales: gpu.alloc(held_groups * Self::attn_scale_bytes(s, rows))?,
             beside: Beside::alloc(gpu)?,
