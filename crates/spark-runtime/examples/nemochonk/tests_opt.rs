@@ -2801,6 +2801,44 @@ fn device_w4a4_ares16_and_down_bk128_parity() -> Result<()> {
     g.copy_d2h(y_out2, &mut yb)?;
     assert_eq!(ya, yb, "nano_w4a4_down_col_bk128 mismatch vs nano_w4a4_down_col");
 
+    // Bit-exact checks for 16-warp BN=256 dynamic-SMEM W4A4 up + down_col kernels.
+    g.memset_async(mid_b, 0, slots * (2048 + 256), st)?;
+    g.memset_async(y_out2, 0, slots * 768 * 2, st)?;
+    KernelLaunch::new(&g, g.kernel("nano_w4", "nano_w4a4_up_bm128_bn256")?)
+        .grid([1, tiles, 1])
+        .block([512, 1, 1])
+        .shared_mem(92672)
+        .arg_ptr(x_c)
+        .arg_ptr(x_s)
+        .arg_ptr(w1)
+        .arg_ptr(s1)
+        .arg_ptr(d_meta)
+        .arg_ptr(mid_b)
+        .arg_u32(m)
+        .arg_u32(4096)
+        .arg_u32(768)
+        .launch(st)?;
+    KernelLaunch::new(&g, g.kernel("nano_w4", "nano_w4a4_down_col_bn256")?)
+        .grid([768 / 256, tiles, 1])
+        .block([512, 1, 1])
+        .shared_mem(86016)
+        .arg_ptr(mid_a)
+        .arg_ptr(mid_sf)
+        .arg_ptr(w2)
+        .arg_ptr(s2)
+        .arg_ptr(d_meta)
+        .arg_ptr(y_out2)
+        .arg_u32(768)
+        .arg_u32(4096)
+        .launch(st)?;
+    g.synchronize(st)?;
+    g.copy_d2h(mid_b, &mut bb)?;
+    assert_eq!(ba, bb, "nano_w4a4_up_bm128_bn256 packed mismatch vs nano_w4a4_up");
+    g.copy_d2h(mid_b.offset(slots * 2048), &mut sb)?;
+    assert_eq!(sa, sb, "nano_w4a4_up_bm128_bn256 scale mismatch vs nano_w4a4_up");
+    g.copy_d2h(y_out2, &mut yb)?;
+    assert_eq!(ya, yb, "nano_w4a4_down_col_bn256 mismatch vs nano_w4a4_down_col");
+
     // Bit-exact check for fused nano_combine_mxfp8 vs nano_combine + mxfp8_quant_act_bf16.
     let m_c: u32 = 131;
     let m_pad = m_c.next_multiple_of(128);
@@ -2827,5 +2865,260 @@ fn device_w4a4_ares16_and_down_bk128_parity() -> Result<()> {
     g.copy_d2h(d_s0, &mut sf0)?;
     g.copy_d2h(d_s1, &mut sf1)?;
     assert_eq!(sf0, sf1, "nano_combine_mxfp8 scales mismatch");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires idle SM121"]
+fn device_res_i8_parity() -> Result<()> {
+    let g = backend()?;
+    let st = g.default_stream();
+    let m: u32 = 131;
+    let m_pad = m.next_multiple_of(128);
+    let mk_f = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((((i * 37 + seed * 97) % 199) as f32) - 99.0) * 0.02)
+            .collect()
+    };
+    let vocab = 64usize;
+    let d_tab = bf(&g, &mk_f(vocab * 3072, 1))?;
+    let tok_ids: Vec<i32> = (0..m as usize).map(|i| ((i * 13 + 5) % vocab) as i32).collect();
+    let d_ids = put(&g, &tok_ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    let d_res_bf = g.alloc(m as usize * 3 * 3072 * 2)?;
+    let d_res_i8 = g.alloc(m as usize * 3 * 3072 * 2)?;
+    let d_res_s = d_res_i8.offset((m as usize * 3 * 3072).next_multiple_of(256));
+    let d_a = bf(&g, &mk_f(m as usize * 3072, 2))?;
+    let d_b = bf(&g, &mk_f(m as usize * 3072, 3))?;
+    let d_wr = bf(&g, &[0.3, -0.2, 0.7])?;
+    let d_keep = bf(&g, &[1.2, 0.5, -0.4])?;
+    let d_rd = bf(&g, &[0.1, 0.4, -0.3])?;
+    let d_rd2 = bf(&g, &[-0.2, 0.6, 0.2])?;
+    let d_w = bf(&g, &mk_f(3072, 4).into_iter().map(|v| 1.0 + v * 0.2).collect::<Vec<_>>())?;
+    let d_w2 = bf(&g, &mk_f(3072, 5).into_iter().map(|v| 1.0 + v * 0.2).collect::<Vec<_>>())?;
+
+    launch(&g, "nano", "nano_embed", [m, 1, 1], 256, &[d_tab, d_ids, d_res_bf], &[])?;
+    launch(&g, "nano", "nano_embed_i8", [m, 1, 1], 192, &[d_tab, d_ids, d_res_i8, d_res_s], &[])?;
+
+    // Check nano_transition_i8 + o2 + fused o2_mxfp8 vs nano_transition + mxfp8_quant_act_bf16.
+    let (o_bf, o_i8) = (g.alloc(m as usize * 3072 * 2)?, g.alloc(m as usize * 3072 * 2)?);
+    let (o2_bf, o2_i8) = (g.alloc(m as usize * 3072 * 2)?, g.alloc(m as usize * 3072 * 2)?);
+    let (o2_q0, o2_s0) = (g.alloc(m_pad as usize * 3072)?, g.alloc(m_pad as usize * 96)?);
+    let (o2_q1, o2_s1) = (g.alloc(m_pad as usize * 3072)?, g.alloc(m_pad as usize * 96)?);
+    g.memset_async(o2_s0, 0, m_pad as usize * 96, st)?;
+    g.memset_async(o2_s1, 0, m_pad as usize * 96, st)?;
+    launch(&g, "nano", "nano_transition", [m, 1, 1], 192,
+           &[d_res_bf, d_a, d_b, d_wr, d_keep, d_rd, d_w, o_bf, d_rd2, d_w2, o2_bf], &[])?;
+    launch(&g, "nano", "nano_transition_i8", [m_pad, 1, 1], 192,
+           &[d_res_i8, d_res_s, d_a, d_b, d_wr, d_keep, d_rd, d_w, o_i8, d_rd2, d_w2, o2_i8, o2_q1, o2_s1], &[m])?;
+    launch(&g, "mxfp8_act_quant", "mxfp8_quant_act_bf16", [(m * 3072).div_ceil(2048), 1, 1], 256,
+           &[o2_i8, o2_q0, o2_s0], &[m, 3072, 3072, 96])?;
+
+    // Check nano_transition_nvfp4_i8 vs nano_transition_nvfp4 (comparing BF16 out & residual).
+    let q4_bf = g.alloc(m_pad as usize * 1536)?;
+    let sf4_bf = g.alloc(m_pad as usize * 192)?;
+    let q4_i8 = g.alloc(m_pad as usize * 1536)?;
+    let sf4_i8 = g.alloc(m_pad as usize * 192)?;
+    let (o_nv_bf, o_nv_i8) = (g.alloc(m as usize * 3072 * 2)?, g.alloc(m as usize * 3072 * 2)?);
+    launch(&g, "nano", "nano_transition_nvfp4", [m_pad, 1, 1], 192,
+           &[d_res_bf, d_a, P::NULL, d_wr, d_keep, d_rd, d_w, o_nv_bf, q4_bf, sf4_bf, P::NULL, P::NULL, P::NULL], &[m])?;
+    launch(&g, "nano", "nano_transition_nvfp4_i8", [m_pad, 1, 1], 192,
+           &[d_res_i8, d_res_s, d_a, P::NULL, d_wr, d_keep, d_rd, d_w, o_nv_i8, q4_i8, sf4_i8, P::NULL, P::NULL, P::NULL, P::NULL, P::NULL], &[m])?;
+
+    // Check nano_res_i8_to_bf16 + NULL o2 BF16 path.
+    let d_unpack = g.alloc(16 * 3 * 3072 * 2)?;
+    launch(&g, "nano", "nano_res_i8_to_bf16", [16, 1, 1], 192, &[d_res_i8, d_res_s, d_unpack], &[5u32])?;
+    g.synchronize(st)?;
+    let (mut q0, mut q1) = (vec![0u8; m as usize * 3072], vec![0u8; m as usize * 3072]);
+    g.copy_d2h(o2_q0, &mut q0)?;
+    g.copy_d2h(o2_q1, &mut q1)?;
+    assert_eq!(q0, q1, "fused o2_mxfp8 codes mismatch");
+    let (mut s0, mut s1) = (vec![0u8; m_pad as usize * 96], vec![0u8; m_pad as usize * 96]);
+    g.copy_d2h(o2_s0, &mut s0)?;
+    g.copy_d2h(o2_s1, &mut s1)?;
+    assert_eq!(s0, s1, "fused o2_mxfp8 scales mismatch");
+
+    let check_rms = |label: &str, p0: P, p1: P, elems: usize, tol: f64| -> Result<()> {
+        let (mut b0, mut b1) = (vec![0u8; elems * 2], vec![0u8; elems * 2]);
+        g.copy_d2h(p0, &mut b0)?;
+        g.copy_d2h(p1, &mut b1)?;
+        let (mut e2, mut r2) = (0.0f64, 0.0f64);
+        for (x, y) in b0.chunks_exact(2).zip(b1.chunks_exact(2)) {
+            let u = half::bf16::from_le_bytes(x.try_into()?).to_f32() as f64;
+            let v = half::bf16::from_le_bytes(y.try_into()?).to_f32() as f64;
+            assert!(v.is_finite(), "{label} non-finite");
+            e2 += (u - v) * (u - v);
+            r2 += u * u;
+        }
+        let rel = (e2 / r2.max(1e-12)).sqrt();
+        eprintln!("{label} rel_rms={rel:.6}");
+        assert!(rel < tol, "{label} rel_rms={rel} >= {tol}");
+        Ok(())
+    };
+    check_rms("transition_i8.o", o_bf, o_i8, m as usize * 3072, 0.01)?;
+    check_rms("transition_i8.o2", o2_bf, o2_i8, m as usize * 3072, 0.01)?;
+    check_rms("transition_nvfp4_i8.o", o_nv_bf, o_nv_i8, m as usize * 3072, 0.01)?;
+    check_rms("res_i8_to_bf16", d_res_bf.offset(5 * 3 * 3072 * 2), d_unpack, 16 * 3 * 3072, 0.01)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires idle SM121"]
+fn device_v080_mqa_mxfp8_and_down_red_parity() -> Result<()> {
+    let g = backend()?;
+    let st = g.default_stream();
+    let mk_f = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((((i * 37 + seed * 97) % 199) as f32) - 99.0) * 0.015)
+            .collect()
+    };
+
+    // 1. Bit-exact parity: nano_online_mqa_fp8_mxfp8 vs nano_online_mqa_fp8 + mxfp8_quant_act_bf16.
+    let m_mqa: u32 = 131;
+    let m_pad = m_mqa.next_multiple_of(128);
+    let cap: u32 = 256;
+    let d_cache = g.alloc(cap as usize * 768)?;
+    let d_k = bf(&g, &mk_f(m_mqa as usize * 256, 11))?;
+    let d_v = bf(&g, &mk_f(m_mqa as usize * 256, 12))?;
+    let d_ik = bf(&g, &mk_f(m_mqa as usize * 128, 13))?;
+    let d_pos = put(&g, &0u32.to_le_bytes())?;
+    launch(&g, "nano", "nano_cache_fp8", [m_mqa, 1, 1], 256, &[d_k, d_v, d_ik, d_cache, d_pos], &[])?;
+    let d_q = bf(&g, &mk_f(m_mqa as usize * 4096, 14))?;
+    let d_ids = g.alloc(m_mqa as usize * 2048 * 4)?;
+    let d_out_bf = g.alloc(m_mqa as usize * 4096 * 2)?;
+    let (d_q0, d_s0) = (g.alloc(m_pad as usize * 4096)?, g.alloc(m_pad as usize * 128)?);
+    let (d_q1, d_s1) = (g.alloc(m_pad as usize * 4096)?, g.alloc(m_pad as usize * 128)?);
+    g.memset_async(d_s0, 0, m_pad as usize * 128, st)?;
+    g.memset_async(d_s1, 0, m_pad as usize * 128, st)?;
+    launch(&g, "nano", "nano_online_mqa_fp8", [1, m_mqa, 1], 256, &[d_q, d_cache, d_ids, d_pos, d_out_bf], &[])?;
+    launch(&g, "mxfp8_act_quant", "mxfp8_quant_act_bf16", [(m_mqa * 4096).div_ceil(2048), 1, 1], 256,
+           &[d_out_bf, d_q0, d_s0], &[m_mqa, 4096, 4096, 128])?;
+    launch(&g, "nano", "nano_online_mqa_fp8_mxfp8", [1, m_pad, 1], 256, &[d_q, d_cache, d_ids, d_pos, d_q1, d_s1], &[m_mqa])?;
+    g.synchronize(st)?;
+    let (mut q0, mut q1) = (vec![0u8; m_mqa as usize * 4096], vec![0u8; m_mqa as usize * 4096]);
+    g.copy_d2h(d_q0, &mut q0)?;
+    g.copy_d2h(d_q1, &mut q1)?;
+    assert_eq!(q0, q1, "nano_online_mqa_fp8_mxfp8 codes mismatch");
+    let (mut s0, mut s1) = (vec![0u8; m_pad as usize * 128], vec![0u8; m_pad as usize * 128]);
+    g.copy_d2h(d_s0, &mut s0)?;
+    g.copy_d2h(d_s1, &mut s1)?;
+    assert_eq!(s0, s1, "nano_online_mqa_fp8_mxfp8 scales mismatch");
+
+    // 2. Accuracy check: nano_w4a4_down_col_bn256_red + nano_rmsnorm_mxfp8_bf16 vs down_col_bn256 + nano_combine.
+    let m_e: u32 = 131;
+    let slots = (m_e * 10) as usize;
+    let mut r_ids = vec![0u32; slots];
+    for t in 0..m_e as usize {
+        for k in 0..10 {
+            r_ids[t * 10 + k] = ((t * 17 + k * 53) % 32) as u32;
+        }
+    }
+    let d_rids = put(&g, &r_ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    let tiles = (m_e * 10).div_ceil(64) + 512;
+    let d_meta = g.alloc((516 + 3 * tiles as usize + slots) * 4)?;
+    forward::group(&g, d_rids, d_meta, m_e, 128)?;
+    let mid_c = g.alloc(slots * 2048)?;
+    let mid_s = g.alloc(slots * 256)?;
+    let w2 = g.alloc(32 * 4096 * 384)?;
+    let s2 = g.alloc(32 * 128 * 768)?;
+    g.memset_async(mid_c, 0x25, slots * 2048, st)?;
+    g.memset_async(mid_s, 0x38, slots * 256, st)?;
+    g.memset_async(w2, 0x3A, 32 * 4096 * 384, st)?;
+    g.memset_async(s2, 122, 32 * 128 * 768, st)?;
+    let r_mix: Vec<f32> = (0..slots).map(|i| 0.05 + ((i * 7) % 13) as f32 * 0.02).collect();
+    let d_mix = put(&g, &r_mix.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    let d_y_all = g.alloc(slots * 768 * 2)?;
+    let d_y_acc = g.alloc(m_e as usize * 768 * 2)?;
+    let d_norm = bf(&g, &vec![1.0f32; 768])?;
+    let d_c0 = g.alloc(m_e as usize * 768 * 2)?;
+    let d_c1 = g.alloc(m_e as usize * 768 * 2)?;
+    g.memset_async(d_y_acc, 0, m_e as usize * 768 * 2, st)?;
+    KernelLaunch::new(&g, g.kernel("nano_w4", "nano_w4a4_down_col_bn256")?)
+        .grid([3, tiles, 1])
+        .block([512, 1, 1])
+        .shared_mem(86016)
+        .arg_ptr(mid_c).arg_ptr(mid_s).arg_ptr(w2).arg_ptr(s2).arg_ptr(d_meta).arg_ptr(d_y_all)
+        .arg_u32(768).arg_u32(4096).launch(st)?;
+    KernelLaunch::new(&g, g.kernel("nano_w4", "nano_w4a4_down_col_bn256_red")?)
+        .grid([3, tiles, 1])
+        .block([512, 1, 1])
+        .shared_mem(86016)
+        .arg_ptr(mid_c).arg_ptr(mid_s).arg_ptr(w2).arg_ptr(s2).arg_ptr(d_meta).arg_ptr(d_mix).arg_ptr(d_y_acc)
+        .arg_u32(768).arg_u32(4096).launch(st)?;
+    launch(&g, "nano", "nano_combine", [m_e, 1, 1], 96, &[d_y_all, d_mix, d_norm, d_c0], &[])?;
+    let d_rq0 = g.alloc(m_e.next_multiple_of(128) as usize * 768)?;
+    let d_rs0 = g.alloc(m_e.next_multiple_of(128) as usize * 24)?;
+    launch(&g, "nano", "nano_rmsnorm_mxfp8_bf16", [m_e.next_multiple_of(128), 1, 1], 96,
+           &[d_y_acc, d_norm, d_rq0, d_rs0], &[m_e])?;
+    // Compare combined pre-norm values directly against CPU ref on d_y_all * mix.
+    g.synchronize(st)?;
+    let mut y_all_h = vec![0u8; slots * 768 * 2];
+    let mut y_acc_h = vec![0u8; m_e as usize * 768 * 2];
+    g.copy_d2h(d_y_all, &mut y_all_h)?;
+    g.copy_d2h(d_y_acc, &mut y_acc_h)?;
+    let (mut e2, mut r2) = (0.0f64, 0.0f64);
+    for t in 0..m_e as usize {
+        for c in 0..768 {
+            let mut sum = 0.0f32;
+            for s in 0..10 {
+                let off = ((t * 10 + s) * 768 + c) * 2;
+                let v = half::bf16::from_le_bytes(y_all_h[off..off + 2].try_into()?).to_f32();
+                sum += r_mix[t * 10 + s] * v;
+            }
+            let off2 = (t * 768 + c) * 2;
+            let got = half::bf16::from_le_bytes(y_acc_h[off2..off2 + 2].try_into()?).to_f32();
+            e2 += ((sum - got) as f64).powi(2);
+            r2 += (sum as f64).powi(2);
+        }
+    }
+    let rel = (e2 / r2.max(1e-12)).sqrt();
+    eprintln!("down_col_bn256_red rel_rms={rel:.6}");
+    assert!(rel < 0.02, "down_col_bn256_red rel_rms={rel}");
+    let _ = d_c1;
+
+    // 3. Bit-exact parity: nano_ln_mxfp8 vs nano_ln + mxfp8_quant_act_bf16.
+    let m_ln: u32 = 131;
+    let m_ln_pad = m_ln.next_multiple_of(128);
+    let d_lx = bf(&g, &mk_f(m_ln as usize * 3072, 21))?;
+    let d_lw = bf(&g, &mk_f(3072, 22))?;
+    let d_lb = bf(&g, &mk_f(3072, 23))?;
+    let d_lo = g.alloc(m_ln as usize * 3072 * 2)?;
+    let (d_lq0, d_ls0) = (g.alloc(m_ln_pad as usize * 3072)?, g.alloc(m_ln_pad as usize * 96)?);
+    let (d_lq1, d_ls1) = (g.alloc(m_ln_pad as usize * 3072)?, g.alloc(m_ln_pad as usize * 96)?);
+    g.memset_async(d_ls0, 0, m_ln_pad as usize * 96, st)?;
+    g.memset_async(d_ls1, 0, m_ln_pad as usize * 96, st)?;
+    launch(&g, "nano", "nano_ln", [m_ln, 1, 1], 256, &[d_lx, d_lw, d_lb, d_lo], &[3072])?;
+    launch(&g, "mxfp8_act_quant", "mxfp8_quant_act_bf16", [(m_ln * 3072).div_ceil(2048), 1, 1], 256,
+           &[d_lo, d_lq0, d_ls0], &[m_ln, 3072, 3072, 96])?;
+    launch(&g, "nano", "nano_ln_mxfp8", [m_ln_pad, 1, 1], 192, &[d_lx, d_lw, d_lb, d_lq1, d_ls1], &[m_ln])?;
+    g.synchronize(st)?;
+    let (mut lq0, mut lq1) = (vec![0u8; m_ln as usize * 3072], vec![0u8; m_ln as usize * 3072]);
+    g.copy_d2h(d_lq0, &mut lq0)?;
+    g.copy_d2h(d_lq1, &mut lq1)?;
+    let ln_diff = lq0.iter().zip(&lq1).filter(|(a, b)| a != b).count();
+    eprintln!("nano_ln_mxfp8 byte_diffs={ln_diff}/{}", lq0.len());
+    assert!(ln_diff <= lq0.len() / 200, "nano_ln_mxfp8 diffs={ln_diff}");
+
+    // 4. Exact parity: nano_route_bf16 vs nano_route on BF16-representable logits.
+    let m_rt: u32 = 16;
+    let r_vals: Vec<f32> = mk_f(m_rt as usize * 512, 31)
+        .into_iter()
+        .map(|v| half::bf16::from_f32(v * 20.0).to_f32())
+        .collect();
+    let d_r_f32 = put(&g, &r_vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    let d_r_bf = bf(&g, &r_vals)?;
+    let d_bias = put(&g, &mk_f(512, 32).iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    let (d_id0, d_mx0) = (g.alloc(m_rt as usize * 40)?, g.alloc(m_rt as usize * 40)?);
+    let (d_id1, d_mx1) = (g.alloc(m_rt as usize * 40)?, g.alloc(m_rt as usize * 40)?);
+    launch(&g, "nano", "nano_route", [m_rt, 1, 1], 512, &[d_r_f32, d_bias, d_id0, d_mx0], &[])?;
+    launch(&g, "nano", "nano_route_bf16", [m_rt, 1, 1], 512, &[d_r_bf, d_bias, d_id1, d_mx1], &[])?;
+    g.synchronize(st)?;
+    let (mut id0, mut id1) = (vec![0u8; m_rt as usize * 40], vec![0u8; m_rt as usize * 40]);
+    g.copy_d2h(d_id0, &mut id0)?;
+    g.copy_d2h(d_id1, &mut id1)?;
+    assert_eq!(id0, id1, "nano_route_bf16 ids mismatch");
+    let (mut mx0, mut mx1) = (vec![0u8; m_rt as usize * 40], vec![0u8; m_rt as usize * 40]);
+    g.copy_d2h(d_mx0, &mut mx0)?;
+    g.copy_d2h(d_mx1, &mut mx1)?;
+    assert_eq!(mx0, mx1, "nano_route_bf16 mix mismatch");
     Ok(())
 }

@@ -2,11 +2,34 @@
 use super::*;
 impl Engine<'_> {
     pub(super) fn sparse(&self, a: &str, m: u32, idx: usize, indexed: bool) -> Result<()> {
+        self.sparse_prequant(a, m, idx, indexed, false)
+    }
+    pub(super) fn sparse_prequant(
+        &self,
+        a: &str,
+        m: u32,
+        idx: usize,
+        indexed: bool,
+        prequant_mx: bool,
+    ) -> Result<()> {
         let t = |i| self.slot(i);
         let w = |k: &str| self.w.at(&format!("{a}.indexer.{k}"));
         let row_b = self.kv_row_bytes();
         let cache = self.kv.offset(idx * self.cap as usize * row_b);
-        let _ = self.qkv(a, m, [4096, 256, 256])?;
+        let fused_qkv_mx = !self.tree_mode
+            && self.fp8_kv
+            && self.wide(m)
+            && self.w.sparse_qkv_fused.contains_key(a)
+            && !self.gpu.debug_sync_kernels();
+        if fused_qkv_mx {
+            profile::mark("mx_qkv")?;
+            if !prequant_mx {
+                self.quantize_input(t(2), m, 3072)?;
+            }
+            self.mx_product(self.w.sparse_qkv_fused[a], t(5), [m, 4608, 3072])?;
+        } else {
+            let _ = self.qkv(a, m, [4096, 256, 256])?;
+        }
         for (k, n, i) in [("indexer.wk", 128, 8), ("indexer.weights_proj", 4, 9)] {
             if i == 9 && !indexed {
                 continue;
@@ -181,42 +204,71 @@ impl Engine<'_> {
             )?;
             return self.proj(&format!("{a}.wo.weight"), t(17), t(4), m, 3072, 4096);
         }
-        self.op(
-            if self.fp8_kv {
-                "nano_cache_fp8"
-            } else {
-                "nano_cache"
-            },
-            m,
-            1,
-            1,
-            256,
-            &[t(6), t(7), t(8), cache, self.pos()],
-            &[],
-        )?;
-        if indexed {
+        if fused_qkv_mx {
             self.op(
-                "nano_ln",
+                "nano_cache_fp8_strided",
                 m,
                 1,
                 1,
                 256,
-                &[
-                    t(2),
-                    w("q_input_norm.weight"),
-                    w("q_input_norm.bias"),
-                    t(10),
-                ],
-                &[3072],
+                &[t(5), t(8), cache, self.pos()],
+                &[],
             )?;
-            self.proj(
-                &format!("{a}.indexer.wq_b.weight"),
-                t(10),
-                t(11),
+        } else {
+            self.op(
+                if self.fp8_kv {
+                    "nano_cache_fp8"
+                } else {
+                    "nano_cache"
+                },
                 m,
-                512,
-                3072,
+                1,
+                1,
+                256,
+                &[t(6), t(7), t(8), cache, self.pos()],
+                &[],
             )?;
+        }
+        if indexed {
+            let wqb_key = format!("{a}.indexer.wq_b.weight");
+            if self.wide(m)
+                && !self.gpu.debug_sync_kernels()
+                && let Some(&wqb_mx) = self.w.fp8.get(&wqb_key)
+            {
+                self.op(
+                    "nano_ln_mxfp8",
+                    m.next_multiple_of(128),
+                    1,
+                    1,
+                    192,
+                    &[
+                        t(2),
+                        w("q_input_norm.weight"),
+                        w("q_input_norm.bias"),
+                        t(14),
+                        t(15),
+                    ],
+                    &[m],
+                )?;
+                profile::mark("mx_proj")?;
+                self.mx_product(wqb_mx, t(11), [m, 512, 3072])?;
+            } else {
+                self.op(
+                    "nano_ln",
+                    m,
+                    1,
+                    1,
+                    256,
+                    &[
+                        t(2),
+                        w("q_input_norm.weight"),
+                        w("q_input_norm.bias"),
+                        t(10),
+                    ],
+                    &[3072],
+                )?;
+                self.proj(&wqb_key, t(10), t(11), m, 512, 3072)?;
+            }
             if self.seg_count > 0 {
                 for (seg_idx, &[slot, pos_start, tok0, len]) in self.seg_meta.iter().enumerate() {
                     if pos_start + len > 2048 {
@@ -303,6 +355,29 @@ impl Engine<'_> {
                     &[m],
                 )?;
             } else {
+                let wo_key = format!("{a}.wo.weight");
+                if self.fp8_kv
+                    && self.wide(m)
+                    && self.w.fp8.contains_key(&wo_key)
+                    && !self.gpu.debug_sync_kernels()
+                {
+                    let mqa_k = if fused_qkv_mx {
+                        "nano_online_mqa_fp8_mxfp8_strided"
+                    } else {
+                        "nano_online_mqa_fp8_mxfp8"
+                    };
+                    self.op(
+                        mqa_k,
+                        1,
+                        m.next_multiple_of(128),
+                        1,
+                        256,
+                        &[t(5), cache, t(12), self.pos(), t(14), t(15)],
+                        &[m],
+                    )?;
+                    profile::mark("mx_proj")?;
+                    return self.mx_product(self.w.fp8[&wo_key], t(4), [m, 3072, 4096]);
+                }
                 self.op(
                     if self.fp8_kv {
                         "nano_online_mqa_fp8"

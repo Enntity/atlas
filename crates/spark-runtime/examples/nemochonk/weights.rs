@@ -18,6 +18,9 @@ pub struct Weights {
     pub nv4_scale: HashMap<String, f32>,
     pub nv4_tiled: HashMap<String, (P, P)>,
     pub nv4_col: HashMap<String, (P, P)>,
+    pub gdp_qkv_fused: HashMap<String, (P, P, f32, [f32; 4])>,
+    pub sparse_qkv_fused: HashMap<String, (P, P)>,
+    pub router_mx: HashMap<String, (P, P)>,
     pub w4a4_gdp: bool,
     pub w4a4_gdp_min_layer: usize,
     pub w4a4_ffn: u8,
@@ -308,6 +311,9 @@ impl Weights {
                 nv4_scale: HashMap::new(),
                 nv4_tiled: HashMap::new(),
                 nv4_col: HashMap::new(),
+                gdp_qkv_fused: HashMap::new(),
+                sparse_qkv_fused: HashMap::new(),
+                router_mx: HashMap::new(),
                 w4a4_gdp: options.nv4 && std::env::var("NANO_W4A4_GDP").as_deref() != Ok("0"),
                 w4a4_gdp_min_layer: std::env::var("NANO_W4A4_GDP_MIN_LAYER")
                     .ok()
@@ -520,6 +526,42 @@ impl Weights {
                 gpu.free(s)?;
             }
             for b in blocks {
+                if b.sparse
+                    && options.width > 8
+                    && std::env::var("NANO_FUSE_SPARSE_QKV").as_deref() != Ok("0")
+                {
+                    let att = format!("layers.{}.attention", b.idx);
+                    let parts: [(&str, usize); 3] = [("wq", 4096), ("wk", 256), ("wv", 256)];
+                    if parts
+                        .iter()
+                        .all(|(nm, _)| weights.fp8.contains_key(&format!("{att}.{nm}.weight")))
+                    {
+                        let n_tot: usize = 4608;
+                        let inner: usize = 3072 / 32;
+                        let w_all = gpu.alloc(n_tot * 3072)?;
+                        let sf_all = gpu.alloc(n_tot * inner)?;
+                        let stream = gpu.default_stream();
+                        let mut row_off = 0usize;
+                        for &(nm, nrows) in &parts {
+                            let (wp, sfp) = weights.fp8[&format!("{att}.{nm}.weight")];
+                            gpu.copy_d2d_async(
+                                wp,
+                                w_all.offset(row_off * 3072),
+                                nrows * 3072,
+                                stream,
+                            )?;
+                            gpu.copy_d2d_async(
+                                sfp,
+                                sf_all.offset(row_off * inner),
+                                nrows * inner,
+                                stream,
+                            )?;
+                            row_off += nrows;
+                        }
+                        gpu.synchronize(stream)?;
+                        weights.sparse_qkv_fused.insert(att, (w_all, sf_all));
+                    }
+                }
                 if !b.sparse {
                     for (name, n, k) in GDP_PROJ {
                         let key = format!("layers.{}.attention.{name}.weight", b.idx);
@@ -548,9 +590,103 @@ impl Weights {
                         weights.ptrs.insert(wbd_nv4_key.clone(), wbd_copy);
                         quantize_nv4_mse(gpu, &mut weights, wbd_nv4_key, 128, 3072)?;
                     }
+                    // Fuse [wq(3072); wk(9216); wv(4608); wo_gate(1536); w_bd_nv4(128)] -> single
+                    // [18560, 3072] NVFP4 GEMM for wide prefill (4x less x_nvfp4 reads, 1 launch vs 5).
+                    if options.width > 8
+                        && std::env::var("NANO_FUSE_GDP_QKV").as_deref() != Ok("0")
+                    {
+                        let att = format!("layers.{}.attention", b.idx);
+                        let parts: [(&str, usize); 5] = [
+                            ("wq", 3072),
+                            ("wk", 9216),
+                            ("wv", 4608),
+                            ("wo_gate", 1536),
+                            ("w_bd_nv4", 128),
+                        ];
+                        let all_nv4 = parts.iter().all(|(nm, _)| {
+                            let k = format!("{att}.{nm}.weight");
+                            weights.nv4.contains_key(&k) && !weights.fp8.contains_key(&k)
+                        });
+                        if all_nv4 {
+                            let n_tot: usize = 18560;
+                            let inner: usize = 3072 / 16;
+                            let w_all = gpu.alloc(n_tot * 3072 / 2)?;
+                            let sf_rm = gpu.alloc(n_tot * inner)?;
+                            let sf_lt = gpu.alloc(n_tot * inner)?;
+                            let stream = gpu.default_stream();
+                            let mut row_off = 0usize;
+                            for &(nm, nrows) in &parts {
+                                let k = format!("{att}.{nm}.weight");
+                                gpu.copy_d2d_async(
+                                    weights.at(&k),
+                                    w_all.offset(row_off * (3072 / 2)),
+                                    nrows * (3072 / 2),
+                                    stream,
+                                )?;
+                                gpu.copy_d2d_async(
+                                    weights.nv4[&k],
+                                    sf_rm.offset(row_off * inner),
+                                    nrows * inner,
+                                    stream,
+                                )?;
+                                row_off += nrows;
+                            }
+                            launch(
+                                gpu,
+                                "mxfp8_act_quant",
+                                "mxfp8_lt_scale_tile",
+                                [(n_tot * inner).div_ceil(256) as u32, 1, 1],
+                                256,
+                                &[sf_rm, sf_lt],
+                                &[n_tot as u32, inner as u32, inner as u32, inner as u32],
+                            )?;
+                            gpu.synchronize(stream)?;
+                            gpu.free(sf_rm)?;
+                            let s2_q = weights.nv4_scale[&format!("{att}.wq.weight")];
+                            let s2_k = weights.nv4_scale[&format!("{att}.wk.weight")];
+                            let s2_v = weights.nv4_scale[&format!("{att}.wv.weight")];
+                            let s2_g = weights.nv4_scale[&format!("{att}.wo_gate.weight")];
+                            let s2_bd = weights.nv4_scale[&format!("{att}.w_bd_nv4.weight")];
+                            weights.gdp_qkv_fused.insert(
+                                att,
+                                (w_all, sf_lt, s2_v, [s2_q / s2_v, s2_k / s2_v, s2_g / s2_v, s2_bd / s2_v]),
+                            );
+                        }
+                    }
                 }
                 if b.ffn == Some(b'E') {
                     let f = b.ffn_key();
+                    if options.width > 8 && std::env::var("NANO_MX_ROUTER").as_deref() != Ok("0") {
+                        let gkey = format!("layers.{f}.gate.weight");
+                        let old = weights.at(&gkey);
+                        let (gn, gk) = (512usize, 3072usize);
+                        let blocks_cnt = gn * gk / 32;
+                        let (q_mx, e_mx, sf_lt) = (
+                            gpu.alloc(gn * gk)?,
+                            gpu.alloc(blocks_cnt)?,
+                            gpu.alloc(blocks_cnt)?,
+                        );
+                        KernelLaunch::new(gpu, gpu.kernel("mxfp8_gemv", "mxfp8_quantize_bf16")?)
+                            .grid([blocks_cnt.div_ceil(256) as u32, 1, 1])
+                            .block([256, 1, 1])
+                            .arg_ptr(old)
+                            .arg_ptr(q_mx)
+                            .arg_ptr(e_mx)
+                            .arg_u64(blocks_cnt as u64)
+                            .launch(gpu.default_stream())?;
+                        launch(
+                            gpu,
+                            "mxfp8_act_quant",
+                            "mxfp8_lt_scale_tile",
+                            [blocks_cnt.div_ceil(256) as u32, 1, 1],
+                            256,
+                            &[e_mx, sf_lt],
+                            &[gn as u32, (gk / 32) as u32, (gk / 32) as u32, (gk / 32) as u32],
+                        )?;
+                        gpu.synchronize(gpu.default_stream())?;
+                        gpu.free(e_mx)?;
+                        weights.router_mx.insert(gkey, (q_mx, sf_lt));
+                    }
                     for (name, n, k) in ROUTED_PROJ {
                         let key = format!("layers.{f}.{name}.weight");
                         if (nv4_ext & 4) != 0

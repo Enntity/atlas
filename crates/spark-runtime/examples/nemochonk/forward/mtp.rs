@@ -155,7 +155,7 @@ impl Engine<'_> {
             ],
             &[],
         )?;
-        self.routed(F, rows, self.slot(18))?;
+        self.routed(F, rows, self.slot(18), false)?;
         self.proj(
             "mtp_layers.0.shared_experts.w1.weight",
             t(2),

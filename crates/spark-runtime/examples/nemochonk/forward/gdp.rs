@@ -12,13 +12,26 @@ impl Engine<'_> {
             P::NULL
         };
         let mut hist = state.offset(STATE);
-        let fused_gate = self.qkv_prequant(a, m, [3072, 9216, 4608], prequant)?;
         let fuse_mode: u8 = std::env::var("NANO_FUSE_CONV_GDP")
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
             .unwrap_or(if self.w.nv4.is_empty() { 1 } else { 2 });
         let fused_conv_gdp = (self.seg_count > 0 || (self.wide(m) && self.accelerated))
             && fuse_mode > 0;
+        let fused_qkv_ratios = if fused_conv_gdp
+            && fuse_mode == 2
+            && self.wide(m)
+            && self.w.gdp_qkv_fused.contains_key(a)
+        {
+            Some(self.nv_gdp_qkv_fused(a, m, prequant)?)
+        } else {
+            None
+        };
+        let fused_gate = if fused_qkv_ratios.is_some() {
+            true
+        } else {
+            self.qkv_prequant(a, m, [3072, 9216, 4608], prequant)?
+        };
         if !fused_conv_gdp {
             if self.seg_count == 0 && self.wide(m) && self.accelerated {
                 let q_out = t(13);
@@ -289,7 +302,9 @@ impl Engine<'_> {
             && fuse_mode == 2
             && self.wide(m)
             && self.w.has(&format!("{a}.w_bd.weight"));
-        if !self.wide(m) && self.accelerated {
+        if fused_qkv_ratios.is_some() {
+            // w_beta, w_decay, wo_gate already computed inside t(5) [m, 18560]!
+        } else if !self.wide(m) && self.accelerated {
             profile::mark("bf16_proj")?;
             KernelLaunch::new(self.gpu, self.gpu.kernel("nano", "nano_bf16_small_n_pair")?)
                 .grid([72 + 24, 1, 1])
@@ -354,34 +369,63 @@ impl Engine<'_> {
             } else {
                 P::NULL
             };
-            let (kname, gx, threads, smem) = if fuse_mode == 3 {
-                ("nano_gdp_chunk_tc_fast", 4, 256, 0u32)
-            } else if fuse_mode == 2 {
-                ("nano_gdp_chunk_tc_dv32_w16", 2, 512, 78464u32)
+            if let Some(ratios) = fused_qkv_ratios {
+                let kname = "nano_gdp_chunk_tc_dv32_w16_strided";
+                profile::mark(kname)?;
+                let y_fused = t(5);
+                KernelLaunch::new(self.gpu, self.gpu.kernel("nano", kname)?)
+                    .grid([2, 24, batch])
+                    .block([512, 1, 1])
+                    .shared_mem(78464u32)
+                    .arg_ptr(y_fused)
+                    .arg_ptr(y_fused.offset(3072 * 2))
+                    .arg_ptr(y_fused.offset(12288 * 2))
+                    .arg_ptr(w("q_conv1d.weight"))
+                    .arg_ptr(w("k_conv1d.weight"))
+                    .arg_ptr(w("v_conv1d.weight"))
+                    .arg_ptr(y_fused.offset(18432 * 2))
+                    .arg_ptr(P::NULL)
+                    .arg_ptr(w("decay.A_log"))
+                    .arg_ptr(w("decay.dt_bias"))
+                    .arg_ptr(state)
+                    .arg_ptr(saved)
+                    .arg_ptr(t(11))
+                    .arg_ptr(segs)
+                    .arg_u32(m)
+                    .arg_f32(ratios[0])
+                    .arg_f32(ratios[1])
+                    .arg_f32(ratios[3])
+                    .launch(self.gpu.default_stream())?;
             } else {
-                ("nano_gdp_chunk_tc_conv", 4, 256, 0u32)
-            };
-            profile::mark(kname)?;
-            KernelLaunch::new(self.gpu, self.gpu.kernel("nano", kname)?)
-                .grid([gx, 24, batch])
-                .block([threads, 1, 1])
-                .shared_mem(smem)
-                .arg_ptr(t(5))
-                .arg_ptr(t(6))
-                .arg_ptr(t(7))
-                .arg_ptr(w("q_conv1d.weight"))
-                .arg_ptr(w("k_conv1d.weight"))
-                .arg_ptr(w("v_conv1d.weight"))
-                .arg_ptr(t(8))
-                .arg_ptr(if fused_bd { P::NULL } else { t(9) })
-                .arg_ptr(w("decay.A_log"))
-                .arg_ptr(w("decay.dt_bias"))
-                .arg_ptr(state)
-                .arg_ptr(saved)
-                .arg_ptr(t(11))
-                .arg_ptr(segs)
-                .arg_u32(m)
-                .launch(self.gpu.default_stream())?;
+                let (kname, gx, threads, smem) = if fuse_mode == 3 {
+                    ("nano_gdp_chunk_tc_fast", 4, 256, 0u32)
+                } else if fuse_mode == 2 {
+                    ("nano_gdp_chunk_tc_dv32_w16", 2, 512, 78464u32)
+                } else {
+                    ("nano_gdp_chunk_tc_conv", 4, 256, 0u32)
+                };
+                profile::mark(kname)?;
+                KernelLaunch::new(self.gpu, self.gpu.kernel("nano", kname)?)
+                    .grid([gx, 24, batch])
+                    .block([threads, 1, 1])
+                    .shared_mem(smem)
+                    .arg_ptr(t(5))
+                    .arg_ptr(t(6))
+                    .arg_ptr(t(7))
+                    .arg_ptr(w("q_conv1d.weight"))
+                    .arg_ptr(w("k_conv1d.weight"))
+                    .arg_ptr(w("v_conv1d.weight"))
+                    .arg_ptr(t(8))
+                    .arg_ptr(if fused_bd { P::NULL } else { t(9) })
+                    .arg_ptr(w("decay.A_log"))
+                    .arg_ptr(w("decay.dt_bias"))
+                    .arg_ptr(state)
+                    .arg_ptr(saved)
+                    .arg_ptr(t(11))
+                    .arg_ptr(segs)
+                    .arg_u32(m)
+                    .launch(self.gpu.default_stream())?;
+            }
         } else if self.seg_count > 0 || (self.wide(m) && self.accelerated) {
             let q = t(13);
             let k = q.offset(m as usize * 3072 * 2);
@@ -554,29 +598,44 @@ impl Engine<'_> {
                 && self.w.nv4.contains_key(&wo_key)
                 && self.w.w4a4_gdp
                 && (self.w.w4a4_2term == 0 || (self.w.w4a4_2term == 3 && m >= w4_min_m));
+            let launch_gate = |grid_x: u32, q_out: P, sf_out: P, q_mode: u32| -> Result<()> {
+                if let Some(ratios) = fused_qkv_ratios {
+                    profile::mark("nano_gate_bf16_quant")?;
+                    KernelLaunch::new(
+                        self.gpu,
+                        self.gpu.kernel("nano", "nano_gate_bf16_quant_strided")?,
+                    )
+                    .grid([grid_x, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(t(11))
+                    .arg_ptr(t(5).offset(16896 * 2))
+                    .arg_ptr(w("o_norm.weight"))
+                    .arg_ptr(q_out)
+                    .arg_ptr(sf_out)
+                    .arg_u32(q_mode)
+                    .arg_u32(m)
+                    .arg_u32(18560)
+                    .arg_f32(ratios[2])
+                    .launch(self.gpu.default_stream())
+                } else {
+                    self.op(
+                        "nano_gate_bf16_quant",
+                        grid_x,
+                        1,
+                        1,
+                        256,
+                        &[t(11), t(10), w("o_norm.weight"), q_out, sf_out],
+                        &[q_mode, m],
+                    )
+                }
+            };
             if wo_mx {
-                self.op(
-                    "nano_gate_bf16_quant",
-                    3 * m_pad,
-                    1,
-                    1,
-                    256,
-                    &[t(11), t(10), w("o_norm.weight"), t(14), t(15)],
-                    &[1, m],
-                )?;
+                launch_gate(3 * m_pad, t(14), t(15), 1)?;
                 profile::mark("mx_proj")?;
                 return self.mx_product(self.w.fp8[&wo_key], t(4), [m, 3072, 1536]);
             }
             if wo_nv4_1t {
-                self.op(
-                    "nano_gate_bf16_quant",
-                    3 * m_pad,
-                    1,
-                    1,
-                    256,
-                    &[t(11), t(10), w("o_norm.weight"), t(14), t(16)],
-                    &[2, m],
-                )?;
+                launch_gate(3 * m_pad, t(14), t(16), 2)?;
                 profile::mark("nvfp4_proj")?;
                 let s2 = self.w.nv4_scale.get(&wo_key).copied().unwrap_or(1. / 256.);
                 return self.nv_w4a4_gemm(
@@ -587,15 +646,7 @@ impl Engine<'_> {
                     [m, 3072, 1536],
                 );
             }
-            self.op(
-                "nano_gate_bf16_quant",
-                3 * m,
-                1,
-                1,
-                256,
-                &[t(11), t(10), w("o_norm.weight"), t(12), P::NULL],
-                &[0, m],
-            )?;
+            launch_gate(3 * m, t(12), P::NULL, 0)?;
             return self.proj(&wo_key, t(12), t(4), m, 3072, 1536);
         }
         self.op(

@@ -1318,7 +1318,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_gdp_chunk_tc_conv(
 // DRAM->SMEM cp.async (21.2 KB) across the entire compute of chunk n, keeps FP32 state S in registers,
 // and stages single-BF16 Sh[32][136] so both V-halves run 100% in parallel with zero serialization.
 // Grid: (2, 24, batch), Block: (512, 1, 1). Dynamic SMEM = 64,128 B (1 CTA/SM, zero occupancy loss).
-template <bool PROF, int ISSUE_MODE = 0>
+template <bool PROF, int ISSUE_MODE = 0, bool STRIDED = false>
 __device__ __forceinline__ void nano_gdp_dv32_w16_impl(
     const B* __restrict__ q_in,
     const B* __restrict__ k_in,
@@ -1335,12 +1335,19 @@ __device__ __forceinline__ void nano_gdp_dv32_w16_impl(
     B* __restrict__ y_out,
     const int* __restrict__ segs,
     int rows,
-    unsigned long long* __restrict__ prof_cyc
+    unsigned long long* __restrict__ prof_cyc,
+    float q_scale = 1.f,
+    float k_scale = 1.f,
+    float bd_scale = 1.f
 ) {
     using namespace nano_gdp_tc;
     constexpr int STATE_BYTES = 24 * 64 * 128 * 4;
     constexpr int DV32 = 32;
     constexpr int VP32 = 40;
+    constexpr size_t Q_ROW = STRIDED ? 18560u : 3072u;
+    constexpr size_t K_ROW = STRIDED ? 18560u : 9216u;
+    constexpr size_t V_ROW = STRIDED ? 18560u : 4608u;
+    constexpr size_t BD_ROW = STRIDED ? 18560u : 128u;
     constexpr int O_K_REL = 0;
     constexpr int O_Q_REL = O_K_REL + CH * KP * 2;      // 13,056
     constexpr int O_V_REL = O_Q_REL + TK * KP * 2;      // 17,408
@@ -1418,34 +1425,34 @@ __device__ __forceinline__ void nano_gdp_dv32_w16_impl(
             const bool valid = i < ce_i;
             const int t_idx = valid ? (tok0 + cs_i + i / 3) : tok0;
             const int j_idx = valid ? (i % 3) : 0;
-            cp16(Kd + i * KP + c8, k_in + (size_t)((t_idx * H + h) * 3 + j_idx) * KD + c8, valid);
+            cp16(Kd + i * KP + c8, k_in + (size_t)t_idx * K_ROW + (size_t)(h * 3 + j_idx) * KD + c8, valid);
         }
         if constexpr (ISSUE_MODE == 1) {
             #pragma unroll
             for (int idx = tid_i; idx < 256; idx += 192) {
                 const int r = idx >> 4, c8 = (idx & 15) * 8;
                 const bool valid = r < ntl;
-                cp16(Qd + r * KP + c8, q_in + (size_t)((tok0 + cs_i + (valid ? r : 0)) * H + h) * KD + c8, valid);
+                cp16(Qd + r * KP + c8, q_in + (size_t)(tok0 + cs_i + (valid ? r : 0)) * Q_ROW + (size_t)h * KD + c8, valid);
             }
             {
                 const int i = tid_i >> 2, c8 = (tid_i & 3) * 8;
                 const bool valid = i < ce_i;
                 const int t_idx = valid ? (tok0 + cs_i + i / 3) : tok0;
                 const int j_idx = valid ? (i % 3) : 0;
-                cp16(Vd + i * VP32 + c8, v_in + (size_t)((t_idx * H + h) * 3 + j_idx) * VD + vb * DV32 + c8, valid);
+                cp16(Vd + i * VP32 + c8, v_in + (size_t)t_idx * V_ROW + (size_t)(h * 3 + j_idx) * VD + vb * DV32 + c8, valid);
             }
         } else {
             if (tid < 256) {
                 const int r = tid >> 4, c8 = (tid & 15) * 8;
                 const bool valid = r < ntl;
-                cp16(Qd + r * KP + c8, q_in + (size_t)((tok0 + cs_i + (valid ? r : 0)) * H + h) * KD + c8, valid);
+                cp16(Qd + r * KP + c8, q_in + (size_t)(tok0 + cs_i + (valid ? r : 0)) * Q_ROW + (size_t)h * KD + c8, valid);
             } else if (tid < 256 + CH * 4) {
                 const int u = tid - 256;
                 const int i = u >> 2, c8 = (u & 3) * 8;
                 const bool valid = i < ce_i;
                 const int t_idx = valid ? (tok0 + cs_i + i / 3) : tok0;
                 const int j_idx = valid ? (i % 3) : 0;
-                cp16(Vd + i * VP32 + c8, v_in + (size_t)((t_idx * H + h) * 3 + j_idx) * VD + vb * DV32 + c8, valid);
+                cp16(Vd + i * VP32 + c8, v_in + (size_t)t_idx * V_ROW + (size_t)(h * 3 + j_idx) * VD + vb * DV32 + c8, valid);
             }
         }
         asm volatile("cp.async.commit_group;\n" ::);
@@ -1525,7 +1532,7 @@ __device__ __forceinline__ void nano_gdp_dv32_w16_impl(
             if (tid < nt_live) {
                 const float raw_d = decay_in
                     ? float(decay_in[(size_t)(tok0 + cs + tid) * H + h])
-                    : float(beta_in[(size_t)(tok0 + cs + tid) * 128u + 72u + h]);
+                    : (float(beta_in[(size_t)(tok0 + cs + tid) * BD_ROW + 72u + h]) * (STRIDED ? bd_scale : 1.f));
                 const float dt = raw_d + bias_h;
                 lg = -alog_exp * (fmaxf(dt, 0.f) + log1pf(expf(-fabsf(dt))));
             }
@@ -1537,7 +1544,7 @@ __device__ __forceinline__ void nano_gdp_dv32_w16_impl(
                 const int t_idx = tok0 + cs + i / 3;
                 const float raw_b = decay_in
                     ? float(beta_in[(size_t)(t_idx * H + h) * 3 + (i % 3)])
-                    : float(beta_in[(size_t)t_idx * 128u + h * 3u + (i % 3)]);
+                    : (float(beta_in[(size_t)t_idx * BD_ROW + h * 3u + (i % 3)]) * (STRIDED ? bd_scale : 1.f));
                 bv = fast_sig(raw_b);
             }
             s_bet[i] = bv;
@@ -1556,8 +1563,9 @@ __device__ __forceinline__ void nano_gdp_dv32_w16_impl(
         {
             const B* wba = reinterpret_cast<const B*>(&w2_pack.x);
             const B* wbb = reinterpret_cast<const B*>(&w2_pack.z);
-            const float w0a = float(wba[0]), w1a = float(wba[1]), w2a = float(wba[2]), w3a = float(wba[3]);
-            const float w0b = float(wbb[0]), w1b = float(wbb[1]), w2b = float(wbb[2]), w3b = float(wbb[3]);
+            const float csc = STRIDED ? (is_q ? q_scale : k_scale) : 1.f;
+            const float w0a = float(wba[0]) * csc, w1a = float(wba[1]) * csc, w2a = float(wba[2]) * csc, w3a = float(wba[3]) * csc;
+            const float w0b = float(wbb[0]) * csc, w1b = float(wbb[1]) * csc, w2b = float(wbb[2]) * csc, w3b = float(wbb[3]) * csc;
             uint32_t* base32 = reinterpret_cast<uint32_t*>(
                 is_q ? (Qs + pair * 2) : (Ks + (((pair - 64) >> 6)) * KP + (((pair - 64) & 63) * 2)));
             const int stride32 = is_q ? (KP / 2) : (3 * KP / 2);
@@ -2091,9 +2099,23 @@ extern "C" __global__ void __launch_bounds__(512, 1) nano_gdp_chunk_tc_dv32_w16(
     float* __restrict__ state_base, float* __restrict__ saved_base,
     B* __restrict__ y_out, const int* __restrict__ segs, int rows
 ) {
-    nano_gdp_dv32_w16_impl<false>(
+    nano_gdp_dv32_w16_impl<false, 0, false>(
         q_in, k_in, v_in, q_w, k_w, v_w, beta_in, decay_in, alog, bias,
         state_base, saved_base, y_out, segs, rows, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) nano_gdp_chunk_tc_dv32_w16_strided(
+    const B* __restrict__ q_in, const B* __restrict__ k_in, const B* __restrict__ v_in,
+    const B* __restrict__ q_w, const B* __restrict__ k_w, const B* __restrict__ v_w,
+    const B* __restrict__ beta_in, const B* __restrict__ decay_in,
+    const B* __restrict__ alog, const B* __restrict__ bias,
+    float* __restrict__ state_base, float* __restrict__ saved_base,
+    B* __restrict__ y_out, const int* __restrict__ segs, int rows,
+    float q_scale, float k_scale, float bd_scale
+) {
+    nano_gdp_dv32_w16_impl<false, 0, true>(
+        q_in, k_in, v_in, q_w, k_w, v_w, beta_in, decay_in, alog, bias,
+        state_base, saved_base, y_out, segs, rows, nullptr, q_scale, k_scale, bd_scale);
 }
 
 // 2-CTA/SM (96 CTAs, DV=16, 256 threads) fast fused Conv1d + SiLU + single-BF16-Sh WY TC GDP.
