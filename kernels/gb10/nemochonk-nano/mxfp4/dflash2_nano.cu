@@ -220,9 +220,9 @@ extern "C" __global__ void df2_rope_inplace(
     hp[d + 64u] = B(fmaf(x1, c,  x0 * s));
 }
 
-// Apply k_norm + optional NeoX RoPE to new context K [count, 8, 128] and write K & V into
-// circular KV cache [max_ctx, 8, 128] at positions (pos_base + r) % max_ctx.
-// Grid: (count, 8, 1), Block: (64, 1, 1).
+// Apply k_norm + optional NeoX RoPE to new context K [count, hkv, 128] and write K & V into
+// circular KV cache [max_ctx, hkv, 128] at positions (pos_base + r) % max_ctx.
+// Grid: (count, hkv, 1), Block: (64, 1, 1).
 extern "C" __global__ void df2_cache_ctx_kv(
     const B* __restrict__ k_in,
     const B* __restrict__ v_in,
@@ -235,9 +235,10 @@ extern "C" __global__ void df2_cache_ctx_kv(
 ) {
     const unsigned r = blockIdx.x;
     const unsigned h = blockIdx.y;
+    const unsigned hkv = gridDim.y;
     const unsigned d = threadIdx.x; // 0..63
-    const B* kp = k_in + ((size_t)r * DF2_HKV + h) * DF2_HEAD_DIM;
-    const B* vp = v_in + ((size_t)r * DF2_HKV + h) * DF2_HEAD_DIM;
+    const B* kp = k_in + ((size_t)r * hkv + h) * DF2_HEAD_DIM;
+    const B* vp = v_in + ((size_t)r * hkv + h) * DF2_HEAD_DIM;
 
     float k0 = float(kp[d]);
     float k1 = float(kp[d + 64u]);
@@ -263,8 +264,8 @@ extern "C" __global__ void df2_cache_ctx_kv(
     }
 
     const unsigned slot = (pos_base + r) % max_ctx;
-    B* kdst = k_cache + ((size_t)slot * DF2_HKV + h) * DF2_HEAD_DIM;
-    B* vdst = v_cache + ((size_t)slot * DF2_HKV + h) * DF2_HEAD_DIM;
+    B* kdst = k_cache + ((size_t)slot * hkv + h) * DF2_HEAD_DIM;
+    B* vdst = v_cache + ((size_t)slot * hkv + h) * DF2_HEAD_DIM;
     kdst[d]       = B(k0);
     kdst[d + 64u] = B(k1);
     vdst[d]       = vp[d];
@@ -832,7 +833,7 @@ extern "C" __global__ void df2_compact_taps(
 
 // Batched context KV cache scatter: applies k_norm + optional NeoX RoPE to total_rows rows
 // and writes each row `r` to lane = slot_pos_pairs[2*r], pos = slot_pos_pairs[2*r + 1].
-// Grid: (total_rows, 8, 1), Block: (64, 1, 1).
+// Grid: (total_rows, hkv, 1), Block: (64, 1, 1).
 extern "C" __global__ void df2_cache_ctx_kv_batch(
     const B* __restrict__ k_in,
     const B* __restrict__ v_in,
@@ -846,12 +847,13 @@ extern "C" __global__ void df2_cache_ctx_kv_batch(
 ) {
     const unsigned r = blockIdx.x;
     const unsigned h = blockIdx.y;
+    const unsigned hkv = gridDim.y;
     const unsigned d = threadIdx.x;
     const unsigned lane = slot_pos_pairs[2u * r];
     const unsigned pos = slot_pos_pairs[2u * r + 1u];
 
-    const B* kp = k_in + ((size_t)r * DF2_HKV + h) * DF2_HEAD_DIM;
-    const B* vp = v_in + ((size_t)r * DF2_HKV + h) * DF2_HEAD_DIM;
+    const B* kp = k_in + ((size_t)r * hkv + h) * DF2_HEAD_DIM;
+    const B* vp = v_in + ((size_t)r * hkv + h) * DF2_HEAD_DIM;
 
     float k0 = float(kp[d]);
     float k1 = float(kp[d + 64u]);
@@ -874,14 +876,466 @@ extern "C" __global__ void df2_cache_ctx_kv_batch(
         k1 = nk1;
     }
 
-    const size_t kv_layer_elems = (size_t)max_ctx * DF2_HKV * DF2_HEAD_DIM;
+    const size_t kv_layer_elems = (size_t)max_ctx * hkv * DF2_HEAD_DIM;
     const unsigned cslot = pos % max_ctx;
     B* kdst = k_cache_base + (size_t)(lane * 5u + layer_idx) * kv_layer_elems
-            + ((size_t)cslot * DF2_HKV + h) * DF2_HEAD_DIM;
+            + ((size_t)cslot * hkv + h) * DF2_HEAD_DIM;
     B* vdst = v_cache_base + (size_t)(lane * 5u + layer_idx) * kv_layer_elems
-            + ((size_t)cslot * DF2_HKV + h) * DF2_HEAD_DIM;
+            + ((size_t)cslot * hkv + h) * DF2_HEAD_DIM;
     kdst[d]       = B(k0);
     kdst[d + 64u] = B(k1);
     vdst[d]       = vp[d];
     vdst[d + 64u] = vp[d + 64u];
+}
+
+// Configurable-head-count fused per-head RMSNorm + optional NeoX RoPE (single lane).
+// Supports both 16Q/2KV (tlwu 560M) and arbitrary (hq, hkv).
+// Grid: (block_size, hq + hkv, 1), Block: (64, 1, 1).
+extern "C" __global__ void df2_head_norm_rope_dev_cfg(
+    B* __restrict__ q_buf,
+    B* __restrict__ k_noise,
+    const B* __restrict__ q_norm_w,
+    const B* __restrict__ k_norm_w,
+    const unsigned* __restrict__ ctx_args,
+    const unsigned hq,
+    const unsigned hkv,
+    const unsigned apply_rope
+) {
+    const unsigned r = blockIdx.x;
+    const bool is_q = blockIdx.y < hq;
+    const unsigned h = is_q ? blockIdx.y : (blockIdx.y - hq);
+    const unsigned d = threadIdx.x;
+    B* hp = is_q
+        ? (q_buf + ((size_t)r * hq + h) * DF2_HEAD_DIM)
+        : (k_noise + ((size_t)r * hkv + h) * DF2_HEAD_DIM);
+    const B* nw = is_q ? q_norm_w : k_norm_w;
+
+    float x0 = float(hp[d]);
+    float x1 = float(hp[d + 64u]);
+    float ss = fmaf(x0, x0, x1 * x1);
+    __shared__ float sp[2];
+    ss = df2_sum32(ss);
+    if ((d & 31u) == 0u) sp[d >> 5] = ss;
+    __syncthreads();
+    const float inv = rsqrtf((sp[0] + sp[1]) / (float)DF2_HEAD_DIM + 1e-6f);
+    x0 = float(B(x0 * inv * float(nw[d])));
+    x1 = float(B(x1 * inv * float(nw[d + 64u])));
+
+    if (apply_rope) {
+        const float pos = (float)(ctx_args[1] + r);
+        const float inv_freq = powf(10000.0f, -((float)(2u * d) / (float)DF2_HEAD_DIM));
+        float s, c;
+        __sincosf(pos * inv_freq, &s, &c);
+        hp[d]       = B(fmaf(x0, c, -x1 * s));
+        hp[d + 64u] = B(fmaf(x1, c,  x0 * s));
+    } else {
+        hp[d]       = B(x0);
+        hp[d + 64u] = B(x1);
+    }
+}
+
+// Configurable-head-count fused per-head RMSNorm + optional NeoX RoPE (batched lanes).
+// Grid: (n * g_blk, hq + hkv, 1), Block: (64, 1, 1).
+extern "C" __global__ void df2_head_norm_rope_batch_cfg(
+    B* __restrict__ q_buf,
+    B* __restrict__ k_noise,
+    const B* __restrict__ q_norm_w,
+    const B* __restrict__ k_norm_w,
+    const unsigned* __restrict__ batch_args,
+    const unsigned g_blk,
+    const unsigned hq,
+    const unsigned hkv,
+    const unsigned apply_rope
+) {
+    const unsigned row = blockIdx.x;
+    const unsigned b = row / g_blk;
+    const unsigned r = row % g_blk;
+    const bool is_q = blockIdx.y < hq;
+    const unsigned h = is_q ? blockIdx.y : (blockIdx.y - hq);
+    const unsigned d = threadIdx.x;
+    B* hp = is_q
+        ? (q_buf + ((size_t)row * hq + h) * DF2_HEAD_DIM)
+        : (k_noise + ((size_t)row * hkv + h) * DF2_HEAD_DIM);
+    const B* nw = is_q ? q_norm_w : k_norm_w;
+
+    float x0 = float(hp[d]);
+    float x1 = float(hp[d + 64u]);
+    float ss = fmaf(x0, x0, x1 * x1);
+    __shared__ float sp[2];
+    ss = df2_sum32(ss);
+    if ((d & 31u) == 0u) sp[d >> 5] = ss;
+    __syncthreads();
+    const float inv = rsqrtf((sp[0] + sp[1]) / (float)DF2_HEAD_DIM + 1e-6f);
+    x0 = float(B(x0 * inv * float(nw[d])));
+    x1 = float(B(x1 * inv * float(nw[d + 64u])));
+
+    if (apply_rope) {
+        const float pos = (float)(batch_args[5u * b + 1u] + r);
+        const float inv_freq = powf(10000.0f, -((float)(2u * d) / (float)DF2_HEAD_DIM));
+        float s, c;
+        __sincosf(pos * inv_freq, &s, &c);
+        hp[d]       = B(fmaf(x0, c, -x1 * s));
+        hp[d + 64u] = B(fmaf(x1, c,  x0 * s));
+    } else {
+        hp[d]       = B(x0);
+        hp[d + 64u] = B(x1);
+    }
+}
+
+// 8-warp SMEM-tiled Flash-GQA8 attention for 16Q / 2KV DFlash2 (tlwu 560M), supporting
+// causal-within-block masking (zero wasted masked KV tokens!).
+// 1 CTA owns 1 KV head (kvh = blockIdx.x) and 1 query row (qr = blockIdx.y) across all 8 Q heads.
+// Grid: (hkv=2, block_size, 1), Block: (256, 1, 1).
+extern "C" __global__ void df2_block_attn_gqa8_dev(
+    const B* __restrict__ q,
+    const B* __restrict__ k_cache,
+    const B* __restrict__ v_cache,
+    const B* __restrict__ k_noise,
+    const B* __restrict__ v_noise,
+    B* __restrict__ out,
+    const unsigned* __restrict__ ctx_args,
+    const unsigned start_slot,
+    const unsigned max_ctx,
+    const unsigned block_size,
+    const unsigned is_causal
+) {
+    const unsigned kvh = blockIdx.x;
+    const unsigned hkv = gridDim.x;
+    const unsigned hq = hkv * 8u;
+    const unsigned qr = blockIdx.y;
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;  // 0..7 -> the 8 Q heads for this KV head
+    const unsigned lane = tid & 31u;
+    const unsigned qh = kvh * 8u + warp;
+    const float scale = 0.08838834764831845f;
+
+    const unsigned ctx_start = ctx_args[start_slot];
+    const unsigned ctx_end = ctx_args[1];
+    const unsigned ctx_len = (ctx_end > ctx_start) ? (ctx_end - ctx_start) : 0u;
+    const unsigned noise_lim = is_causal ? (qr + 1u) : block_size;
+    const unsigned total_kv = ctx_len + noise_lim;
+
+    const uint2 q2 = reinterpret_cast<const uint2*>(q + ((size_t)qr * hq + qh) * DF2_HEAD_DIM)[lane];
+    const B* qb = reinterpret_cast<const B*>(&q2);
+    float qv[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) qv[i] = float(qb[i]) * scale;
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    __shared__ uint2 sm_k[8][32];
+    __shared__ uint2 sm_v[8][32];
+
+    for (unsigned j0 = 0u; j0 < total_kv; j0 += 8u) {
+        const unsigned j = j0 + warp;
+        if (j < total_kv) {
+            const B* kp;
+            const B* vp;
+            if (j < ctx_len) {
+                const unsigned slot = (ctx_start + j) % max_ctx;
+                kp = k_cache + ((size_t)slot * hkv + kvh) * DF2_HEAD_DIM;
+                vp = v_cache + ((size_t)slot * hkv + kvh) * DF2_HEAD_DIM;
+            } else {
+                const unsigned nr = j - ctx_len;
+                kp = k_noise + ((size_t)nr * hkv + kvh) * DF2_HEAD_DIM;
+                vp = v_noise + ((size_t)nr * hkv + kvh) * DF2_HEAD_DIM;
+            }
+            sm_k[warp][lane] = reinterpret_cast<const uint2*>(kp)[lane];
+            sm_v[warp][lane] = reinterpret_cast<const uint2*>(vp)[lane];
+        }
+        __syncthreads();
+
+        const unsigned lim = min(8u, total_kv - j0);
+        for (unsigned t = 0u; t < lim; ++t) {
+            const uint2 k2 = sm_k[t][lane];
+            const B* kb = reinterpret_cast<const B*>(&k2);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) dot = fmaf(qv[i], float(kb[i]), dot);
+            dot = df2_sum32(dot);
+
+            const float nm = fmaxf(m, dot);
+            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - nm);
+            const float p = __expf(dot - nm);
+            l = l * alpha + p;
+            const uint2 v2 = sm_v[t][lane];
+            const B* vb = reinterpret_cast<const B*>(&v2);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) o[i] = fmaf(o[i], alpha, p * float(vb[i]));
+            m = nm;
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    const __nv_bfloat162 p0 = __floats2bfloat162_rn(o[0] * inv_l, o[1] * inv_l);
+    const __nv_bfloat162 p1 = __floats2bfloat162_rn(o[2] * inv_l, o[3] * inv_l);
+    reinterpret_cast<uint2*>(out + ((size_t)qr * hq + qh) * DF2_HEAD_DIM)[lane] =
+        make_uint2(*reinterpret_cast<const unsigned int*>(&p0),
+                   *reinterpret_cast<const unsigned int*>(&p1));
+}
+
+// Batched 8-warp SMEM-tiled Flash-GQA8 attention for `n` lanes of `g_blk` tokens (16Q / 2KV).
+// Grid: (hkv=2, n * g_blk, 1), Block: (256, 1, 1).
+extern "C" __global__ void df2_block_attn_gqa8_batch(
+    const B* __restrict__ q,
+    const B* __restrict__ k_cache_base,
+    const B* __restrict__ v_cache_base,
+    const B* __restrict__ k_noise_base,
+    const B* __restrict__ v_noise_base,
+    B* __restrict__ out,
+    const unsigned* __restrict__ batch_args,
+    const unsigned start_slot,
+    const unsigned layer_idx,
+    const unsigned max_ctx,
+    const unsigned g_blk,
+    const unsigned is_causal
+) {
+    const unsigned kvh = blockIdx.x;
+    const unsigned hkv = gridDim.x;
+    const unsigned hq = hkv * 8u;
+    const unsigned row = blockIdx.y;
+    const unsigned b = row / g_blk;
+    const unsigned qr = row % g_blk;
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned qh = kvh * 8u + warp;
+    const float scale = 0.08838834764831845f;
+
+    const unsigned ctx_end = batch_args[5u * b + 1u];
+    const unsigned ctx_start = batch_args[5u * b + start_slot];
+    const unsigned slot_id = batch_args[5u * b + 4u];
+    const unsigned ctx_len = (ctx_end > ctx_start) ? (ctx_end - ctx_start) : 0u;
+    const unsigned noise_lim = is_causal ? (qr + 1u) : g_blk;
+    const unsigned total_kv = ctx_len + noise_lim;
+
+    const size_t kv_layer_elems = (size_t)max_ctx * hkv * DF2_HEAD_DIM;
+    const B* k_cache = k_cache_base + (size_t)(slot_id * 5u + layer_idx) * kv_layer_elems;
+    const B* v_cache = v_cache_base + (size_t)(slot_id * 5u + layer_idx) * kv_layer_elems;
+    const B* k_noise = k_noise_base + (size_t)(b * g_blk) * hkv * DF2_HEAD_DIM;
+    const B* v_noise = v_noise_base + (size_t)(b * g_blk) * hkv * DF2_HEAD_DIM;
+
+    const uint2 q2 = reinterpret_cast<const uint2*>(q + ((size_t)row * hq + qh) * DF2_HEAD_DIM)[lane];
+    const B* qb = reinterpret_cast<const B*>(&q2);
+    float qv[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) qv[i] = float(qb[i]) * scale;
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    __shared__ uint2 sm_k[8][32];
+    __shared__ uint2 sm_v[8][32];
+
+    for (unsigned j0 = 0u; j0 < total_kv; j0 += 8u) {
+        const unsigned j = j0 + warp;
+        if (j < total_kv) {
+            const B* kp;
+            const B* vp;
+            if (j < ctx_len) {
+                const unsigned cslot = (ctx_start + j) % max_ctx;
+                kp = k_cache + ((size_t)cslot * hkv + kvh) * DF2_HEAD_DIM;
+                vp = v_cache + ((size_t)cslot * hkv + kvh) * DF2_HEAD_DIM;
+            } else {
+                const unsigned nr = j - ctx_len;
+                kp = k_noise + ((size_t)nr * hkv + kvh) * DF2_HEAD_DIM;
+                vp = v_noise + ((size_t)nr * hkv + kvh) * DF2_HEAD_DIM;
+            }
+            sm_k[warp][lane] = reinterpret_cast<const uint2*>(kp)[lane];
+            sm_v[warp][lane] = reinterpret_cast<const uint2*>(vp)[lane];
+        }
+        __syncthreads();
+
+        const unsigned lim = min(8u, total_kv - j0);
+        for (unsigned t = 0u; t < lim; ++t) {
+            const uint2 k2 = sm_k[t][lane];
+            const B* kb = reinterpret_cast<const B*>(&k2);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) dot = fmaf(qv[i], float(kb[i]), dot);
+            dot = df2_sum32(dot);
+
+            const float nm = fmaxf(m, dot);
+            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - nm);
+            const float p = __expf(dot - nm);
+            l = l * alpha + p;
+            const uint2 v2 = sm_v[t][lane];
+            const B* vb = reinterpret_cast<const B*>(&v2);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) o[i] = fmaf(o[i], alpha, p * float(vb[i]));
+            m = nm;
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    const __nv_bfloat162 p0 = __floats2bfloat162_rn(o[0] * inv_l, o[1] * inv_l);
+    const __nv_bfloat162 p1 = __floats2bfloat162_rn(o[2] * inv_l, o[3] * inv_l);
+    reinterpret_cast<uint2*>(out + ((size_t)row * hq + qh) * DF2_HEAD_DIM)[lane] =
+        make_uint2(*reinterpret_cast<const unsigned int*>(&p0),
+                   *reinterpret_cast<const unsigned int*>(&p1));
+}
+
+// Split-K Flash-GQA8 attention for 16Q / 2KV DFlash2 (tlwu 560M):
+// Splits total_kv across gridDim.z (= 4) CTAs -> 2 * 8 * 4 = 64 CTAs on 48 SMs (eliminates
+// the 16-CTA under-utilization that slowed 2K-context tlwu propose_ms from 1.2ms to 3.56ms).
+// Grid: (hkv=2, g, splits=4), Block: (256, 1, 1).
+extern "C" __global__ void df2_block_attn_gqa8_split_dev(
+    const B* __restrict__ q,
+    const B* __restrict__ k_cache,
+    const B* __restrict__ v_cache,
+    const B* __restrict__ k_noise,
+    const B* __restrict__ v_noise,
+    float* __restrict__ split_buf,
+    const unsigned* __restrict__ ctx_args,
+    const unsigned start_slot,
+    const unsigned max_ctx,
+    const unsigned block_size,
+    const unsigned is_causal
+) {
+    const unsigned kvh = blockIdx.x;
+    const unsigned hkv = gridDim.x;
+    const unsigned hq = hkv * 8u;
+    const unsigned qr = blockIdx.y;
+    const unsigned sp = blockIdx.z;
+    const unsigned n_splits = gridDim.z;
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned qh = kvh * 8u + warp;
+    const float scale = 0.08838834764831845f;
+
+    const unsigned ctx_start = ctx_args[start_slot];
+    const unsigned ctx_end = ctx_args[1];
+    const unsigned ctx_len = (ctx_end > ctx_start) ? (ctx_end - ctx_start) : 0u;
+    const unsigned noise_lim = is_causal ? (qr + 1u) : block_size;
+    const unsigned total_kv = ctx_len + noise_lim;
+
+    const unsigned chunk = (total_kv + n_splits - 1u) / n_splits;
+    const unsigned j_begin = min(sp * chunk, total_kv);
+    const unsigned j_end = min(j_begin + chunk, total_kv);
+
+    float* dst = split_buf + ((size_t)(qr * hq + qh) * n_splits + sp) * 130u;
+    if (j_begin >= j_end) {
+        dst[lane * 4u + 0u] = 0.0f;
+        dst[lane * 4u + 1u] = 0.0f;
+        dst[lane * 4u + 2u] = 0.0f;
+        dst[lane * 4u + 3u] = 0.0f;
+        if (lane == 0u) {
+            dst[128] = -INFINITY;
+            dst[129] = 0.0f;
+        }
+        return;
+    }
+
+    const uint2 q2 = reinterpret_cast<const uint2*>(q + ((size_t)qr * hq + qh) * DF2_HEAD_DIM)[lane];
+    const B* qb = reinterpret_cast<const B*>(&q2);
+    float qv[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) qv[i] = float(qb[i]) * scale;
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    __shared__ uint2 sm_k[8][32];
+    __shared__ uint2 sm_v[8][32];
+
+    for (unsigned j0 = j_begin; j0 < j_end; j0 += 8u) {
+        const unsigned j = j0 + warp;
+        if (j < j_end) {
+            const B* kp;
+            const B* vp;
+            if (j < ctx_len) {
+                const unsigned slot = (ctx_start + j) % max_ctx;
+                kp = k_cache + ((size_t)slot * hkv + kvh) * DF2_HEAD_DIM;
+                vp = v_cache + ((size_t)slot * hkv + kvh) * DF2_HEAD_DIM;
+            } else {
+                const unsigned nr = j - ctx_len;
+                kp = k_noise + ((size_t)nr * hkv + kvh) * DF2_HEAD_DIM;
+                vp = v_noise + ((size_t)nr * hkv + kvh) * DF2_HEAD_DIM;
+            }
+            sm_k[warp][lane] = reinterpret_cast<const uint2*>(kp)[lane];
+            sm_v[warp][lane] = reinterpret_cast<const uint2*>(vp)[lane];
+        }
+        __syncthreads();
+
+        const unsigned lim = min(8u, j_end - j0);
+        for (unsigned t = 0u; t < lim; ++t) {
+            const uint2 k2 = sm_k[t][lane];
+            const B* kb = reinterpret_cast<const B*>(&k2);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) dot = fmaf(qv[i], float(kb[i]), dot);
+            dot = df2_sum32(dot);
+
+            const float nm = fmaxf(m, dot);
+            const float alpha = (m == -INFINITY) ? 0.0f : __expf(m - nm);
+            const float p = __expf(dot - nm);
+            l = l * alpha + p;
+            const uint2 v2 = sm_v[t][lane];
+            const B* vb = reinterpret_cast<const B*>(&v2);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) o[i] = fmaf(o[i], alpha, p * float(vb[i]));
+            m = nm;
+        }
+        __syncthreads();
+    }
+
+    dst[lane * 4u + 0u] = o[0];
+    dst[lane * 4u + 1u] = o[1];
+    dst[lane * 4u + 2u] = o[2];
+    dst[lane * 4u + 3u] = o[3];
+    if (lane == 0u) {
+        dst[128] = m;
+        dst[129] = l;
+    }
+}
+
+// Reduce split-K Flash-GQA8 partials into BF16 out [g, hq, 128].
+// Grid: (hkv=2, g, 1), Block: (256, 1, 1).
+extern "C" __global__ void df2_block_attn_gqa8_reduce_dev(
+    const float* __restrict__ split_buf,
+    B* __restrict__ out,
+    const unsigned n_splits
+) {
+    const unsigned kvh = blockIdx.x;
+    const unsigned hkv = gridDim.x;
+    const unsigned hq = hkv * 8u;
+    const unsigned qr = blockIdx.y;
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid >> 5;
+    const unsigned lane = tid & 31u;
+    const unsigned qh = kvh * 8u + warp;
+
+    const float* base = split_buf + (size_t)(qr * hq + qh) * n_splits * 130u;
+    float m_max = -INFINITY;
+    for (unsigned sp = 0u; sp < n_splits; ++sp) {
+        const float ms = base[sp * 130u + 128u];
+        if (ms > m_max) m_max = ms;
+    }
+    float l_sum = 0.0f;
+    float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned sp = 0u; sp < n_splits; ++sp) {
+        const float* sb = base + sp * 130u;
+        const float ls = sb[129u];
+        if (ls > 0.0f) {
+            const float w = __expf(sb[128u] - m_max);
+            l_sum += ls * w;
+            o[0] = fmaf(sb[lane * 4u + 0u], w, o[0]);
+            o[1] = fmaf(sb[lane * 4u + 1u], w, o[1]);
+            o[2] = fmaf(sb[lane * 4u + 2u], w, o[2]);
+            o[3] = fmaf(sb[lane * 4u + 3u], w, o[3]);
+        }
+    }
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    const __nv_bfloat162 p0 = __floats2bfloat162_rn(o[0] * inv_l, o[1] * inv_l);
+    const __nv_bfloat162 p1 = __floats2bfloat162_rn(o[2] * inv_l, o[3] * inv_l);
+    reinterpret_cast<uint2*>(out + ((size_t)qr * hq + qh) * DF2_HEAD_DIM)[lane] =
+        make_uint2(*reinterpret_cast<const unsigned int*>(&p0),
+                   *reinterpret_cast<const unsigned int*>(&p1));
 }

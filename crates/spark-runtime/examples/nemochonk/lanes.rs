@@ -52,7 +52,7 @@ fn mtp_tree_spec_override() -> Option<(usize, usize, usize)> {
 }
 
 fn df2_greedy_enabled() -> bool {
-    std::env::var("NANO_DF2_GREEDY").as_deref() == Ok("1")
+    std::env::var("NANO_DF2_GREEDY").as_deref() != Ok("0")
 }
 
 fn df2_adapt_greedy_enabled() -> bool {
@@ -84,12 +84,12 @@ fn hybrid_enabled() -> bool {
     suffix_enabled() && std::env::var("NANO_MTP_HYBRID").as_deref() == Ok("1")
 }
 
-fn mtp_batch_k(n: usize, strict: bool) -> usize {
+fn mtp_batch_k(n: usize, strict: bool, has_e3: bool) -> usize {
     if n == 2 {
         std::env::var("NANO_MTP_C2_K")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(2)
+            .unwrap_or(if has_e3 { 3 } else { 2 })
             .clamp(1, 3)
     } else if n <= 4 {
         std::env::var("NANO_MTP_C4_K")
@@ -242,7 +242,7 @@ impl Engine<'_> {
             1,
             256,
             &[
-                self.slot(2),
+                self.mtp_hidden_src(),
                 self.slot(25),
                 self.slot(19),
                 self.token(),
@@ -370,7 +370,7 @@ impl Engine<'_> {
             1,
             256,
             &[
-                self.slot(2),
+                self.mtp_hidden_src(),
                 self.slot(25),
                 self.slot(19),
                 self.token(),
@@ -440,7 +440,7 @@ impl Engine<'_> {
             1,
             256,
             &[
-                self.slot(2),
+                self.mtp_hidden_src(),
                 self.slot(25),
                 self.slot(19),
                 self.token(),
@@ -510,7 +510,7 @@ impl Engine<'_> {
             1,
             256,
             &[
-                self.slot(2),
+                self.mtp_hidden_src(),
                 self.slot(25),
                 self.slot(19),
                 self.token(),
@@ -560,7 +560,7 @@ impl Engine<'_> {
             1,
             256,
             &[
-                self.slot(2),
+                self.mtp_hidden_src(),
                 self.slot(25),
                 self.slot(19),
                 self.token(),
@@ -726,7 +726,7 @@ impl Engine<'_> {
             n,
             256,
             &[
-                self.slot(2),
+                self.mtp_hidden_src(),
                 self.slot(25),
                 self.slot(19),
                 self.token(),
@@ -770,7 +770,7 @@ impl Engine<'_> {
             "nano_lanes_save_hidden",
             n,
             256,
-            &[self.slot(2), self.slot(25), self.pos()],
+            &[self.mtp_hidden_src(), self.slot(25), self.pos()],
             &[],
         )
     }
@@ -816,7 +816,7 @@ impl Lane {
             suffix,
             suffix_cooldown: 0,
             hist_synced: 0,
-            df2_ema: 2.0,
+            df2_ema: 2.5,
             acc_ema: 1.60,
             tri_ema: 2.50,
             use_df2_greedy: false,
@@ -1071,10 +1071,34 @@ impl Session<'_> {
                     let base_s = if l.req.sample.is_none()
                         && std::env::var_os("NANO_DF2_TREE").is_none()
                     {
-                        std::env::var("NANO_DF2_GREEDY_S")
+                        if let Some(fixed) = std::env::var("NANO_DF2_GREEDY_S")
                             .ok()
                             .and_then(|v| v.parse::<usize>().ok())
-                            .unwrap_or(8)
+                        {
+                            fixed
+                        } else if df2.adapt_tree {
+                            let s_low = std::env::var("NANO_DF2_S_LOW")
+                                .ok()
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(5);
+                            let s_mid = std::env::var("NANO_DF2_S_MID")
+                                .ok()
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(8);
+                            let s_high = std::env::var("NANO_DF2_S_HIGH")
+                                .ok()
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(16);
+                            if l.df2_ema >= 4.2 {
+                                s_high
+                            } else if l.df2_ema >= 2.0 {
+                                s_mid
+                            } else {
+                                s_low
+                            }
+                        } else {
+                            8
+                        }
                     } else if df2.adapt_tree {
                         if l.df2_ema >= 2.5 {
                             8usize
@@ -1264,7 +1288,8 @@ impl Session<'_> {
             }
         } else if n <= 8 {
             let strict = self.engine.w.nv4.is_empty();
-            let bk = mtp_batch_k(n, strict)
+            let has_e3 = !self.engine.e3_fused.is_null();
+            let bk = mtp_batch_k(n, strict, has_e3)
                 .min(max_k)
                 .min((max_rows / n).saturating_sub(1))
                 .min(min_headroom);
@@ -1858,7 +1883,7 @@ impl Session<'_> {
                     )?;
                 }
             }
-            g.copy_d2d_async(e.slot(2), e.slot(25).offset(i * 6144), 6144, stream)?;
+            g.copy_d2d_async(e.mtp_hidden_src(), e.slot(25).offset(i * 6144), 6144, stream)?;
             l.push_token(token);
             l.ttft = start.elapsed().as_secs_f64();
             l.end = l.ttft;

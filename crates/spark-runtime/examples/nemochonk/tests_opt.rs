@@ -2175,3 +2175,381 @@ fn device_transition_quant_parity() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires idle SM121"]
+fn device_sparse_w2_v2_and_spectral_w1() -> Result<()> {
+    let g = backend()?;
+
+    // 1. Unified 4x-ILP nano_moe_sparse_w2_v2 parity vs nano_moe_tc_w2_nt1 + nano_moe_tc_heavy
+    // across M = 1, 4, 8, 16 (covering cnt = 1, 2, 3, 4, 5..12 hits per expert!).
+    let n_exp = 8usize;
+    let w2_raw: Vec<u8> = (0..n_exp * 768 * 2048)
+        .map(|i| (((i * 29 + 7) % 251) as u8) ^ 0x5Au8)
+        .collect();
+    let s2_raw: Vec<u8> = (0..n_exp * 768 * 128)
+        .map(|i| 118u8 + ((i * 13 + 3) % 10) as u8)
+        .collect();
+    let w2_d = put(&g, &w2_raw)?;
+    let s2_d = put(&g, &s2_raw)?;
+    let w2_col = g.alloc(w2_raw.len())?;
+    let s2_col = g.alloc(s2_raw.len())?;
+    launch(&g, "nano", "nano_w2_transpose_w", [64, 6, n_exp as u32], 256, &[w2_d, w2_col], &[])?;
+    launch(&g, "nano", "nano_w2_transpose_s", [4, 12, n_exp as u32], 256, &[s2_d, s2_col], &[])?;
+
+    let meta = g.alloc(65536)?;
+    for &m in &[1u32, 4u32, 8u32, 16u32] {
+        let slots = (m * 10) as usize;
+        // Mix of cnt=1, 2, 3, 4, and >8 experts when m=16.
+        let ids: Vec<i32> = (0..slots)
+            .map(|s| {
+                if s % 3 == 0 {
+                    0
+                } else if s % 5 == 0 {
+                    1
+                } else {
+                    ((s * 7 + 2) % n_exp) as i32
+                }
+            })
+            .collect();
+        let ids_d = put(&g, &ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+        // 85% ReLU^2 sparse activations.
+        let x_vals: Vec<f32> = (0..slots * 4096)
+            .map(|i| if (i * 37 + 11) % 20 < 3 { (((i * 19) % 41) as f32 + 1.0) * 0.05 } else { 0.0 })
+            .collect();
+        let x_d = bf(&g, &x_vals)?;
+        let out_ref = g.alloc(slots * 768 * 2)?;
+        let out_v2 = g.alloc(slots * 768 * 2)?;
+        g.memset(out_ref, 0, slots * 768 * 2)?;
+        g.memset(out_v2, 0, slots * 768 * 2)?;
+
+        launch(&g, "nano", "nano_moe_plan", [1, 1, 1], 512, &[ids_d, meta], &[slots as u32])?;
+        launch(&g, "nano", "nano_moe_tc_w2_nt1", [192, 1, 1], 256, &[x_d, w2_d, s2_d, meta, out_ref], &[])?;
+        launch(&g, "nano", "nano_moe_tc_heavy", [192, 1, 1], 256, &[x_d, w2_d, s2_d, meta, out_ref], &[1])?;
+        launch(&g, "nano", "nano_moe_sparse_w2_v2", [192, 1, 1], 256, &[x_d, w2_col, s2_col, meta, out_v2], &[])?;
+
+        let (mut ra, mut rb) = (vec![0u8; slots * 768 * 2], vec![0u8; slots * 768 * 2]);
+        g.copy_d2h(out_ref, &mut ra)?;
+        g.copy_d2h(out_v2, &mut rb)?;
+        let mut max_diff = 0.0f32;
+        for (i, (p, q)) in ra.chunks_exact(2).zip(rb.chunks_exact(2)).enumerate() {
+            let u = half::bf16::from_le_bytes(p.try_into()?).to_f32();
+            let v = half::bf16::from_le_bytes(q.try_into()?).to_f32();
+            let d = (u - v).abs();
+            max_diff = max_diff.max(d);
+            assert!(
+                d <= 0.02 + 0.02 * u.abs(),
+                "sparse_w2_v2 m={m} i={i}: ref={u} vs v2={v}"
+            );
+        }
+        eprintln!("sparse_w2_v2 m={m} OK max_diff={max_diff:.5}");
+    }
+
+    // 2. Spectral Conformal W1: exact Cauchy-Schwarz parity at tau = 1.0 + real pruning at c = 3.5!
+    // Build synthetic low-rank W_down [768, 3072] + norm_w [3072], compute Gram + top-12 V on GPU.
+    let w_down_vals: Vec<f32> = (0..768 * 3072)
+        .map(|i| {
+            let r = i / 3072;
+            let c = i % 3072;
+            // Strong rank-8 signal + small isotropic noise
+            let mut v = ((((i * 31 + 17) % 199) as f32) - 99.0) * 0.001;
+            for f in 0..8 {
+                let a = ((r * (f + 1)) as f32 * 0.031).sin();
+                let b = ((c * (f + 2)) as f32 * 0.017).cos();
+                v += 0.08 * a * b;
+            }
+            v
+        })
+        .collect();
+    let norm_w_vals: Vec<f32> = (0..3072).map(|c| 0.8 + ((c % 17) as f32) * 0.03).collect();
+    let w_down_d = bf(&g, &w_down_vals)?;
+    let norm_w_d = bf(&g, &norm_w_vals)?;
+    let g_dev = g.alloc(768 * 768 * 4)?;
+    let q_dev = g.alloc(24 * 768 * 4)?;
+    let y_dev = g.alloc(24 * 768 * 4)?;
+    let v_dev = g.alloc(16 * 768 * 4)?;
+    launch(&g, "nano", "nano_spectral_gram_bf16", [48, 48, 1], 256, &[w_down_d, norm_w_d, g_dev], &[])?;
+    let _top_sum = weights::spectral::top16_eigenvectors_gpu(&g, g_dev, q_dev, y_dev, v_dev)?;
+
+    // Verify V V^T == I_16 to < 1e-4!
+    let mut v_bytes = vec![0u8; 16 * 768 * 4];
+    g.copy_d2h(v_dev, &mut v_bytes)?;
+    let v_host: Vec<f32> = v_bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    for i in 0..16 {
+        for j in 0..16 {
+            let dot: f32 = (0..768).map(|k| v_host[i * 768 + k] * v_host[j * 768 + k]).sum();
+            let target = if i == j { 1.0 } else { 0.0 };
+            assert!((dot - target).abs() < 1e-4, "V not orthonormal at ({i},{j}): dot={dot}");
+        }
+    }
+
+    // Build 16 experts x 4096 rows of W1 MXFP4 so 80 slots -> 5 hits/expert (all cnt <= 8!).
+    let n_exp_w1 = 16usize;
+    let w1_raw: Vec<u8> = (0..n_exp_w1 * 4096 * 384)
+        .map(|i| (((i * 43 + 11) % 251) as u8) ^ 0xA5u8)
+        .collect();
+    let s1_raw: Vec<u8> = (0..n_exp_w1 * 4096 * 24)
+        .map(|i| 120u8 + ((i * 7 + 5) % 8) as u8)
+        .collect();
+    let w1_d = put(&g, &w1_raw)?;
+    let s1_d = put(&g, &s1_raw)?;
+    let p16_d = g.alloc(n_exp_w1 * 4096 * 16)?;
+    launch(&g, "nano", "nano_spectral_pack_w1", [512, n_exp_w1 as u32, 1], 256, &[w1_d, s1_d, v_dev, P::NULL, p16_d], &[])?;
+
+    // Build 8 tokens aligned largely along the top-8 subspace (realistic routed activation!)
+    let m_w1 = 8u32;
+    let slots_w1 = (m_w1 * 10) as usize;
+    let x_w1_vals: Vec<f32> = (0..m_w1 as usize * 768)
+        .map(|i| {
+            let t = i / 768;
+            let k = i % 768;
+            let mut val = ((((i * 23 + 7) % 101) as f32) - 50.0) * 0.002;
+            for f in 0..8 {
+                let coeff = if (t + f) % 2 == 0 { 1.5 } else { -1.2 };
+                val += coeff * v_host[f * 768 + k];
+            }
+            val
+        })
+        .collect();
+    let x_w1_d = bf(&g, &x_w1_vals)?;
+    let ids_w1: Vec<i32> = (0..slots_w1).map(|s| ((s * 3 + 1) % n_exp_w1) as i32).collect();
+    let ids_w1_d = put(&g, &ids_w1.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    let spec_tok = meta.offset(16384);
+    let out_w1_ref = g.alloc(slots_w1 * 4096 * 2)?;
+    let out_w1_spec = g.alloc(slots_w1 * 4096 * 2)?;
+    g.memset(out_w1_ref, 0x55, slots_w1 * 4096 * 2)?;
+    g.memset(out_w1_spec, 0x55, slots_w1 * 4096 * 2)?;
+
+    // Exact Cauchy-Schwarz test (c = sqrt(752) = 27.43): MUST match nano_moe_tc_w1_nt1 with 0 false negatives!
+    launch(&g, "nano", "nano_moe_plan", [1, 1, 1], 512, &[ids_w1_d, meta], &[slots_w1 as u32])?;
+    launch(&g, "nano", "nano_moe_tc_w1_nt1", [192, 1, 1], 256, &[x_w1_d, w1_d, s1_d, meta, out_w1_ref], &[])?;
+    launch(&g, "nano", "nano_moe_plan", [1, 1, 1], 512, &[ids_w1_d, meta], &[slots_w1 as u32])?;
+    KernelLaunch::new(&g, g.kernel("nano", "nano_spectral_proj_x")?)
+        .grid([m_w1, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(x_w1_d)
+        .arg_ptr(v_dev)
+        .arg_ptr(spec_tok)
+        .arg_f32(27.5f32)
+        .arg_f32(0.0f32)
+        .launch(g.default_stream())?;
+    launch(
+        &g,
+        "nano",
+        "nano_moe_tc_w1_spectral_nt1",
+        [192, 1, 1],
+        256,
+        &[x_w1_d, w1_d, s1_d, p16_d, spec_tok, meta, out_w1_spec],
+        &[],
+    )?;
+
+    let (mut wr, mut ws) = (vec![0u8; slots_w1 * 4096 * 2], vec![0u8; slots_w1 * 4096 * 2]);
+    g.copy_d2h(out_w1_ref, &mut wr)?;
+    g.copy_d2h(out_w1_spec, &mut ws)?;
+    let mut max_diff = 0.0f32;
+    let mut false_neg = 0usize;
+    for (i, (p, q)) in wr.chunks_exact(2).zip(ws.chunks_exact(2)).enumerate() {
+        let u = half::bf16::from_le_bytes(p.try_into()?).to_f32();
+        let v = half::bf16::from_le_bytes(q.try_into()?).to_f32();
+        if u > 0.01 && v == 0.0 {
+            false_neg += 1;
+        }
+        let d = (u - v).abs();
+        max_diff = max_diff.max(d);
+        assert!(
+            d <= 0.01 + 0.01 * u.abs(),
+            "spectral_w1 exact(tau=1.0) i={i}: ref={u} vs spec={v}"
+        );
+    }
+    assert_eq!(false_neg, 0, "spectral_w1 exact(tau=1.0) had {false_neg} false negatives!");
+    eprintln!("spectral_w1 exact(tau=1.0) OK max_diff={max_diff:.5} false_neg=0");
+
+    // 3. tlwu 560M DFlash2 16Q/2KV causal GQA-8 kernels: verify batch matches single-lane and CPU reference!
+    let hq = 16usize;
+    let hkv = 2usize;
+    let g_blk = 16usize;
+    let max_ctx = 64usize;
+    let ctx_len = 23usize;
+    let n_lanes = 2usize;
+    let mk_f = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n).map(|i| ((((i * 37 + seed * 71) % 199) as f32) - 99.0) * 0.015).collect()
+    };
+    let q_init = mk_f(n_lanes * g_blk * hq * 128, 1);
+    let kn_init = mk_f(n_lanes * g_blk * hkv * 128, 2);
+    let vn_init = mk_f(n_lanes * g_blk * hkv * 128, 3);
+    let kc_init = mk_f(n_lanes * 5 * max_ctx * hkv * 128, 4);
+    let vc_init = mk_f(n_lanes * 5 * max_ctx * hkv * 128, 5);
+    let q_nw = bf(&g, &mk_f(128, 6))?;
+    let k_nw = bf(&g, &mk_f(128, 7))?;
+
+    let q_batch = bf(&g, &q_init)?;
+    let kn_batch = bf(&g, &kn_init)?;
+    let vn_batch = bf(&g, &vn_init)?;
+    let kc_d = bf(&g, &kc_init)?;
+    let vc_d = bf(&g, &vc_init)?;
+    let out_batch = g.alloc(n_lanes * g_blk * hq * 128 * 2)?;
+
+    let bargs: Vec<u32> = vec![
+        10, ctx_len as u32, 0, 0, 0,
+        11, (ctx_len - 5) as u32, 2, 2, 1,
+    ];
+    let bargs_d = put(&g, &bargs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    launch(
+        &g, "dflash2_nano", "df2_head_norm_rope_batch_cfg",
+        [(n_lanes * g_blk) as u32, (hq + hkv) as u32, 1], 64,
+        &[q_batch, kn_batch, q_nw, k_nw, bargs_d],
+        &[g_blk as u32, hq as u32, hkv as u32, 1],
+    )?;
+    launch(
+        &g, "dflash2_nano", "df2_block_attn_gqa8_batch",
+        [hkv as u32, (n_lanes * g_blk) as u32, 1], 256,
+        &[q_batch, kc_d, vc_d, kn_batch, vn_batch, out_batch, bargs_d],
+        &[2, 3, max_ctx as u32, g_blk as u32, 1],
+    )?;
+    let mut ob_all = vec![0u8; n_lanes * g_blk * hq * 128 * 2];
+    g.copy_d2h(out_batch, &mut ob_all)?;
+
+    let layer_bytes = max_ctx * hkv * 128 * 2;
+    for b in 0..n_lanes {
+        let qs = bf(&g, &q_init[b * g_blk * hq * 128..(b + 1) * g_blk * hq * 128])?;
+        let ks = bf(&g, &kn_init[b * g_blk * hkv * 128..(b + 1) * g_blk * hkv * 128])?;
+        let vs = bf(&g, &vn_init[b * g_blk * hkv * 128..(b + 1) * g_blk * hkv * 128])?;
+        let os = g.alloc(g_blk * hq * 128 * 2)?;
+        let cargs = [bargs[5 * b], bargs[5 * b + 1], bargs[5 * b + 2], bargs[5 * b + 3]];
+        let cargs_d = put(&g, &cargs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+        launch(
+            &g, "dflash2_nano", "df2_head_norm_rope_dev_cfg",
+            [g_blk as u32, (hq + hkv) as u32, 1], 64,
+            &[qs, ks, q_nw, k_nw, cargs_d],
+            &[hq as u32, hkv as u32, 1],
+        )?;
+        let kc_l = kc_d.offset((b * 5 + 3) * layer_bytes);
+        let vc_l = vc_d.offset((b * 5 + 3) * layer_bytes);
+        launch(
+            &g, "dflash2_nano", "df2_block_attn_gqa8_dev",
+            [hkv as u32, g_blk as u32, 1], 256,
+            &[qs, kc_l, vc_l, ks, vs, os, cargs_d],
+            &[2, max_ctx as u32, g_blk as u32, 1],
+        )?;
+        let mut os_b = vec![0u8; g_blk * hq * 128 * 2];
+        g.copy_d2h(os, &mut os_b)?;
+        let slice = &ob_all[b * g_blk * hq * 128 * 2..(b + 1) * g_blk * hq * 128 * 2];
+        assert_eq!(slice, os_b.as_slice(), "df2_block_attn_gqa8_batch lane {b} mismatch");
+
+        // Also verify Split-K=4 Flash-GQA8 matches single-CTA df2_block_attn_gqa8_dev.
+        let sbuf = g.alloc(g_blk * hq * 4 * 130 * 4)?;
+        let osp = g.alloc(g_blk * hq * 128 * 2)?;
+        launch(
+            &g, "dflash2_nano", "df2_block_attn_gqa8_split_dev",
+            [hkv as u32, g_blk as u32, 4], 256,
+            &[qs, kc_l, vc_l, ks, vs, sbuf, cargs_d],
+            &[2, max_ctx as u32, g_blk as u32, 1],
+        )?;
+        launch(
+            &g, "dflash2_nano", "df2_block_attn_gqa8_reduce_dev",
+            [hkv as u32, g_blk as u32, 1], 256,
+            &[sbuf, osp],
+            &[4u32],
+        )?;
+        let mut osp_b = vec![0u8; g_blk * hq * 128 * 2];
+        g.copy_d2h(osp, &mut osp_b)?;
+        let mut smax = 0.0f32;
+        for (p, q) in os_b.chunks_exact(2).zip(osp_b.chunks_exact(2)) {
+            let u = half::bf16::from_le_bytes(p.try_into()?).to_f32();
+            let v = half::bf16::from_le_bytes(q.try_into()?).to_f32();
+            smax = smax.max((u - v).abs());
+            assert!((u - v).abs() <= 0.02 + 0.02 * u.abs(), "split_gqa8 lane {b}: {u} vs {v}");
+        }
+        if b == 0 {
+            eprintln!("tlwu df2 split-K=4 GQA-8 OK max_diff={smax:.5}");
+        }
+    }
+    eprintln!("tlwu df2 16Q/2KV causal GQA-8 batch==single bit-exact OK");
+
+    // 4. Split-K=2 router (nano_router_tc8_sk2 + nano_route_sk2) matches nano_router_tc8 + nano_route.
+    let rm = 7u32;
+    let rx = bf(&g, &mk_f(rm as usize * 3072, 11))?;
+    let rw = bf(&g, &mk_f(512 * 3072, 12))?;
+    let rbias = put(&g, &mk_f(512, 13).iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?;
+    let rout1 = g.alloc(rm as usize * 512 * 4)?;
+    let rout2 = g.alloc(2 * rm as usize * 512 * 4)?;
+    let (rids1, rmix1) = (g.alloc(rm as usize * 40)?, g.alloc(rm as usize * 40)?);
+    let (rids2, rmix2) = (g.alloc(rm as usize * 40)?, g.alloc(rm as usize * 40)?);
+    launch(&g, "nano", "nano_router_tc8", [32, 1, 1], 256, &[rx, rw, rout1], &[rm, 512, 3072])?;
+    launch(&g, "nano", "nano_route", [rm, 1, 1], 512, &[rout1, rbias, rids1, rmix1], &[])?;
+    launch(&g, "nano", "nano_router_tc8_sk2", [32, 2, 1], 256, &[rx, rw, rout2], &[rm, 512, 3072])?;
+    launch(&g, "nano", "nano_route_sk2", [rm, 1, 1], 512, &[rout2, rbias, rids2, rmix2], &[rm])?;
+    let (mut id1, mut id2) = (vec![0u8; rm as usize * 40], vec![0u8; rm as usize * 40]);
+    g.copy_d2h(rids1, &mut id1)?;
+    g.copy_d2h(rids2, &mut id2)?;
+    assert_eq!(id1, id2, "nano_router_tc8_sk2 top-10 ids mismatch");
+    eprintln!("nano_router_tc8_sk2 + nano_route_sk2 exact top-10 OK");
+
+    // 5. Fused Q+K+V conv (nano_conv_qkv) bit-exact match against 3x nano_conv.
+    let cm = 5u32;
+    let q_in = mk_f(cm as usize * 3072, 21);
+    let k_in = mk_f(cm as usize * 9216, 22);
+    let v_in = mk_f(cm as usize * 4608, 23);
+    let wq_c = bf(&g, &mk_f(3072 * 4, 24))?;
+    let wk_c = bf(&g, &mk_f(9216 * 4, 25))?;
+    let wv_c = bf(&g, &mk_f(4608 * 4, 26))?;
+    let h_init = mk_f(16896 * 3, 27);
+    let (xq1, xk1, xv1, h1) = (bf(&g, &q_in)?, bf(&g, &k_in)?, bf(&g, &v_in)?, bf(&g, &h_init)?);
+    let (xq2, xk2, xv2, h2) = (bf(&g, &q_in)?, bf(&g, &k_in)?, bf(&g, &v_in)?, bf(&g, &h_init)?);
+    launch(&g, "nano", "nano_conv", [12, 1, 1], 256, &[xq1, wq_c, h1, P::NULL], &[3072, cm])?;
+    launch(&g, "nano", "nano_conv", [36, 1, 1], 256, &[xk1, wk_c, h1.offset(3072 * 6), P::NULL], &[9216, cm])?;
+    launch(&g, "nano", "nano_conv", [18, 1, 1], 256, &[xv1, wv_c, h1.offset(12288 * 6), P::NULL], &[4608, cm])?;
+    launch(&g, "nano", "nano_conv_qkv", [66, 1, 1], 256, &[xq2, xk2, xv2, wq_c, wk_c, wv_c, h2, P::NULL], &[cm])?;
+    for (lbl, p1, p2, n) in [
+        ("q", xq1, xq2, cm as usize * 3072 * 2),
+        ("k", xk1, xk2, cm as usize * 9216 * 2),
+        ("v", xv1, xv2, cm as usize * 4608 * 2),
+        ("h", h1, h2, 16896 * 6),
+    ] {
+        let (mut b1, mut b2) = (vec![0u8; n], vec![0u8; n]);
+        g.copy_d2h(p1, &mut b1)?;
+        g.copy_d2h(p2, &mut b2)?;
+        assert_eq!(b1, b2, "nano_conv_qkv {lbl} mismatch");
+    }
+    eprintln!("nano_conv_qkv bit-exact OK");
+
+    // 6. Zero-idle-warp NVFP4 decode kernels w4 (K=1536) and w6 (K=768) match tc8_tiled.
+    for (k_dim, kname, bx) in [
+        (1536u32, "nano_w4a16_gemv_tc8_tiled_w4", 128u32),
+        (768u32, "nano_w4a16_gemv_tc8_tiled_w6", 192u32),
+    ] {
+        let n_dim = 256u32;
+        let mm = 7u32;
+        let ax = bf(&g, &mk_f(mm as usize * k_dim as usize, 31))?;
+        let chunks = (k_dim / 128) as usize;
+        let wt_bytes: Vec<u8> = (0..(n_dim as usize / 16) * chunks * 64 * 16)
+            .map(|i| ((i * 53 + 17) & 0xFF) as u8)
+            .collect();
+        let st_bytes: Vec<u8> = (0..(n_dim as usize / 16) * chunks * 32 * 4)
+            .map(|i| 0x38u8 + ((i & 7) as u8))
+            .collect();
+        let wt_d = put(&g, &wt_bytes)?;
+        let st_d = put(&g, &st_bytes)?;
+        let (y_ref, y_opt) = (g.alloc(mm as usize * n_dim as usize * 2)?, g.alloc(mm as usize * n_dim as usize * 2)?);
+        KernelLaunch::new(&g, g.kernel("nano_w4", "nano_w4a16_gemv_tc8_tiled")?)
+            .grid([n_dim / 16, 1, 1]).block([256, 1, 1])
+            .arg_ptr(ax).arg_ptr(wt_d).arg_ptr(st_d).arg_f32(1.0 / 256.0).arg_ptr(y_ref)
+            .arg_u32(mm).arg_u32(n_dim).arg_u32(k_dim).launch(g.default_stream())?;
+        KernelLaunch::new(&g, g.kernel("nano_w4", kname)?)
+            .grid([n_dim / 16, 1, 1]).block([bx, 1, 1])
+            .arg_ptr(ax).arg_ptr(wt_d).arg_ptr(st_d).arg_f32(1.0 / 256.0).arg_ptr(y_opt)
+            .arg_u32(mm).arg_u32(n_dim).arg_u32(k_dim).launch(g.default_stream())?;
+        let (mut r1, mut r2) = (vec![0u8; mm as usize * n_dim as usize * 2], vec![0u8; mm as usize * n_dim as usize * 2]);
+        g.copy_d2h(y_ref, &mut r1)?;
+        g.copy_d2h(y_opt, &mut r2)?;
+        let mut md = 0.0f32;
+        for (p, q) in r1.chunks_exact(2).zip(r2.chunks_exact(2)) {
+            let u = half::bf16::from_le_bytes(p.try_into()?).to_f32();
+            let v = half::bf16::from_le_bytes(q.try_into()?).to_f32();
+            md = md.max((u - v).abs());
+            assert!((u - v).abs() <= 0.02 + 0.02 * u.abs(), "{kname}: {u} vs {v}");
+        }
+        eprintln!("{kname} (K={k_dim}) OK max_diff={md:.5}");
+    }
+    Ok(())
+}

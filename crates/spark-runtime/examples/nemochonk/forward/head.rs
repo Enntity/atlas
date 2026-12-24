@@ -277,7 +277,7 @@ impl Engine<'_> {
             }
             self.op(
                 "nano_refine",
-                512,
+                64,
                 rows,
                 1,
                 256,
@@ -462,7 +462,7 @@ impl Engine<'_> {
         profile::mark("cert_refine")?;
         self.op(
             "nano_refine",
-            512,
+            64,
             rows,
             1,
             256,

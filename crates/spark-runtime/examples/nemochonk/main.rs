@@ -312,8 +312,10 @@ impl Session<'_> {
             }
             let head = pos + m >= n;
             self.engine.skip_last_ffn = !head && m > 64;
+            self.engine.skip_e3_fuse = true;
             let step_res = self.step(pos, m as u32, head.then_some(r.screen), r.serial);
             self.engine.skip_last_ffn = false;
+            self.engine.skip_e3_fuse = false;
             step_res?;
             pos += m;
             if !head {

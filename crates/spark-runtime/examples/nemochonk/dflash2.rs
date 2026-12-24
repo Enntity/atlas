@@ -92,6 +92,7 @@ pub struct DFlash2 {
     pub k_noise: P,        // [16, 1024] BF16
     pub v_noise: P,        // [16, 1024] BF16
     pub attn_out: P,       // [16, 3072] BF16
+    pub attn_split_buf: P, // [16, 16, 4, 130] FP32 (532 KiB for Split-K=4 GQA8)
     pub o_out: P,          // [16, 3072] BF16
     pub mlp_gate: P,       // [16, 12288] BF16
     pub mlp_up: P,         // [16, 12288] BF16
@@ -123,6 +124,14 @@ pub struct DFlash2 {
     pub sel_scratch_bytes: usize,
 
     pub tap_mode: u32,
+    pub tap_blocks: [usize; 5],
+    pub hq: u32,
+    pub hkv: u32,
+    pub mlp_inter: u32,
+    pub conv_taps: u32,
+    pub is_causal: bool,
+    pub max_ctx: usize,
+    pub swa_window: usize,
     pub draft_vocab: u32,
     pub df2_k: usize,
     pub tree_rows: usize,
@@ -266,10 +275,80 @@ impl DFlash2 {
         max_lanes: usize,
     ) -> Result<Self> {
         let use_bf16 = std::env::var("NANO_DF2_BF16").as_deref() == Ok("1");
+        let cfg: Option<serde_json::Value> = File::open(dir.join("config.json"))
+            .ok()
+            .and_then(|f| serde_json::from_reader(f).ok());
+        let hq = cfg
+            .as_ref()
+            .and_then(|c| c["num_attention_heads"].as_u64())
+            .unwrap_or(24) as u32;
+        let hkv = cfg
+            .as_ref()
+            .and_then(|c| c["num_key_value_heads"].as_u64())
+            .unwrap_or(8) as u32;
+        let mlp_inter = cfg
+            .as_ref()
+            .and_then(|c| c["intermediate_size"].as_u64())
+            .unwrap_or(12288) as u32;
+        let is_causal = cfg
+            .as_ref()
+            .and_then(|c| c["is_causal"].as_bool())
+            .unwrap_or(false);
+        let swa_window = cfg
+            .as_ref()
+            .and_then(|c| c["sliding_window"].as_u64())
+            .unwrap_or(4096) as usize;
+        let max_window_layers = cfg
+            .as_ref()
+            .and_then(|c| c["max_window_layers"].as_u64())
+            .unwrap_or(4) as usize;
+        let conv_taps = cfg
+            .as_ref()
+            .and_then(|c| c["dflash_config"]["conv_kernel_size"].as_u64())
+            .unwrap_or(DF2_CONV_TAPS as u64) as u32;
+        let cfg_tap_mode = cfg
+            .as_ref()
+            .and_then(|c| c["dflash_config"]["tap_mode"].as_str())
+            .unwrap_or("");
+        let default_tap_mode: u32 = if cfg_tap_mode == "readout" { 5 } else { 7 };
+        let tap_blocks: [usize; 5] = cfg
+            .as_ref()
+            .and_then(|c| c["dflash_config"]["target_layer_ids"].as_array())
+            .and_then(|arr| {
+                if arr.len() != 5 {
+                    return None;
+                }
+                let ids: Vec<usize> = arr.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect();
+                if ids == [5, 21, 39, 57, 72] {
+                    Some([2, 11, 21, 31, 39])
+                } else if ids.len() == 5 && ids.iter().all(|&x| x < 40) {
+                    Some([ids[0], ids[1], ids[2], ids[3], ids[4]])
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(DF2_TAPS);
+        let no_rope_layers: Vec<usize> = cfg
+            .as_ref()
+            .and_then(|c| c["no_rope_layers"].as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
+            .unwrap_or_else(|| if max_window_layers >= DF2_LAYERS { vec![] } else { vec![4] });
+        let max_ctx = if max_window_layers >= DF2_LAYERS {
+            swa_window
+        } else {
+            DF2_MAX_CTX
+        };
+        ensure!(
+            (hq == 24 && hkv == 8 && !is_causal) || hq == hkv * 8,
+            "unsupported DFlash2 GQA geometry hq={hq} hkv={hkv} is_causal={is_causal}"
+        );
+        let q_dim = (hq as usize) * 128;
+        let kv_dim = (hkv as usize) * 128;
+        let conv_proj_dim = 2 * (conv_taps as usize) * (DF2_CONV_NGROUPS as usize);
         let tap_mode: u32 = std::env::var("NANO_DF2_TAP_MODE")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(7);
+            .unwrap_or(default_tap_mode);
         let draft_vocab: u32 = std::env::var("NANO_DF2_VOCAB")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -289,7 +368,7 @@ impl DFlash2 {
             .and_then(|v| v.parse::<f64>().ok());
         let tree_tau: f64 = tree_tau_env.unwrap_or(1.3);
         let tree_tau_sample: f64 = tree_tau_env.unwrap_or(1.55);
-        let adapt_tree = std::env::var("NANO_DF2_ADAPT").as_deref() == Ok("1");
+        let adapt_tree = std::env::var("NANO_DF2_ADAPT").as_deref() != Ok("0");
         let batch_blk: usize = std::env::var("NANO_DF2_BATCH_BLK")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -339,19 +418,19 @@ impl DFlash2 {
                 post_attention_layernorm: upload_bf16(&format!("{pfx}.post_attention_layernorm.weight"), &[3072])?,
                 q_norm: upload_bf16(&format!("{pfx}.self_attn.q_norm.weight"), &[128])?,
                 k_norm: upload_bf16(&format!("{pfx}.self_attn.k_norm.weight"), &[128])?,
-                attn_conv_base: upload_bf16(&format!("{pfx}.attention_conv.base_kernel"), &[2, 4, 3072])?,
-                mlp_conv_base: upload_bf16(&format!("{pfx}.mlp_conv.base_kernel"), &[2, 4, 3072])?,
-                attn_conv_proj: load_lin(&format!("{pfx}.attention_conv.kernel_projection.weight"), 1536, 3072)?,
-                mlp_conv_proj: load_lin(&format!("{pfx}.mlp_conv.kernel_projection.weight"), 1536, 3072)?,
-                q_proj: load_lin(&format!("{pfx}.self_attn.q_proj.weight"), 3072, 3072)?,
-                k_proj: load_lin(&format!("{pfx}.self_attn.k_proj.weight"), 1024, 3072)?,
-                v_proj: load_lin(&format!("{pfx}.self_attn.v_proj.weight"), 1024, 3072)?,
-                o_proj: load_lin(&format!("{pfx}.self_attn.o_proj.weight"), 3072, 3072)?,
-                gate_proj: load_lin(&format!("{pfx}.mlp.gate_proj.weight"), 12288, 3072)?,
-                up_proj: load_lin(&format!("{pfx}.mlp.up_proj.weight"), 12288, 3072)?,
-                down_proj: load_lin(&format!("{pfx}.mlp.down_proj.weight"), 3072, 12288)?,
-                apply_rope: l != 4,
-                sliding_window: if l < 4 { 4096 } else { DF2_MAX_CTX },
+                attn_conv_base: upload_bf16(&format!("{pfx}.attention_conv.base_kernel"), &[2, conv_taps as usize, 3072])?,
+                mlp_conv_base: upload_bf16(&format!("{pfx}.mlp_conv.base_kernel"), &[2, conv_taps as usize, 3072])?,
+                attn_conv_proj: load_lin(&format!("{pfx}.attention_conv.kernel_projection.weight"), conv_proj_dim, 3072)?,
+                mlp_conv_proj: load_lin(&format!("{pfx}.mlp_conv.kernel_projection.weight"), conv_proj_dim, 3072)?,
+                q_proj: load_lin(&format!("{pfx}.self_attn.q_proj.weight"), q_dim, 3072)?,
+                k_proj: load_lin(&format!("{pfx}.self_attn.k_proj.weight"), kv_dim, 3072)?,
+                v_proj: load_lin(&format!("{pfx}.self_attn.v_proj.weight"), kv_dim, 3072)?,
+                o_proj: load_lin(&format!("{pfx}.self_attn.o_proj.weight"), 3072, q_dim)?,
+                gate_proj: load_lin(&format!("{pfx}.mlp.gate_proj.weight"), mlp_inter as usize, 3072)?,
+                up_proj: load_lin(&format!("{pfx}.mlp.up_proj.weight"), mlp_inter as usize, 3072)?,
+                down_proj: load_lin(&format!("{pfx}.mlp.down_proj.weight"), 3072, mlp_inter as usize)?,
+                apply_rope: !no_rope_layers.contains(&l),
+                sliding_window: if l < max_window_layers { swa_window } else { max_ctx },
             });
         }
 
@@ -370,7 +449,7 @@ impl DFlash2 {
         let sel_pred_host = to_bf16_vec(pred_raw);
         let sel_succ_host = to_bf16_vec(succ_raw);
 
-        let kv_per_lane = DF2_LAYERS * DF2_MAX_CTX * 1024 * 2;
+        let kv_per_lane = DF2_LAYERS * max_ctx * kv_dim * 2;
         let k_cache = gpu.alloc(max_lanes * kv_per_lane)?;
         let v_cache = gpu.alloc(max_lanes * kv_per_lane)?;
 
@@ -435,20 +514,21 @@ impl DFlash2 {
             max_lanes,
             tap_buf: gpu.alloc(DF2_TAP_CAP * 5 * 3072 * 2)?,
             fc_out: gpu.alloc(512 * 3072 * 2)?,
-            ctx_k: gpu.alloc(512 * 1024 * 2)?,
-            ctx_v: gpu.alloc(512 * 1024 * 2)?,
+            ctx_k: gpu.alloc(512 * kv_dim * 2)?,
+            ctx_v: gpu.alloc(512 * kv_dim * 2)?,
             block_x: gpu.alloc(batch_rows * 3072 * 2)?,
             block_norm: gpu.alloc(batch_rows * 3072 * 2)?,
-            conv_delta: gpu.alloc(batch_rows * 1536 * 2)?,
+            conv_delta: gpu.alloc(batch_rows * conv_proj_dim * 2)?,
             conv_out: gpu.alloc(batch_rows * 3072 * 2)?,
-            q_buf: gpu.alloc(batch_rows * 3072 * 2)?,
-            k_noise: gpu.alloc(batch_rows * 1024 * 2)?,
-            v_noise: gpu.alloc(batch_rows * 1024 * 2)?,
-            attn_out: gpu.alloc(batch_rows * 3072 * 2)?,
+            q_buf: gpu.alloc(batch_rows * q_dim * 2)?,
+            k_noise: gpu.alloc(batch_rows * kv_dim * 2)?,
+            v_noise: gpu.alloc(batch_rows * kv_dim * 2)?,
+            attn_out: gpu.alloc(batch_rows * q_dim * 2)?,
+            attn_split_buf: gpu.alloc(DF2_BLOCK * (hq as usize) * 4 * 130 * 4)?,
             o_out: gpu.alloc(batch_rows * 3072 * 2)?,
-            mlp_gate: gpu.alloc(batch_rows * 12288 * 2)?,
-            mlp_up: gpu.alloc(batch_rows * 12288 * 2)?,
-            mlp_mid: gpu.alloc(batch_rows * 12288 * 2)?,
+            mlp_gate: gpu.alloc(batch_rows * mlp_inter as usize * 2)?,
+            mlp_up: gpu.alloc(batch_rows * mlp_inter as usize * 2)?,
+            mlp_mid: gpu.alloc(batch_rows * mlp_inter as usize * 2)?,
             mlp_out: gpu.alloc(batch_rows * 3072 * 2)?,
             logits_bf16: gpu.alloc(32 * VOCAB as usize * 2)?,
             proj_hidden,
@@ -473,6 +553,14 @@ impl DFlash2 {
             batch_fwd_graphs: std::cell::RefCell::new(HashMap::new()),
             sel_scratch_bytes,
             tap_mode,
+            tap_blocks,
+            hq,
+            hkv,
+            mlp_inter,
+            conv_taps,
+            is_causal,
+            max_ctx,
+            swa_window,
             draft_vocab,
             df2_k,
             tree_rows,
@@ -487,7 +575,7 @@ impl DFlash2 {
     }
 
     fn kv_layer_ptr(&self, base: P, lane: usize, layer: usize) -> P {
-        let per_layer = DF2_MAX_CTX * 1024 * 2;
+        let per_layer = self.max_ctx * (self.hkv as usize * 128) * 2;
         base.offset((lane * DF2_LAYERS + layer) * per_layer)
     }
 
@@ -658,8 +746,8 @@ impl DFlash2 {
             return;
         }
         if in_device
-            && pos <= DF2_MAX_CTX
-            && self.lane_ctx_len[lane] <= DF2_MAX_CTX
+            && pos <= self.max_ctx
+            && self.lane_ctx_len[lane] <= self.max_ctx
             && self.lane_ctx_len[lane] >= pos
             && self.lane_ctx_start[lane] <= pos
         {
@@ -718,10 +806,10 @@ impl DFlash2 {
                     gpu,
                     DF2_MOD,
                     "df2_cache_ctx_kv",
-                    [chunk as u32, 8, 1],
+                    [chunk as u32, self.hkv, 1],
                     64,
                     &[self.ctx_k, self.ctx_v, layer.k_norm, kc, vc],
-                    &[pos_base, DF2_MAX_CTX as u32, u32::from(layer.apply_rope)],
+                    &[pos_base, self.max_ctx as u32, u32::from(layer.apply_rope)],
                 )?;
             }
             self.lane_ctx_len[lane] += chunk;
@@ -801,7 +889,7 @@ impl DFlash2 {
                     gpu,
                     DF2_MOD,
                     "df2_cache_ctx_kv_batch",
-                    [chunk as u32, 8, 1],
+                    [chunk as u32, self.hkv, 1],
                     64,
                     &[
                         self.ctx_k,
@@ -811,7 +899,7 @@ impl DFlash2 {
                         self.v_cache,
                         self.ingest_map_dev.offset(256),
                     ],
-                    &[l as u32, DF2_MAX_CTX as u32, u32::from(layer.apply_rope)],
+                    &[l as u32, self.max_ctx as u32, u32::from(layer.apply_rope)],
                 )?;
             }
             done += chunk;
@@ -836,7 +924,7 @@ impl DFlash2 {
     ) -> Result<()> {
         let n = lanes.len();
         let gh = (k_draft + 1) as u32;
-        let g_blk = self.batch_blk as u32;
+        let g_blk = if self.is_causal { gh } else { self.batch_blk as u32 };
         ensure!(
             (2..=DF2_BATCH_MAX).contains(&n)
                 && (1..=7).contains(&k_draft)
@@ -851,8 +939,8 @@ impl DFlash2 {
             for v in [
                 anchor,
                 ctx_len as u32,
-                ctx_len.saturating_sub(4096).max(ctx_min) as u32,
-                ctx_len.saturating_sub(DF2_MAX_CTX).max(ctx_min) as u32,
+                ctx_len.saturating_sub(self.swa_window).max(ctx_min) as u32,
+                ctx_len.saturating_sub(self.max_ctx).max(ctx_min) as u32,
                 slot as u32,
             ] {
                 args_bytes.extend_from_slice(&v.to_le_bytes());
@@ -892,8 +980,8 @@ impl DFlash2 {
         let m = n as u32 * g_blk;
         let head_m = n as u32 * gh;
         let conv_blocks = (g_blk * 3072).div_ceil(256);
-        let out_delta_off = (DF2_CONV_TAPS * DF2_CONV_NGROUPS * 2) as usize;
-        let out_base_off = (DF2_CONV_TAPS * 3072 * 2) as usize;
+        let out_delta_off = (self.conv_taps * DF2_CONV_NGROUPS * 2) as usize;
+        let out_base_off = (self.conv_taps * 3072 * 2) as usize;
         let scan = if use_sl {
             self.shortlist_n
         } else {
@@ -929,7 +1017,7 @@ impl DFlash2 {
                     [conv_blocks, n as u32, 1],
                     256,
                     &[self.conv_out, self.block_norm, self.conv_delta, layer.attn_conv_base],
-                    &[g_blk, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, DF2_CONV_TAPS],
+                    &[g_blk, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, self.conv_taps],
                 )?;
                 self.linear_parts3(
                     gpu,
@@ -938,39 +1026,74 @@ impl DFlash2 {
                     [self.q_buf, self.k_noise, self.v_noise],
                     m,
                 )?;
-                launch(
-                    gpu,
-                    DF2_MOD,
-                    "df2_head_norm_rope_batch",
-                    [m, 32, 1],
-                    64,
-                    &[
-                        self.q_buf,
-                        self.k_noise,
-                        layer.q_norm,
-                        layer.k_norm,
-                        self.batch_args_dev,
-                    ],
-                    &[g_blk, u32::from(layer.apply_rope)],
-                )?;
-                let start_slot = if layer.sliding_window == 4096 { 2u32 } else { 3u32 };
-                launch(
-                    gpu,
-                    DF2_MOD,
-                    "df2_block_attn_batch",
-                    [8, m / 4, 1],
-                    384,
-                    &[
-                        self.q_buf,
-                        self.k_cache,
-                        self.v_cache,
-                        self.k_noise,
-                        self.v_noise,
-                        self.attn_out,
-                        self.batch_args_dev,
-                    ],
-                    &[start_slot, l as u32, DF2_MAX_CTX as u32, g_blk],
-                )?;
+                let start_slot = if layer.sliding_window == self.swa_window { 2u32 } else { 3u32 };
+                if self.hq == 24 && self.hkv == 8 && !self.is_causal {
+                    launch(
+                        gpu,
+                        DF2_MOD,
+                        "df2_head_norm_rope_batch",
+                        [m, 32, 1],
+                        64,
+                        &[
+                            self.q_buf,
+                            self.k_noise,
+                            layer.q_norm,
+                            layer.k_norm,
+                            self.batch_args_dev,
+                        ],
+                        &[g_blk, u32::from(layer.apply_rope)],
+                    )?;
+                    launch(
+                        gpu,
+                        DF2_MOD,
+                        "df2_block_attn_batch",
+                        [8, m / 4, 1],
+                        384,
+                        &[
+                            self.q_buf,
+                            self.k_cache,
+                            self.v_cache,
+                            self.k_noise,
+                            self.v_noise,
+                            self.attn_out,
+                            self.batch_args_dev,
+                        ],
+                        &[start_slot, l as u32, self.max_ctx as u32, g_blk],
+                    )?;
+                } else {
+                    launch(
+                        gpu,
+                        DF2_MOD,
+                        "df2_head_norm_rope_batch_cfg",
+                        [m, self.hq + self.hkv, 1],
+                        64,
+                        &[
+                            self.q_buf,
+                            self.k_noise,
+                            layer.q_norm,
+                            layer.k_norm,
+                            self.batch_args_dev,
+                        ],
+                        &[g_blk, self.hq, self.hkv, u32::from(layer.apply_rope)],
+                    )?;
+                    launch(
+                        gpu,
+                        DF2_MOD,
+                        "df2_block_attn_gqa8_batch",
+                        [self.hkv, m, 1],
+                        256,
+                        &[
+                            self.q_buf,
+                            self.k_cache,
+                            self.v_cache,
+                            self.k_noise,
+                            self.v_noise,
+                            self.attn_out,
+                            self.batch_args_dev,
+                        ],
+                        &[start_slot, l as u32, self.max_ctx as u32, g_blk, u32::from(self.is_causal)],
+                    )?;
+                }
                 self.linear(gpu, &layer.o_proj, self.attn_out, self.o_out, m)?;
                 launch(
                     gpu,
@@ -984,7 +1107,7 @@ impl DFlash2 {
                         self.conv_delta.offset(out_delta_off),
                         layer.attn_conv_base.offset(out_base_off),
                     ],
-                    &[g_blk, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, DF2_CONV_TAPS],
+                    &[g_blk, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, self.conv_taps],
                 )?;
                 launch(
                     gpu,
@@ -1013,7 +1136,7 @@ impl DFlash2 {
                     [conv_blocks, n as u32, 1],
                     256,
                     &[self.conv_out, self.block_norm, self.conv_delta, layer.mlp_conv_base],
-                    &[g_blk, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, DF2_CONV_TAPS],
+                    &[g_blk, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, self.conv_taps],
                 )?;
                 self.linear_parts2(
                     gpu,
@@ -1026,10 +1149,10 @@ impl DFlash2 {
                     gpu,
                     DF2_MOD,
                     "df2_silu_mul",
-                    [(m * 12288).div_ceil(256), 1, 1],
+                    [(m * self.mlp_inter).div_ceil(256), 1, 1],
                     256,
                     &[self.mlp_gate, self.mlp_up, self.mlp_mid],
-                    &[m * 12288],
+                    &[m * self.mlp_inter],
                 )?;
                 self.linear(gpu, &layer.down_proj, self.mlp_mid, self.mlp_out, m)?;
                 launch(
@@ -1044,7 +1167,7 @@ impl DFlash2 {
                         self.conv_delta.offset(out_delta_off),
                         layer.mlp_conv_base.offset(out_base_off),
                     ],
-                    &[g_blk, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, DF2_CONV_TAPS],
+                    &[g_blk, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, self.conv_taps],
                 )?;
                 launch(
                     gpu,
@@ -1228,16 +1351,16 @@ impl DFlash2 {
         anchor_tok: u32,
         head_rows: u32,
     ) -> Result<()> {
-        let g = DF2_BLOCK as u32;
-        let gh = if head_rows <= 8 { 8u32 } else { g };
+        let gh = if head_rows <= 8 { 8u32 } else { DF2_BLOCK as u32 };
+        let g = if self.is_causal { gh } else { DF2_BLOCK as u32 };
         let gslot = usize::from(gh > 8);
         let ctx_len = self.lane_ctx_len[lane];
         let ctx_min = self.lane_ctx_start[lane];
         let args = [
             anchor_tok,
             ctx_len as u32,
-            ctx_len.saturating_sub(4096).max(ctx_min) as u32,
-            ctx_len.saturating_sub(DF2_MAX_CTX).max(ctx_min) as u32,
+            ctx_len.saturating_sub(self.swa_window).max(ctx_min) as u32,
+            ctx_len.saturating_sub(self.max_ctx).max(ctx_min) as u32,
         ];
         let mut args_bytes = [0u8; 16];
         for (i, v) in args.iter().enumerate() {
@@ -1271,10 +1394,10 @@ impl DFlash2 {
                 &[DF2_MASK_ID],
             )?;
 
-            // 2. Five DFlash2 layers with dynamic 4-tap convs + fused QKV/GateUp + fused norm/RoPE + GQA
+            // 2. Five DFlash2 layers with dynamic convs + fused QKV/GateUp + fused norm/RoPE + GQA
             let conv_blocks = (g * 3072).div_ceil(256);
-            let out_delta_off = (DF2_CONV_TAPS * DF2_CONV_NGROUPS * 2) as usize;
-            let out_base_off = (DF2_CONV_TAPS * 3072 * 2) as usize;
+            let out_delta_off = (self.conv_taps * DF2_CONV_NGROUPS * 2) as usize;
+            let out_base_off = (self.conv_taps * 3072 * 2) as usize;
 
             for (l, layer) in self.layers.iter().enumerate() {
                 launch(
@@ -1294,7 +1417,7 @@ impl DFlash2 {
                     [conv_blocks, 1, 1],
                     256,
                     &[self.conv_out, self.block_norm, self.conv_delta, layer.attn_conv_base],
-                    &[g, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, DF2_CONV_TAPS],
+                    &[g, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, self.conv_taps],
                 )?;
                 self.linear_parts3(
                     gpu,
@@ -1303,41 +1426,85 @@ impl DFlash2 {
                     [self.q_buf, self.k_noise, self.v_noise],
                     g,
                 )?;
-                launch(
-                    gpu,
-                    DF2_MOD,
-                    "df2_head_norm_rope_dev",
-                    [g, 32, 1],
-                    64,
-                    &[
-                        self.q_buf,
-                        self.k_noise,
-                        layer.q_norm,
-                        layer.k_norm,
-                        self.ctx_args_dev,
-                    ],
-                    &[u32::from(layer.apply_rope)],
-                )?;
-                let start_slot = if layer.sliding_window == 4096 { 2u32 } else { 3u32 };
+                let start_slot = if layer.sliding_window == self.swa_window { 2u32 } else { 3u32 };
                 let kc = self.kv_layer_ptr(self.k_cache, lane, l);
                 let vc = self.kv_layer_ptr(self.v_cache, lane, l);
-                launch(
-                    gpu,
-                    DF2_MOD,
-                    "df2_block_attn_dev",
-                    [8, g / 4, 1],
-                    384,
-                    &[
-                        self.q_buf,
-                        kc,
-                        vc,
-                        self.k_noise,
-                        self.v_noise,
-                        self.attn_out,
-                        self.ctx_args_dev,
-                    ],
-                    &[start_slot, DF2_MAX_CTX as u32, g],
-                )?;
+                if self.hq == 24 && self.hkv == 8 && !self.is_causal {
+                    launch(
+                        gpu,
+                        DF2_MOD,
+                        "df2_head_norm_rope_dev",
+                        [g, 32, 1],
+                        64,
+                        &[
+                            self.q_buf,
+                            self.k_noise,
+                            layer.q_norm,
+                            layer.k_norm,
+                            self.ctx_args_dev,
+                        ],
+                        &[u32::from(layer.apply_rope)],
+                    )?;
+                    launch(
+                        gpu,
+                        DF2_MOD,
+                        "df2_block_attn_dev",
+                        [8, g / 4, 1],
+                        384,
+                        &[
+                            self.q_buf,
+                            kc,
+                            vc,
+                            self.k_noise,
+                            self.v_noise,
+                            self.attn_out,
+                            self.ctx_args_dev,
+                        ],
+                        &[start_slot, self.max_ctx as u32, g],
+                    )?;
+                } else {
+                    launch(
+                        gpu,
+                        DF2_MOD,
+                        "df2_head_norm_rope_dev_cfg",
+                        [g, self.hq + self.hkv, 1],
+                        64,
+                        &[
+                            self.q_buf,
+                            self.k_noise,
+                            layer.q_norm,
+                            layer.k_norm,
+                            self.ctx_args_dev,
+                        ],
+                        &[self.hq, self.hkv, u32::from(layer.apply_rope)],
+                    )?;
+                    launch(
+                        gpu,
+                        DF2_MOD,
+                        "df2_block_attn_gqa8_split_dev",
+                        [self.hkv, g, 4],
+                        256,
+                        &[
+                            self.q_buf,
+                            kc,
+                            vc,
+                            self.k_noise,
+                            self.v_noise,
+                            self.attn_split_buf,
+                            self.ctx_args_dev,
+                        ],
+                        &[start_slot, self.max_ctx as u32, g, u32::from(self.is_causal)],
+                    )?;
+                    launch(
+                        gpu,
+                        DF2_MOD,
+                        "df2_block_attn_gqa8_reduce_dev",
+                        [self.hkv, g, 1],
+                        256,
+                        &[self.attn_split_buf, self.attn_out],
+                        &[4u32],
+                    )?;
+                }
                 self.linear(gpu, &layer.o_proj, self.attn_out, self.o_out, g)?;
                 launch(
                     gpu,
@@ -1351,7 +1518,7 @@ impl DFlash2 {
                         self.conv_delta.offset(out_delta_off),
                         layer.attn_conv_base.offset(out_base_off),
                     ],
-                    &[g, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, DF2_CONV_TAPS],
+                    &[g, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, self.conv_taps],
                 )?;
                 launch(
                     gpu,
@@ -1381,7 +1548,7 @@ impl DFlash2 {
                     [conv_blocks, 1, 1],
                     256,
                     &[self.conv_out, self.block_norm, self.conv_delta, layer.mlp_conv_base],
-                    &[g, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, DF2_CONV_TAPS],
+                    &[g, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, self.conv_taps],
                 )?;
                 self.linear_parts2(
                     gpu,
@@ -1394,10 +1561,10 @@ impl DFlash2 {
                     gpu,
                     DF2_MOD,
                     "df2_silu_mul",
-                    [(g * 12288).div_ceil(256), 1, 1],
+                    [(g * self.mlp_inter).div_ceil(256), 1, 1],
                     256,
                     &[self.mlp_gate, self.mlp_up, self.mlp_mid],
-                    &[g * 12288],
+                    &[g * self.mlp_inter],
                 )?;
                 self.linear(gpu, &layer.down_proj, self.mlp_mid, self.mlp_out, g)?;
                 launch(
@@ -1412,7 +1579,7 @@ impl DFlash2 {
                         self.conv_delta.offset(out_delta_off),
                         layer.mlp_conv_base.offset(out_base_off),
                     ],
-                    &[g, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, DF2_CONV_TAPS],
+                    &[g, 3072, DF2_CONV_GROUP, DF2_CONV_NGROUPS, self.conv_taps],
                 )?;
                 launch(
                     gpu,

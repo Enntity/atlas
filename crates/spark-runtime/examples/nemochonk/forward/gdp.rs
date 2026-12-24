@@ -54,6 +54,95 @@ impl Engine<'_> {
                     )?;
                     h_dst = h_dst.offset(n * 6);
                 }
+            } else if self.seg_count == 0 && !self.wide(m) {
+                let saved_conv = if saved.is_null() {
+                    P::NULL
+                } else {
+                    saved.offset(STATE)
+                };
+                if self.tree_mode {
+                    self.op(
+                        "nano_conv_tree_qkv",
+                        66,
+                        1,
+                        1,
+                        256,
+                        &[
+                            t(5),
+                            t(6),
+                            t(7),
+                            w("q_conv1d.weight"),
+                            w("k_conv1d.weight"),
+                            w("v_conv1d.weight"),
+                            hist,
+                            saved_conv,
+                            self.k_snap.offset(idx * (STATE + CONV) + STATE),
+                            self.pos(),
+                            self.tree_meta,
+                        ],
+                        &[],
+                    )?;
+                } else if self.parallel != 0 && self.mtp_step > 2 {
+                    self.op(
+                        "nano_conv_lanes_k_qkv",
+                        66,
+                        self.parallel,
+                        1,
+                        256,
+                        &[
+                            t(5),
+                            t(6),
+                            t(7),
+                            w("q_conv1d.weight"),
+                            w("k_conv1d.weight"),
+                            w("v_conv1d.weight"),
+                            hist,
+                            saved_conv,
+                            self.k_snap.offset(idx * (STATE + CONV) + STATE),
+                            self.pos(),
+                        ],
+                        &[],
+                    )?;
+                } else if self.parallel != 0 {
+                    self.op(
+                        "nano_conv_lanes_qkv",
+                        66,
+                        self.parallel,
+                        1,
+                        256,
+                        &[
+                            t(5),
+                            t(6),
+                            t(7),
+                            w("q_conv1d.weight"),
+                            w("k_conv1d.weight"),
+                            w("v_conv1d.weight"),
+                            hist,
+                            saved_conv,
+                            self.pos(),
+                        ],
+                        &[],
+                    )?;
+                } else {
+                    self.op(
+                        "nano_conv_qkv",
+                        66,
+                        1,
+                        1,
+                        256,
+                        &[
+                            t(5),
+                            t(6),
+                            t(7),
+                            w("q_conv1d.weight"),
+                            w("k_conv1d.weight"),
+                            w("v_conv1d.weight"),
+                            hist,
+                            saved_conv,
+                        ],
+                        &[m],
+                    )?;
+                }
             } else {
             for (c, n, i) in [("q", 3072, 5), ("k", 9216, 6), ("v", 4608, 7)] {
                 if self.seg_count > 0 {

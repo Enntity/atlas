@@ -29,7 +29,10 @@ impl Session<'_> {
         while pos < n {
             let m = self.engine.tile(n - pos);
             self.upload(&r.ids[pos..pos + m])?;
-            self.step(pos, m as u32, None, false)?;
+            self.engine.skip_e3_fuse = true;
+            let step_res = self.step(pos, m as u32, None, false);
+            self.engine.skip_e3_fuse = false;
+            step_res?;
             let e = &self.engine;
             // Reuse the largest attention scratch slab once the trunk is done.
             // Bound the projection even when the prompt is a million tokens.

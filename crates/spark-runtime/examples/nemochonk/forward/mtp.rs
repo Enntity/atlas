@@ -5,7 +5,7 @@ use super::*;
 const A: &str = "mtp_layers.0.attention";
 const F: &str = "mtp_layers.0";
 impl Engine<'_> {
-    fn mtp_input(&self, m: u32) -> Result<()> {
+    fn mtp_input_from(&self, h_src: P, m: u32) -> Result<()> {
         let t = |i| self.slot(i);
         self.op(
             "nano_mtp_concat",
@@ -16,7 +16,7 @@ impl Engine<'_> {
             &[
                 self.w.at("tok_embeddings.weight"),
                 self.token(),
-                t(2),
+                h_src,
                 self.w.at("mtp_norm_e.weight"),
                 self.w.at("mtp_norm_h.weight"),
                 t(19),
@@ -41,9 +41,15 @@ impl Engine<'_> {
             &[],
         )
     }
+    fn mtp_input(&self, m: u32) -> Result<()> {
+        self.mtp_input_from(self.slot(2), m)
+    }
     pub fn prime(&self, m: u32) -> Result<()> {
+        self.prime_from(self.slot(2), m)
+    }
+    pub fn prime_from(&self, h_src: P, m: u32) -> Result<()> {
         let t = |i| self.slot(i);
-        self.mtp_input(m)?;
+        self.mtp_input_from(h_src, m)?;
         let wk_k = format!("{A}.wk.weight");
         let wv_k = format!("{A}.wv.weight");
         if self.wide(m) && self.w.fp8.contains_key(&wk_k) && self.w.fp8.contains_key(&wv_k) {
@@ -216,7 +222,7 @@ impl Engine<'_> {
         self.trunk(2, indexed)?;
         self.score(0, 2, screen, VOCAB, true)?;
         g.copy_d2d_async(
-            self.slot(2).offset(6144),
+            self.mtp_hidden_src().offset(6144),
             self.slot(25),
             6144,
             g.default_stream(),
