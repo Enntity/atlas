@@ -109,7 +109,10 @@ struct Request {
     sample: Option<[f32; 2]>,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
     ids: Vec<u32>,
+    #[serde(default)]
+    ids_b64: Option<String>,
     max_tokens: usize,
     eos: u32,
     screen: bool,
@@ -117,6 +120,55 @@ struct Request {
     serial: bool,
     #[serde(default)]
     mtp: bool,
+}
+fn decode_base64_u32_le(s: &str) -> Result<Vec<u32>> {
+    const fn val(b: u8) -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0xFF,
+        }
+    }
+    let bytes = s.as_bytes();
+    ensure!(bytes.len().is_multiple_of(4), "invalid ids_b64 length");
+    let mut raw = Vec::with_capacity((bytes.len() / 4) * 3);
+    let n_chunks = bytes.len() / 4;
+    for (ci, ch) in bytes.chunks_exact(4).enumerate() {
+        let a = val(ch[0]);
+        let b = val(ch[1]);
+        ensure!(a < 64 && b < 64, "invalid ids_b64 byte");
+        let pad2 = ch[2] == b'=';
+        let pad3 = ch[3] == b'=';
+        ensure!(!pad2 || pad3, "invalid ids_b64 padding");
+        ensure!(!pad3 || ci + 1 == n_chunks, "non-trailing ids_b64 padding");
+        let c = if pad2 { 0 } else { val(ch[2]) };
+        let d = if pad3 { 0 } else { val(ch[3]) };
+        ensure!(c < 64 && d < 64, "invalid ids_b64 byte");
+        raw.push((a << 2) | (b >> 4));
+        if !pad2 {
+            raw.push((b << 4) | (c >> 2));
+        }
+        if !pad3 {
+            raw.push((c << 6) | d);
+        }
+    }
+    ensure!(raw.len().is_multiple_of(4), "ids_b64 byte count not multiple of 4");
+    Ok(raw
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+impl Request {
+    fn decode_ids(&mut self) -> Result<()> {
+        if let Some(b64) = self.ids_b64.take() {
+            ensure!(self.ids.is_empty(), "specify ids or ids_b64, not both");
+            self.ids = decode_base64_u32_le(&b64)?;
+        }
+        Ok(())
+    }
 }
 struct Schedule {
     width: usize,
@@ -218,7 +270,10 @@ impl Session<'_> {
             (32, None) if !self.engine.wide(32) => 21 + usize::from(indexed),
             _ => return self.execute(rows, head, indexed),
         };
-        if serial || g.debug_sync_kernels() {
+        if serial
+            || g.debug_sync_kernels()
+            || std::env::var("NANO_PROFILE").as_deref() == Ok("2")
+        {
             return self.execute(rows, head, indexed);
         }
         if self.graphs[idx].is_none() {
@@ -305,7 +360,7 @@ impl Session<'_> {
                 1
             };
             if first {
-                if r.cache && pos == n - 1 {
+                if r.cache && pos == n - 1 && !hit {
                     g.copy_d2d_async(self.engine.recurrent, self.snapshot, REC, stream)?;
                 }
                 self.upload(&r.ids[pos..pos + m])?;

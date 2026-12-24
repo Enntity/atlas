@@ -227,8 +227,8 @@ impl Engine<'_> {
             launch(
                 self.gpu,
                 "nano_w4",
-                "nano_w4a4_up",
-                [4096 / 128, tiles, 1],
+                "nano_w4a4_up_ares16",
+                [(4096 / (16 * 128)) * 2, tiles, 1],
                 256,
                 &[
                     x_codes,
@@ -246,9 +246,9 @@ impl Engine<'_> {
             return launch(
                 self.gpu,
                 "nano_w4",
-                "nano_w4a4_down_col",
+                "nano_w4a4_down_col_bk128",
                 [768 / 128, tiles, 1],
-                128,
+                256,
                 &[
                     mid_codes,
                     mid_sf,
@@ -298,9 +298,9 @@ impl Engine<'_> {
             return launch(
                 self.gpu,
                 "nano_w4",
-                "nano_w4a4_down_col",
+                "nano_w4a4_down_col_bk128",
                 [768 / 128, tiles, 1],
-                128,
+                256,
                 &[
                     mid_codes,
                     mid_sf,
@@ -373,7 +373,7 @@ impl Engine<'_> {
         let sparse_max_m: u32 = std::env::var("NANO_SPARSE_NV4_MAX_M")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(8);
+            .unwrap_or(1);
         if m <= sparse_max_m
             && let Some(&(wc, sc)) = self.w.nv4_col.get(key)
         {
@@ -413,8 +413,16 @@ impl Engine<'_> {
                     ("nano_w4a16_gemv_tc8_tiled_w6", 192u32)
                 } else if rows <= 8 {
                     ("nano_w4a16_gemv_tc8_tiled", 256u32)
+                } else if rows <= 16 && k == 1536 {
+                    ("nano_w4a16_gemv_tc16_tiled_w4", 128u32)
+                } else if rows <= 16 && k == 768 {
+                    ("nano_w4a16_gemv_tc16_tiled_w6", 192u32)
                 } else if rows <= 16 {
                     ("nano_w4a16_gemv_tc16_tiled", 256u32)
+                } else if k == 1536 {
+                    ("nano_w4a16_gemv_tc32_tiled_w4", 128u32)
+                } else if k == 768 {
+                    ("nano_w4a16_gemv_tc32_tiled_w6", 192u32)
                 } else {
                     ("nano_w4a16_gemv_tc32_tiled", 256u32)
                 };

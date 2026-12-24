@@ -302,8 +302,7 @@ impl Engine<'_> {
         let x_norms = meta;
         let exact_top = meta.offset(256);
         let row_best = meta.offset(512);
-        let use_i8 = !self.cert_q4
-            || ((!sample_params.is_null() || self.tree_mode) && !self.cert_i8_q.is_null());
+        let use_i8 = !self.cert_q4 || (!sample_params.is_null() && !self.cert_i8_q.is_null());
         if !use_i8 {
             launch(
                 self.gpu,

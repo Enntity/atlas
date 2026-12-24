@@ -40,6 +40,46 @@ __device__ float2 sum256_pair(float v0, float v1) {
         sum32((i & 31) < 8 ? p0[i & 31] : 0.f),
         sum32((i & 31) < 8 ? p1[i & 31] : 0.f));
 }
+// Block size 96 (3 warps). Deterministic warp-sum across all threads.
+__device__ __forceinline__ float sum96(float v) {
+    __shared__ float p[3];
+    const int i = threadIdx.x;
+    v = sum32(v);
+    __syncthreads();
+    if (!(i & 31)) p[i >> 5] = v;
+    __syncthreads();
+    return (p[0] + p[1]) + p[2];
+}
+// Block size 192 (6 warps). Deterministic warp-sum across all threads (no extra shuffle).
+__device__ __forceinline__ float sum192(float v) {
+    __shared__ float p[6];
+    const int i = threadIdx.x;
+    v = sum32(v);
+    __syncthreads();
+    if (!(i & 31)) p[i >> 5] = v;
+    __syncthreads();
+    return (p[0] + p[1]) + (p[2] + p[3]) + (p[4] + p[5]);
+}
+__device__ __forceinline__ float2 sum192_pair(float v0, float v1) {
+    __shared__ float p0[6], p1[6];
+    const int i = threadIdx.x;
+    v0 = sum32(v0);
+    v1 = sum32(v1);
+    __syncthreads();
+    if (!(i & 31)) { p0[i >> 5] = v0; p1[i >> 5] = v1; }
+    __syncthreads();
+    return make_float2(
+        (p0[0] + p0[1]) + (p0[2] + p0[3]) + (p0[4] + p0[5]),
+        (p1[0] + p1[1]) + (p1[2] + p1[3]) + (p1[4] + p1[5]));
+}
+__device__ __forceinline__ float ld_cs_f32(const float* p) {
+    float v;
+    asm volatile("ld.global.cs.f32 %0, [%1];" : "=f"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ void st_cs_f32(float* p, float v) {
+    asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(p), "f"(v));
+}
 extern "C" __global__ void nano_embed(const B *table,const int *ids,B *res) {
     int t=blockIdx.x;
     for(int i=threadIdx.x;i<D;i+=256) {
@@ -48,120 +88,129 @@ extern "C" __global__ void nano_embed(const B *table,const int *ids,B *res) {
     }
 }
 // Fused stream combination + RMS. Optional second reader sees pre-mixer residuals.
-// Vectorized 4x BF16 (uint2) loads/stores matching nano_transition reduction order.
+// Block: (192, 1, 1) -> 6 warps x 2 uint4 (128-bit) = 3072 BF16s, 100% contiguous 512B warp bursts.
 extern "C" __global__ void nano_read(const B *res,const B *read,const B *w,B *out,
                                     const B *r2,const B *w2,B *o2) {
-    int t=blockIdx.x;
-    if(blockIdx.y) { read=r2; w=w2; out=o2; }
-    float f[3],x[12],s=0;
-    for(int j=0;j<3;j++) f[j]=float(B(sig(float(read[j]))));
-    const uint2 *rv0=reinterpret_cast<const uint2*>(res+(3*t+0)*D);
-    const uint2 *rv1=reinterpret_cast<const uint2*>(res+(3*t+1)*D);
-    const uint2 *rv2=reinterpret_cast<const uint2*>(res+(3*t+2)*D);
+    const int t = blockIdx.x;
+    if (blockIdx.y) { read = r2; w = w2; out = o2; }
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5, lane = tid & 31u;
+    float f[3], x[16], s = 0.f;
+    for (int j = 0; j < 3; j++) f[j] = float(B(sig(float(read[j]))));
+    const uint4 *rv0 = reinterpret_cast<const uint4*>(res + (size_t)(3u * t + 0u) * D);
+    const uint4 *rv1 = reinterpret_cast<const uint4*>(res + (size_t)(3u * t + 1u) * D);
+    const uint4 *rv2 = reinterpret_cast<const uint4*>(res + (size_t)(3u * t + 2u) * D);
     #pragma unroll
-    for(int z=0;z<3;z++) {
-        int vi=threadIdx.x+256*z;
-        uint2 p0=rv0[vi], p1=rv1[vi], p2=rv2[vi];
-        const B *pb0=reinterpret_cast<const B*>(&p0);
-        const B *pb1=reinterpret_cast<const B*>(&p1);
-        const B *pb2=reinterpret_cast<const B*>(&p2);
+    for (int z = 0; z < 2; z++) {
+        const unsigned int vi = warp * 64u + (unsigned int)z * 32u + lane;
+        const uint4 p0 = rv0[vi], p1 = rv1[vi], p2 = rv2[vi];
+        const B *pb0 = reinterpret_cast<const B*>(&p0);
+        const B *pb1 = reinterpret_cast<const B*>(&p1);
+        const B *pb2 = reinterpret_cast<const B*>(&p2);
         #pragma unroll
-        for(int k=0;k<4;k++) {
-            float a=fmaf(f[2],float(pb2[k]),fmaf(f[1],float(pb1[k]),f[0]*float(pb0[k])));
-            x[4*z+k]=a; s+=a*a;
+        for (int k = 0; k < 8; k++) {
+            const float a = fmaf(f[2], float(pb2[k]), fmaf(f[1], float(pb1[k]), f[0] * float(pb0[k])));
+            x[8 * z + k] = a;
+            s = fmaf(a, a, s);
         }
     }
-    float inv=rsqrtf(sum256(s)/D+1.e-5f);
-    const uint2 *wv=reinterpret_cast<const uint2*>(w);
-    uint2 *ov=reinterpret_cast<uint2*>(out+t*D);
+    const float inv = rsqrtf(sum192(s) / D + 1.e-5f);
+    const uint4 *wv = reinterpret_cast<const uint4*>(w);
+    uint4 *ov = reinterpret_cast<uint4*>(out + (size_t)t * D);
     #pragma unroll
-    for(int z=0;z<3;z++){
-        int vi=threadIdx.x+256*z;
-        uint2 ww=wv[vi], oo;
-        const B *wb=reinterpret_cast<const B*>(&ww);
-        B *ob=reinterpret_cast<B*>(&oo);
+    for (int z = 0; z < 2; z++) {
+        const unsigned int vi = warp * 64u + (unsigned int)z * 32u + lane;
+        const uint4 ww = wv[vi];
+        uint4 oo;
+        const B *wb = reinterpret_cast<const B*>(&ww);
+        B *ob = reinterpret_cast<B*>(&oo);
         #pragma unroll
-        for(int k=0;k<4;k++) ob[k]=B(x[4*z+k]*inv*float(wb[k]));
-        ov[vi]=oo;
+        for (int k = 0; k < 8; k++) ob[k] = B(x[8 * z + k] * inv * float(wb[k]));
+        ov[vi] = oo;
     }
 }
 // Finish the previous sublayer and feed the next one from registers.
 // Round the residual once before both consumers, exactly as write + read.
-// Vectorized 4x BF16 (uint2) loads/stores keep 100% coalesced 256-byte warp transactions.
+// Block: (192, 1, 1) -> 6 warps x 2 uint4 (128-bit) burst loads/stores = 3072 BF16s.
 extern "C" __global__ void nano_transition(B *res,const B *a,const B *b,
     const B *write,const B *retain,const B *read,const B *w,B *out,
     const B *r2,const B *w2,B *o2) {
-    int t=blockIdx.x;
-    float wr[3],keep[3],f[3],h[3],x[12],y[12],s=0,d=0;
-    for(int j=0;j<3;j++) {
-        wr[j]=2.f*sig(float(write[j]));
-        keep[j]=1.f-.1f*sig(-float(retain[j]));
-        f[j]=float(B(sig(float(read[j]))));
-        h[j]=r2?float(B(sig(float(r2[j])))):0;
+    const unsigned int t = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5, lane = tid & 31u;
+    float wr[3], keep[3], f[3], h[3], x[16], y[16], s = 0.f, d = 0.f;
+    for (int j = 0; j < 3; j++) {
+        wr[j] = 2.f * sig(float(write[j]));
+        keep[j] = 1.f - .1f * sig(-float(retain[j]));
+        f[j] = float(B(sig(float(read[j]))));
+        h[j] = r2 ? float(B(sig(float(r2[j])))) : 0.f;
     }
-    const uint2 *av=reinterpret_cast<const uint2*>(a+t*D);
-    const uint2 *bv=b?reinterpret_cast<const uint2*>(b+t*D):nullptr;
-    uint2 *rv0=reinterpret_cast<uint2*>(res+(3*t+0)*D);
-    uint2 *rv1=reinterpret_cast<uint2*>(res+(3*t+1)*D);
-    uint2 *rv2=reinterpret_cast<uint2*>(res+(3*t+2)*D);
+    const uint4 *av = reinterpret_cast<const uint4*>(a + (size_t)t * D);
+    const uint4 *bv = b ? reinterpret_cast<const uint4*>(b + (size_t)t * D) : nullptr;
+    uint4 *rv0 = reinterpret_cast<uint4*>(res + (size_t)(3u * t + 0u) * D);
+    uint4 *rv1 = reinterpret_cast<uint4*>(res + (size_t)(3u * t + 1u) * D);
+    uint4 *rv2 = reinterpret_cast<uint4*>(res + (size_t)(3u * t + 2u) * D);
     #pragma unroll
-    for(int z=0;z<3;z++) {
-        int vi=threadIdx.x+256*z;
-        uint2 va=av[vi];
-        uint2 vb=bv?bv[vi]:make_uint2(0u,0u);
-        uint2 p0=rv0[vi], p1=rv1[vi], p2=rv2[vi];
-        const B *ab=reinterpret_cast<const B*>(&va);
-        const B *bb=reinterpret_cast<const B*>(&vb);
-        B *pb0=reinterpret_cast<B*>(&p0);
-        B *pb1=reinterpret_cast<B*>(&p1);
-        B *pb2=reinterpret_cast<B*>(&p2);
+    for (int z = 0; z < 2; z++) {
+        const unsigned int vi = warp * 64u + (unsigned int)z * 32u + lane;
+        const uint4 va = av[vi];
+        const uint4 vb = bv ? bv[vi] : make_uint4(0u, 0u, 0u, 0u);
+        uint4 p0 = rv0[vi], p1 = rv1[vi], p2 = rv2[vi];
+        const B *ab = reinterpret_cast<const B*>(&va);
+        const B *bb = reinterpret_cast<const B*>(&vb);
+        B *pb0 = reinterpret_cast<B*>(&p0);
+        B *pb1 = reinterpret_cast<B*>(&p1);
+        B *pb2 = reinterpret_cast<B*>(&p2);
         #pragma unroll
-        for(int k=0;k<4;k++) {
-            float v=float(ab[k])+(bv?float(bb[k]):0.f);
-            B v0=B(fmaf(wr[0],v,keep[0]*float(pb0[k])));
-            B v1=B(fmaf(wr[1],v,keep[1]*float(pb1[k])));
-            B v2=B(fmaf(wr[2],v,keep[2]*float(pb2[k])));
-            pb0[k]=v0; pb1[k]=v1; pb2[k]=v2;
-            float l=fmaf(f[2],float(v2),fmaf(f[1],float(v1),f[0]*float(v0)));
-            float m=fmaf(h[2],float(v2),fmaf(h[1],float(v1),h[0]*float(v0)));
-            x[4*z+k]=l; s+=l*l; y[4*z+k]=m; d+=m*m;
+        for (int k = 0; k < 8; k++) {
+            const float v = float(ab[k]) + (bv ? float(bb[k]) : 0.f);
+            const B v0 = B(fmaf(wr[0], v, keep[0] * float(pb0[k])));
+            const B v1 = B(fmaf(wr[1], v, keep[1] * float(pb1[k])));
+            const B v2 = B(fmaf(wr[2], v, keep[2] * float(pb2[k])));
+            pb0[k] = v0; pb1[k] = v1; pb2[k] = v2;
+            const float l = fmaf(f[2], float(v2), fmaf(f[1], float(v1), f[0] * float(v0)));
+            const float m = fmaf(h[2], float(v2), fmaf(h[1], float(v1), h[0] * float(v0)));
+            x[8 * z + k] = l; s = fmaf(l, l, s);
+            y[8 * z + k] = m; d = fmaf(m, m, d);
         }
-        rv0[vi]=p0; rv1[vi]=p1; rv2[vi]=p2;
+        rv0[vi] = p0; rv1[vi] = p1; rv2[vi] = p2;
     }
     float inv, inv2 = 0.f;
     if (r2) {
-        float2 sd = sum256_pair(s, d);
+        const float2 sd = sum192_pair(s, d);
         inv = rsqrtf(sd.x / D + 1.e-5f);
         inv2 = rsqrtf(sd.y / D + 1.e-5f);
     } else {
-        inv = rsqrtf(sum256(s) / D + 1.e-5f);
+        inv = rsqrtf(sum192(s) / D + 1.e-5f);
     }
-    const uint2 *wv=reinterpret_cast<const uint2*>(w);
-    const uint2 *w2v=r2?reinterpret_cast<const uint2*>(w2):nullptr;
-    uint2 *ov=reinterpret_cast<uint2*>(out+t*D);
-    uint2 *o2v=r2?reinterpret_cast<uint2*>(o2+t*D):nullptr;
+    const uint4 *wv = reinterpret_cast<const uint4*>(w);
+    const uint4 *w2v = r2 ? reinterpret_cast<const uint4*>(w2) : nullptr;
+    uint4 *ov = reinterpret_cast<uint4*>(out + (size_t)t * D);
+    uint4 *o2v = r2 ? reinterpret_cast<uint4*>(o2 + (size_t)t * D) : nullptr;
     #pragma unroll
-    for(int z=0;z<3;z++) {
-        int vi=threadIdx.x+256*z;
-        uint2 ww=wv[vi], oo;
-        const B *wb=reinterpret_cast<const B*>(&ww);
-        B *ob=reinterpret_cast<B*>(&oo);
+    for (int z = 0; z < 2; z++) {
+        const unsigned int vi = warp * 64u + (unsigned int)z * 32u + lane;
+        const uint4 ww = wv[vi];
+        uint4 oo;
+        const B *wb = reinterpret_cast<const B*>(&ww);
+        B *ob = reinterpret_cast<B*>(&oo);
         #pragma unroll
-        for(int k=0;k<4;k++) ob[k]=B(x[4*z+k]*inv*float(wb[k]));
-        ov[vi]=oo;
-        if(r2) {
-            uint2 ww2=w2v[vi], oo2;
-            const B *wb2=reinterpret_cast<const B*>(&ww2);
-            B *ob2=reinterpret_cast<B*>(&oo2);
+        for (int k = 0; k < 8; k++) ob[k] = B(x[8 * z + k] * inv * float(wb[k]));
+        ov[vi] = oo;
+        if (r2) {
+            const uint4 ww2 = w2v[vi];
+            uint4 oo2;
+            const B *wb2 = reinterpret_cast<const B*>(&ww2);
+            B *ob2 = reinterpret_cast<B*>(&oo2);
             #pragma unroll
-            for(int k=0;k<4;k++) ob2[k]=B(y[4*z+k]*inv2*float(wb2[k]));
-            o2v[vi]=oo2;
+            for (int k = 0; k < 8; k++) ob2[k] = B(y[8 * z + k] * inv2 * float(wb2[k]));
+            o2v[vi] = oo2;
         }
     }
 }
 // Fused wide-residual transition + bit-exact cuBLASLt MXFP8 activation quantization.
-// Eliminates writing & reading out[m, 3072] BF16 across FFN layers.
-// Block: (256, 1, 1), Grid: (ceil_128(m), 1, 1). Padding rows t >= m zero-fill sf_out.
+// Block: (192, 1, 1), Grid: (ceil_128(m), 1, 1). 128-bit uint4 residual loads/stores,
+// 64-bit uint2 q_out stores, and 32-bit packed sf_out stores.
 extern "C" __global__ void nano_transition_mxfp8(
     B *res, const B *a, const B *b,
     const B *write, const B *retain, const B *read, const B *w,
@@ -171,106 +220,116 @@ extern "C" __global__ void nano_transition_mxfp8(
 ) {
     const unsigned int t = blockIdx.x;
     const unsigned int tid = threadIdx.x;
-    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5, lane = tid & 31u;
     if (t >= (unsigned int)m) {
-        if ((lane & 7u) == 0u) {
+        if ((lane & 15u) == 0u) {
             #pragma unroll
-            for (int z = 0; z < 3; z++) {
-                sf_out[mx_sf_offset(t, (tid + 256u * z) >> 3, 96u)] = 0u;
+            for (int z = 0; z < 2; z++) {
+                const unsigned int g = (warp * 64u + (unsigned int)z * 32u + lane) >> 2;
+                *reinterpret_cast<unsigned int*>(&sf_out[mx_sf_offset(t, g, 96u)]) = 0u;
             }
         }
         return;
     }
-    float wr[3], keep[3], f[3], h[3], x[12], y[12], s = 0.f, d = 0.f;
+    float wr[3], keep[3], f[3], h[3], x[16], y[16], s = 0.f, d = 0.f;
     for (int j = 0; j < 3; j++) {
         wr[j] = 2.f * sig(float(write[j]));
         keep[j] = 1.f - .1f * sig(-float(retain[j]));
         f[j] = float(B(sig(float(read[j]))));
         h[j] = r2 ? float(B(sig(float(r2[j])))) : 0.f;
     }
-    const uint2 *av = reinterpret_cast<const uint2*>(a + (size_t)t * D);
-    const uint2 *bv = b ? reinterpret_cast<const uint2*>(b + (size_t)t * D) : nullptr;
-    uint2 *rv0 = reinterpret_cast<uint2*>(res + (size_t)(3u * t + 0u) * D);
-    uint2 *rv1 = reinterpret_cast<uint2*>(res + (size_t)(3u * t + 1u) * D);
-    uint2 *rv2 = reinterpret_cast<uint2*>(res + (size_t)(3u * t + 2u) * D);
+    const uint4 *av = reinterpret_cast<const uint4*>(a + (size_t)t * D);
+    const uint4 *bv = b ? reinterpret_cast<const uint4*>(b + (size_t)t * D) : nullptr;
+    uint4 *rv0 = reinterpret_cast<uint4*>(res + (size_t)(3u * t + 0u) * D);
+    uint4 *rv1 = reinterpret_cast<uint4*>(res + (size_t)(3u * t + 1u) * D);
+    uint4 *rv2 = reinterpret_cast<uint4*>(res + (size_t)(3u * t + 2u) * D);
     #pragma unroll
-    for (int z = 0; z < 3; z++) {
-        const unsigned int vi = tid + 256u * z;
-        uint2 va = av[vi];
-        uint2 vb = bv ? bv[vi] : make_uint2(0u, 0u);
-        uint2 p0 = rv0[vi], p1 = rv1[vi], p2 = rv2[vi];
+    for (int z = 0; z < 2; z++) {
+        const unsigned int vi = warp * 64u + (unsigned int)z * 32u + lane;
+        const uint4 va = av[vi];
+        const uint4 vb = bv ? bv[vi] : make_uint4(0u, 0u, 0u, 0u);
+        uint4 p0 = rv0[vi], p1 = rv1[vi], p2 = rv2[vi];
         const B *ab = reinterpret_cast<const B*>(&va);
         const B *bb = reinterpret_cast<const B*>(&vb);
         B *pb0 = reinterpret_cast<B*>(&p0);
         B *pb1 = reinterpret_cast<B*>(&p1);
         B *pb2 = reinterpret_cast<B*>(&p2);
         #pragma unroll
-        for (int k = 0; k < 4; k++) {
-            float v = float(ab[k]) + (bv ? float(bb[k]) : 0.f);
-            B v0 = B(fmaf(wr[0], v, keep[0] * float(pb0[k])));
-            B v1 = B(fmaf(wr[1], v, keep[1] * float(pb1[k])));
-            B v2 = B(fmaf(wr[2], v, keep[2] * float(pb2[k])));
+        for (int k = 0; k < 8; k++) {
+            const float v = float(ab[k]) + (bv ? float(bb[k]) : 0.f);
+            const B v0 = B(fmaf(wr[0], v, keep[0] * float(pb0[k])));
+            const B v1 = B(fmaf(wr[1], v, keep[1] * float(pb1[k])));
+            const B v2 = B(fmaf(wr[2], v, keep[2] * float(pb2[k])));
             pb0[k] = v0; pb1[k] = v1; pb2[k] = v2;
-            float l = fmaf(f[2], float(v2), fmaf(f[1], float(v1), f[0] * float(v0)));
-            float m = fmaf(h[2], float(v2), fmaf(h[1], float(v1), h[0] * float(v0)));
-            x[4 * z + k] = l; s += l * l; y[4 * z + k] = m; d += m * m;
+            const float l = fmaf(f[2], float(v2), fmaf(f[1], float(v1), f[0] * float(v0)));
+            const float m = fmaf(h[2], float(v2), fmaf(h[1], float(v1), h[0] * float(v0)));
+            x[8 * z + k] = l; s = fmaf(l, l, s);
+            y[8 * z + k] = m; d = fmaf(m, m, d);
         }
         rv0[vi] = p0; rv1[vi] = p1; rv2[vi] = p2;
     }
-    float inv_m, inv2_m = 0.f;
+    float inv, inv2 = 0.f;
     if (r2) {
-        float2 sd = sum256_pair(s, d);
-        inv_m = rsqrtf(sd.x / D + 1.e-5f);
-        inv2_m = rsqrtf(sd.y / D + 1.e-5f);
+        const float2 sd = sum192_pair(s, d);
+        inv = rsqrtf(sd.x / D + 1.e-5f);
+        inv2 = rsqrtf(sd.y / D + 1.e-5f);
     } else {
-        inv_m = rsqrtf(sum256(s) / D + 1.e-5f);
+        inv = rsqrtf(sum192(s) / D + 1.e-5f);
     }
-    const float inv = inv_m;
-    const float inv2 = inv2_m;
-    const uint2 *wv = reinterpret_cast<const uint2*>(w);
-    const uint2 *w2v = r2 ? reinterpret_cast<const uint2*>(w2) : nullptr;
-    unsigned int *qv = reinterpret_cast<unsigned int*>(q_out + (size_t)t * D);
-    uint2 *o2v = r2 ? reinterpret_cast<uint2*>(o2 + (size_t)t * D) : nullptr;
+    const uint4 *wv = reinterpret_cast<const uint4*>(w);
+    const uint4 *w2v = r2 ? reinterpret_cast<const uint4*>(w2) : nullptr;
+    uint2 *qv = reinterpret_cast<uint2*>(q_out + (size_t)t * D);
+    uint4 *o2v = r2 ? reinterpret_cast<uint4*>(o2 + (size_t)t * D) : nullptr;
     #pragma unroll
-    for (int z = 0; z < 3; z++) {
-        const unsigned int vi = tid + 256u * z;
-        uint2 ww = wv[vi];
+    for (int z = 0; z < 2; z++) {
+        const unsigned int vi = warp * 64u + (unsigned int)z * 32u + lane;
+        const uint4 ww = wv[vi];
         const B *wb = reinterpret_cast<const B*>(&ww);
-        float fv[4];
+        float fv[8];
         float amax = 0.f;
         #pragma unroll
-        for (int k = 0; k < 4; k++) {
-            const float val = float(B(x[4 * z + k] * inv * float(wb[k])));
+        for (int k = 0; k < 8; k++) {
+            const float val = float(B(x[8 * z + k] * inv * float(wb[k])));
             fv[k] = val;
             amax = fmaxf(amax, mx_abs_clamped(val));
         }
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
         const int e = mx_e8m0_exponent(amax);
         const float inv_s = mx_inv_scale(e);
-        const unsigned int packed =
+        const unsigned int p_lo =
             (unsigned int)mx_e4m3(fv[0], inv_s)
             | ((unsigned int)mx_e4m3(fv[1], inv_s) << 8)
             | ((unsigned int)mx_e4m3(fv[2], inv_s) << 16)
             | ((unsigned int)mx_e4m3(fv[3], inv_s) << 24);
-        qv[vi] = packed;
-        if ((lane & 7u) == 0u) {
-            sf_out[mx_sf_offset(t, vi >> 3, 96u)] = (unsigned char)(e + 127);
+        const unsigned int p_hi =
+            (unsigned int)mx_e4m3(fv[4], inv_s)
+            | ((unsigned int)mx_e4m3(fv[5], inv_s) << 8)
+            | ((unsigned int)mx_e4m3(fv[6], inv_s) << 16)
+            | ((unsigned int)mx_e4m3(fv[7], inv_s) << 24);
+        qv[vi] = make_uint2(p_lo, p_hi);
+        const unsigned int sb = (unsigned int)(e + 127);
+        const unsigned int sb1 = __shfl_xor_sync(0xffffffffu, sb, 4);
+        const unsigned int sb2 = __shfl_xor_sync(0xffffffffu, sb, 8);
+        const unsigned int sb3 = __shfl_xor_sync(0xffffffffu, sb, 12);
+        if ((lane & 15u) == 0u) {
+            const unsigned int pack4 = sb | (sb1 << 8) | (sb2 << 16) | (sb3 << 24);
+            *reinterpret_cast<unsigned int*>(&sf_out[mx_sf_offset(t, vi >> 2, 96u)]) = pack4;
         }
         if (r2) {
-            uint2 ww2 = w2v[vi], oo2;
+            const uint4 ww2 = w2v[vi];
+            uint4 oo2;
             const B *wb2 = reinterpret_cast<const B*>(&ww2);
             B *ob2 = reinterpret_cast<B*>(&oo2);
             #pragma unroll
-            for (int k = 0; k < 4; k++) ob2[k] = B(y[4 * z + k] * inv2 * float(wb2[k]));
+            for (int k = 0; k < 8; k++) ob2[k] = B(y[8 * z + k] * inv2 * float(wb2[k]));
             o2v[vi] = oo2;
         }
     }
 }
 // Fused wide-residual transition + bit-exact cuBLASLt 1-term NVFP4 quantization (for GDP & FFN).
-// Writes BF16 out only when out != nullptr (GDP needs BF16 for w_bd; shared_experts.w1 passes null
-// to eliminate writing 201 MB BF16 at 32K!). Padding rows t >= m zero-fill sf4_out.
+// Block: (192, 1, 1), Grid: (ceil_128(m), 1, 1). 128-bit uint4 burst residual loads/stores,
+// 1-shuffle 16-elem NVFP4 quantization, 32-bit coalesced q4 stores, and 32-bit packed sf4 stores.
 extern "C" __global__ void nano_transition_nvfp4(
     B *res, const B *a, const B *b,
     const B *write, const B *retain, const B *read, const B *w,
@@ -280,78 +339,79 @@ extern "C" __global__ void nano_transition_nvfp4(
 ) {
     const unsigned int t = blockIdx.x;
     const unsigned int tid = threadIdx.x;
-    const unsigned int lane = tid & 31u;
+    const unsigned int warp = tid >> 5, lane = tid & 31u;
     if (t >= (unsigned int)m) {
-        if ((lane & 3u) == 0u) {
+        if ((lane & 7u) == 0u) {
             #pragma unroll
-            for (int z = 0; z < 3; z++) {
-                sf4_out[mx_sf_offset(t, (tid + 256u * z) >> 2, 192u)] = 0u;
+            for (int z = 0; z < 2; z++) {
+                const unsigned int g = (warp * 64u + (unsigned int)z * 32u + lane) >> 1;
+                *reinterpret_cast<unsigned int*>(&sf4_out[mx_sf_offset(t, g, 192u)]) = 0u;
             }
         }
         return;
     }
-    float wr[3], keep[3], f[3], h[3], x[12], y[12], s = 0.f, d = 0.f;
+    float wr[3], keep[3], f[3], h[3], x[16], y[16], s = 0.f, d = 0.f;
     for (int j = 0; j < 3; j++) {
         wr[j] = 2.f * sig(float(write[j]));
         keep[j] = 1.f - .1f * sig(-float(retain[j]));
         f[j] = float(B(sig(float(read[j]))));
         h[j] = r2 ? float(B(sig(float(r2[j])))) : 0.f;
     }
-    const uint2 *av = reinterpret_cast<const uint2*>(a + (size_t)t * D);
-    const uint2 *bv = b ? reinterpret_cast<const uint2*>(b + (size_t)t * D) : nullptr;
-    uint2 *rv0 = reinterpret_cast<uint2*>(res + (size_t)(3u * t + 0u) * D);
-    uint2 *rv1 = reinterpret_cast<uint2*>(res + (size_t)(3u * t + 1u) * D);
-    uint2 *rv2 = reinterpret_cast<uint2*>(res + (size_t)(3u * t + 2u) * D);
+    const uint4 *av = reinterpret_cast<const uint4*>(a + (size_t)t * D);
+    const uint4 *bv = b ? reinterpret_cast<const uint4*>(b + (size_t)t * D) : nullptr;
+    uint4 *rv0 = reinterpret_cast<uint4*>(res + (size_t)(3u * t + 0u) * D);
+    uint4 *rv1 = reinterpret_cast<uint4*>(res + (size_t)(3u * t + 1u) * D);
+    uint4 *rv2 = reinterpret_cast<uint4*>(res + (size_t)(3u * t + 2u) * D);
     #pragma unroll
-    for (int z = 0; z < 3; z++) {
-        const unsigned int vi = tid + 256u * z;
-        uint2 va = av[vi];
-        uint2 vb = bv ? bv[vi] : make_uint2(0u, 0u);
-        uint2 p0 = rv0[vi], p1 = rv1[vi], p2 = rv2[vi];
+    for (int z = 0; z < 2; z++) {
+        const unsigned int vi = warp * 64u + (unsigned int)z * 32u + lane;
+        const uint4 va = av[vi];
+        const uint4 vb = bv ? bv[vi] : make_uint4(0u, 0u, 0u, 0u);
+        uint4 p0 = rv0[vi], p1 = rv1[vi], p2 = rv2[vi];
         const B *ab = reinterpret_cast<const B*>(&va);
         const B *bb = reinterpret_cast<const B*>(&vb);
         B *pb0 = reinterpret_cast<B*>(&p0);
         B *pb1 = reinterpret_cast<B*>(&p1);
         B *pb2 = reinterpret_cast<B*>(&p2);
         #pragma unroll
-        for (int k = 0; k < 4; k++) {
-            float v = float(ab[k]) + (bv ? float(bb[k]) : 0.f);
-            B v0 = B(fmaf(wr[0], v, keep[0] * float(pb0[k])));
-            B v1 = B(fmaf(wr[1], v, keep[1] * float(pb1[k])));
-            B v2 = B(fmaf(wr[2], v, keep[2] * float(pb2[k])));
+        for (int k = 0; k < 8; k++) {
+            const float v = float(ab[k]) + (bv ? float(bb[k]) : 0.f);
+            const B v0 = B(fmaf(wr[0], v, keep[0] * float(pb0[k])));
+            const B v1 = B(fmaf(wr[1], v, keep[1] * float(pb1[k])));
+            const B v2 = B(fmaf(wr[2], v, keep[2] * float(pb2[k])));
             pb0[k] = v0; pb1[k] = v1; pb2[k] = v2;
-            float l = fmaf(f[2], float(v2), fmaf(f[1], float(v1), f[0] * float(v0)));
-            float m = fmaf(h[2], float(v2), fmaf(h[1], float(v1), h[0] * float(v0)));
-            x[4 * z + k] = l; s += l * l; y[4 * z + k] = m; d += m * m;
+            const float l = fmaf(f[2], float(v2), fmaf(f[1], float(v1), f[0] * float(v0)));
+            const float m = fmaf(h[2], float(v2), fmaf(h[1], float(v1), h[0] * float(v0)));
+            x[8 * z + k] = l; s = fmaf(l, l, s);
+            y[8 * z + k] = m; d = fmaf(m, m, d);
         }
         rv0[vi] = p0; rv1[vi] = p1; rv2[vi] = p2;
     }
-    float inv_m, inv2_m = 0.f;
+    float inv, inv2 = 0.f;
     if (r2) {
-        float2 sd = sum256_pair(s, d);
-        inv_m = rsqrtf(sd.x / D + 1.e-5f);
-        inv2_m = rsqrtf(sd.y / D + 1.e-5f);
+        const float2 sd = sum192_pair(s, d);
+        inv = rsqrtf(sd.x / D + 1.e-5f);
+        inv2 = rsqrtf(sd.y / D + 1.e-5f);
     } else {
-        inv_m = rsqrtf(sum256(s) / D + 1.e-5f);
+        inv = rsqrtf(sum192(s) / D + 1.e-5f);
     }
-    const float inv = inv_m;
-    const float inv2 = inv2_m;
-    const uint2 *wv = reinterpret_cast<const uint2*>(w);
-    const uint2 *w2v = r2 ? reinterpret_cast<const uint2*>(w2) : nullptr;
-    uint2 *ov = out ? reinterpret_cast<uint2*>(out + (size_t)t * D) : nullptr;
-    unsigned short *q4v = reinterpret_cast<unsigned short*>(q4_out + (size_t)t * (D / 2u));
-    uint2 *o2v = r2 ? reinterpret_cast<uint2*>(o2 + (size_t)t * D) : nullptr;
+    const uint4 *wv = reinterpret_cast<const uint4*>(w);
+    const uint4 *w2v = r2 ? reinterpret_cast<const uint4*>(w2) : nullptr;
+    uint4 *ov = out ? reinterpret_cast<uint4*>(out + (size_t)t * D) : nullptr;
+    unsigned int *q4v = reinterpret_cast<unsigned int*>(q4_out + (size_t)t * (D / 2u));
+    uint4 *o2v = r2 ? reinterpret_cast<uint4*>(o2 + (size_t)t * D) : nullptr;
     #pragma unroll
-    for (int z = 0; z < 3; z++) {
-        const unsigned int vi = tid + 256u * z;
-        uint2 ww = wv[vi], oo;
+    for (int z = 0; z < 2; z++) {
+        const unsigned int vi = warp * 64u + (unsigned int)z * 32u + lane;
+        const uint4 ww = wv[vi];
+        uint4 oo;
         const B *wb = reinterpret_cast<const B*>(&ww);
         B *ob = reinterpret_cast<B*>(&oo);
-        float fv[4];
+        float fv[8];
         float amax = 0.f;
         #pragma unroll
-        for (int k = 0; k < 4; k++) {
-            B bv_o = B(x[4 * z + k] * inv * float(wb[k]));
+        for (int k = 0; k < 8; k++) {
+            const B bv_o = B(x[8 * z + k] * inv * float(wb[k]));
             ob[k] = bv_o;
             const float val = float(bv_o);
             fv[k] = val;
@@ -359,32 +419,41 @@ extern "C" __global__ void nano_transition_nvfp4(
         }
         if (ov) ov[vi] = oo;
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-        unsigned short packed4 = 0u;
-        unsigned char sb0 = 0u;
+        unsigned int packed4 = 0u;
+        unsigned int sb0 = 0u;
         if (amax > 0.f) {
             const float raw0 = fminf(amax * (8.0f / 6.0f), 448.0f);
-            sb0 = (unsigned char)__nv_cvt_float_to_fp8(raw0, __NV_SATFINITE, __NV_E4M3);
-            const float dec0 = (float)(*reinterpret_cast<const __nv_fp8_e4m3*>(&sb0));
-            if (sb0 != 0u) {
+            const unsigned char sb_b = (unsigned char)__nv_cvt_float_to_fp8(raw0, __NV_SATFINITE, __NV_E4M3);
+            sb0 = (unsigned int)sb_b;
+            const float dec0 = (float)(*reinterpret_cast<const __nv_fp8_e4m3*>(&sb_b));
+            if (sb_b != 0u) {
                 const float inv0 = 8.0f / dec0;
-                const unsigned char p0 = __nv_cvt_float2_to_fp4x2(
+                const unsigned int p0 = (unsigned int)__nv_cvt_float2_to_fp4x2(
                     make_float2(fv[0] * inv0, fv[1] * inv0), __NV_E2M1, cudaRoundNearest);
-                const unsigned char p1 = __nv_cvt_float2_to_fp4x2(
+                const unsigned int p1 = (unsigned int)__nv_cvt_float2_to_fp4x2(
                     make_float2(fv[2] * inv0, fv[3] * inv0), __NV_E2M1, cudaRoundNearest);
-                packed4 = (unsigned short)p0 | ((unsigned short)p1 << 8);
+                const unsigned int p2 = (unsigned int)__nv_cvt_float2_to_fp4x2(
+                    make_float2(fv[4] * inv0, fv[5] * inv0), __NV_E2M1, cudaRoundNearest);
+                const unsigned int p3 = (unsigned int)__nv_cvt_float2_to_fp4x2(
+                    make_float2(fv[6] * inv0, fv[7] * inv0), __NV_E2M1, cudaRoundNearest);
+                packed4 = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
             }
         }
         q4v[vi] = packed4;
-        if ((lane & 3u) == 0u) {
-            sf4_out[mx_sf_offset(t, vi >> 2, 192u)] = sb0;
+        const unsigned int sb1 = __shfl_xor_sync(0xffffffffu, sb0, 2);
+        const unsigned int sb2 = __shfl_xor_sync(0xffffffffu, sb0, 4);
+        const unsigned int sb3 = __shfl_xor_sync(0xffffffffu, sb0, 6);
+        if ((lane & 7u) == 0u) {
+            const unsigned int pack4 = sb0 | (sb1 << 8) | (sb2 << 16) | (sb3 << 24);
+            *reinterpret_cast<unsigned int*>(&sf4_out[mx_sf_offset(t, vi >> 1, 192u)]) = pack4;
         }
         if (r2) {
-            uint2 ww2 = w2v[vi], oo2;
+            const uint4 ww2 = w2v[vi];
+            uint4 oo2;
             const B *wb2 = reinterpret_cast<const B*>(&ww2);
             B *ob2 = reinterpret_cast<B*>(&oo2);
             #pragma unroll
-            for (int k = 0; k < 4; k++) ob2[k] = B(y[4 * z + k] * inv2 * float(wb2[k]));
+            for (int k = 0; k < 8; k++) ob2[k] = B(y[8 * z + k] * inv2 * float(wb2[k]));
             o2v[vi] = oo2;
         }
     }
@@ -678,12 +747,18 @@ extern "C" __global__ void nano_gdp_lanes(const B *q,const B *k,const B *v,const
     int h=blockIdx.x, lane=threadIdx.x%32, c=blockIdx.y*8+threadIdx.x/32;
     size_t col=size_t(h*64+c)*128+lane;
     float a[4];
-    for(int i=0;i<4;i++) a[i]=src[col+32*i];
+    for(int i=0;i<4;i++) a[i]=ld_cs_f32(src+col+32*i);
     q+=t*3072; k+=t*9216; v+=t*4608; beta+=t*72; decay+=t*24; y+=t*1536;
+    __shared__ float s_g[2];
+    if (threadIdx.x < 2) {
+        int head = int(threadIdx.x) * H + h;
+        float dt = float(decay[head]) + float(bias[h]);
+        s_g[threadIdx.x] = expf(-expf(float(alog[h])) * (fmaxf(dt, 0.f) + log1pf(expf(-fabsf(dt)))));
+    }
+    __syncthreads();
     for(int row=0;row<2;row++){
         int head=row*H+h;
-        float dt=float(decay[head])+float(bias[h]);
-        float g=expf(-expf(float(alog[h]))*(fmaxf(dt,0.f)+log1pf(expf(-fabsf(dt)))));
+        float g=s_g[row];
         for(int i=0;i<4;i++) a[i]*=g;
         #pragma unroll
         for(int j=0;j<3;j++) {
@@ -697,7 +772,7 @@ extern "C" __global__ void nano_gdp_lanes(const B *q,const B *k,const B *v,const
             for(int i=0;i<4;i++) a[i]=fmaf(d,key[i],a[i]);
         }
         float *dst=(row==0?src:alt)+col;
-        for(int i=0;i<4;i++) dst[32*i]=a[i];
+        for(int i=0;i<4;i++) st_cs_f32(dst + 32*i, a[i]);
         float dot=0,n=0;
         for(int i=0;i<4;i++) {
             float x=float(q[head*128+32*i+lane]); dot+=a[i]*x; n+=x*x;
@@ -721,12 +796,18 @@ extern "C" __global__ void nano_gdp_lanes_k(
     int h=blockIdx.x, lane=threadIdx.x%32, c=blockIdx.y*8+threadIdx.x/32;
     size_t col=size_t(h*64+c)*128+lane;
     float a[4];
-    for(int i=0;i<4;i++) a[i]=src[col+32*i];
+    for(int i=0;i<4;i++) a[i]=ld_cs_f32(src+col+32*i);
     q+=t*3072; k+=t*9216; v+=t*4608; beta+=t*72; decay+=t*24; y+=t*1536;
+    __shared__ float s_g[16];
+    if (threadIdx.x < (unsigned int)step) {
+        int head = int(threadIdx.x) * H + h;
+        float dt = float(decay[head]) + float(bias[h]);
+        s_g[threadIdx.x] = expf(-expf(float(alog[h])) * (fmaxf(dt, 0.f) + log1pf(expf(-fabsf(dt)))));
+    }
+    __syncthreads();
     for(int row=0;row<step;row++) {
         int head=row*H+h;
-        float dt=float(decay[head])+float(bias[h]);
-        float g=expf(-expf(float(alog[h]))*(fmaxf(dt,0.f)+log1pf(expf(-fabsf(dt)))));
+        float g=s_g[row];
         for(int i=0;i<4;i++) a[i]*=g;
         #pragma unroll
         for(int j=0;j<3;j++) {
@@ -740,7 +821,7 @@ extern "C" __global__ void nano_gdp_lanes_k(
             for(int i=0;i<4;i++) a[i]=fmaf(d,key[i],a[i]);
         }
         float *dst=((row==0)?src:((row==1)?alt:(k_snap+size_t(l*step+row)*(NANO_REC/4))))+col;
-        for(int i=0;i<4;i++) dst[32*i]=a[i];
+        for(int i=0;i<4;i++) st_cs_f32(dst + 32*i, a[i]);
         float dot=0,n=0;
         for(int i=0;i<4;i++) {
             float x=float(q[head*128+32*i+lane]); dot+=a[i]*x; n+=x*x;
@@ -787,7 +868,11 @@ extern "C" __global__ void nano_gdp_tree(
             for (int i = 0; i < 4; ++i) a[i] = fmaf(d, key[i], a[i]);
         }
         float *dst = ((row == 0) ? src : (k_snap + size_t(row) * (NANO_REC / 4))) + col;
-        for (int i = 0; i < 4; ++i) dst[32 * i] = a[i];
+        if (row == 0) {
+            for (int i = 0; i < 4; ++i) dst[32 * i] = a[i];
+        } else {
+            for (int i = 0; i < 4; ++i) st_cs_f32(dst + 32 * i, a[i]);
+        }
         float dot = 0, n = 0;
         for (int i = 0; i < 4; ++i) {
             float x = float(q[head * 128 + 32 * i + lane]); dot += a[i] * x; n += x * x;
@@ -968,18 +1053,105 @@ extern "C" __global__ void nano_expert(const B *x,const unsigned char *w,const u
     v=sum32(v);
     if(!(threadIdx.x%32)) out[slot*n+r]=down?B(v):B(act(float(B(v))));
 }
+// Vectorized 96-thread (3 warps x uint4 = 768 BF16s) expert combine + RMSNorm.
 extern "C" __global__ void nano_combine(const B *values,const float *mix,const B *norm,B *out) {
-    int t=blockIdx.x;
-    float a[3]={},n=0;
-    for(int j=0;j<3;j++) {
-        int i=threadIdx.x+256*j;
-        for(int s=10*t;s<10*t+10;s++) a[j]+=mix[s]*float(values[s*768+i]);
-        a[j]=float(B(a[j])); n+=a[j]*a[j];
+    const unsigned int t = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    __shared__ float s_mix[10];
+    if (tid < 10u) s_mix[tid] = mix[10u * t + tid];
+    __syncthreads();
+    float a[8] = {};
+    const uint4 *vbase = reinterpret_cast<const uint4*>(values + (size_t)(10u * t) * 768u) + tid;
+    #pragma unroll
+    for (int s = 0; s < 10; s++) {
+        const float w = s_mix[s];
+        const uint4 raw = vbase[(size_t)s * 96u];
+        const B *vb = reinterpret_cast<const B*>(&raw);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) a[k] = fmaf(w, float(vb[k]), a[k]);
     }
-    float inv=rsqrtf(sum256(n)/768.f+1.e-5f);
-    for(int j=0;j<3;j++) {
-        int i=threadIdx.x+256*j;
-        out[t*768+i]=B(a[j]*inv*float(norm[i]));
+    float n = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        a[k] = float(B(a[k]));
+        n = fmaf(a[k], a[k], n);
+    }
+    const float inv = rsqrtf(sum96(n) / 768.f + 1.e-5f);
+    const uint4 nw = reinterpret_cast<const uint4*>(norm)[tid];
+    const B *nb = reinterpret_cast<const B*>(&nw);
+    uint4 oo;
+    B *ob = reinterpret_cast<B*>(&oo);
+    #pragma unroll
+    for (int k = 0; k < 8; k++) ob[k] = B(a[k] * inv * float(nb[k]));
+    reinterpret_cast<uint4*>(out + (size_t)t * 768u)[tid] = oo;
+}
+// Fused expert combine + RMSNorm + bit-exact cuBLASLt MXFP8 quantization (eliminates t(11) round-trip!).
+// Grid: (ceil_128(m), 1, 1), Block: (96, 1, 1).
+extern "C" __global__ void nano_combine_mxfp8(
+    const B *values, const float *mix, const B *norm,
+    unsigned char *q_out, unsigned char *sf_out, int m
+) {
+    const unsigned int t = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int lane = tid & 31u;
+    if (t >= (unsigned int)m) {
+        if ((lane & 15u) == 0u) {
+            *reinterpret_cast<unsigned int*>(&sf_out[mx_sf_offset(t, tid >> 2, 24u)]) = 0u;
+        }
+        return;
+    }
+    __shared__ float s_mix[10];
+    if (tid < 10u) s_mix[tid] = mix[10u * t + tid];
+    __syncthreads();
+    float a[8] = {};
+    const uint4 *vbase = reinterpret_cast<const uint4*>(values + (size_t)(10u * t) * 768u) + tid;
+    #pragma unroll
+    for (int s = 0; s < 10; s++) {
+        const float w = s_mix[s];
+        const uint4 raw = vbase[(size_t)s * 96u];
+        const B *vb = reinterpret_cast<const B*>(&raw);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) a[k] = fmaf(w, float(vb[k]), a[k]);
+    }
+    float n = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        a[k] = float(B(a[k]));
+        n = fmaf(a[k], a[k], n);
+    }
+    const float inv = rsqrtf(sum96(n) / 768.f + 1.e-5f);
+    const uint4 nw = reinterpret_cast<const uint4*>(norm)[tid];
+    const B *nb = reinterpret_cast<const B*>(&nw);
+    float fv[8];
+    float amax = 0.f;
+    #pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const float val = float(B(a[k] * inv * float(nb[k])));
+        fv[k] = val;
+        amax = fmaxf(amax, mx_abs_clamped(val));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    const int e = mx_e8m0_exponent(amax);
+    const float inv_s = mx_inv_scale(e);
+    const unsigned int p_lo =
+        (unsigned int)mx_e4m3(fv[0], inv_s)
+        | ((unsigned int)mx_e4m3(fv[1], inv_s) << 8)
+        | ((unsigned int)mx_e4m3(fv[2], inv_s) << 16)
+        | ((unsigned int)mx_e4m3(fv[3], inv_s) << 24);
+    const unsigned int p_hi =
+        (unsigned int)mx_e4m3(fv[4], inv_s)
+        | ((unsigned int)mx_e4m3(fv[5], inv_s) << 8)
+        | ((unsigned int)mx_e4m3(fv[6], inv_s) << 16)
+        | ((unsigned int)mx_e4m3(fv[7], inv_s) << 24);
+    reinterpret_cast<uint2*>(q_out + (size_t)t * 768u)[tid] = make_uint2(p_lo, p_hi);
+    const unsigned int sb = (unsigned int)(e + 127);
+    const unsigned int sb1 = __shfl_xor_sync(0xffffffffu, sb, 4);
+    const unsigned int sb2 = __shfl_xor_sync(0xffffffffu, sb, 8);
+    const unsigned int sb3 = __shfl_xor_sync(0xffffffffu, sb, 12);
+    if ((lane & 15u) == 0u) {
+        const unsigned int pack4 = sb | (sb1 << 8) | (sb2 << 16) | (sb3 << 24);
+        *reinterpret_cast<unsigned int*>(&sf_out[mx_sf_offset(t, tid >> 2, 24u)]) = pack4;
     }
 }
 // Learned LayerNorm for the DSA indexer. In-place supported.

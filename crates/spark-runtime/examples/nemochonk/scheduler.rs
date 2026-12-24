@@ -41,6 +41,7 @@ struct Slot {
     key: Option<Key>,
     snapshot: P,
     touched: u64,
+    mtp_primed: bool,
 }
 pub(super) struct Scheduler {
     slots: Vec<Slot>,
@@ -61,10 +62,11 @@ impl Scheduler {
                     key: None,
                     snapshot: e.gpu.alloc(REC)?,
                     touched: 0,
+                    mtp_primed: false,
                 });
             }
         }
-        let default_quantum = if e.w.nv4.is_empty() { 3072 } else { 8192 };
+        let default_quantum = if e.w.nv4.is_empty() { 3072 } else { 4096 };
         let quantum = std::env::var("NANO_PREFILL_QUANTUM")
             .ok()
             .map(|v| v.parse::<usize>())
@@ -82,7 +84,10 @@ impl Scheduler {
     }
     fn spill(&mut self, s: &Session<'_>, i: usize) {
         let slot = &mut self.slots[i];
+        let primed = slot.mtp_primed;
+        slot.mtp_primed = false;
         if let (Some(d), Some(k)) = (&mut self.disk, slot.key.take())
+            && primed
             && let Err(err) = d.save(&s.engine, i, slot.snapshot, &k)
         {
             eprintln!("Nano cache write skipped: {err:#}");
@@ -132,9 +137,13 @@ impl Scheduler {
                 .map(|(i, v)| {
                     (
                         i,
-                        v.key
-                            .as_ref()
-                            .map_or(0, |k| k.matches(a.scope.as_deref(), &key.ids)),
+                        if v.mtp_primed || req.max_tokens == 1 {
+                            v.key
+                                .as_ref()
+                                .map_or(0, |k| k.matches(a.scope.as_deref(), &key.ids))
+                        } else {
+                            0
+                        },
                     )
                 })
                 .max_by_key(|(i, hit)| {
@@ -163,6 +172,17 @@ impl Scheduler {
             let slot = &mut self.slots[i];
 
             let mut pos = cached;
+            if pos > 0
+                && pos <= 512
+                && a.req.max_tokens > 1
+                && let Some(df2) = &s.engine.dflash2
+                && !df2.has_prefix(i, pos)
+            {
+                // Previous long generation wrapped DFlash2's circular KV cache over [0..pos);
+                // re-prefill this small (<= 512 tok, ~4 ms) prompt prefix so DFlash2 keeps full
+                // prompt context instead of losing ~25-30 tok/s across the entire generation.
+                pos = 0;
+            }
             if pos == 0
                 && let Some(d) = &mut self.disk
             {
@@ -185,6 +205,11 @@ impl Scheduler {
                 }
             }
             slot.key = Some(key);
+            if pos == 0 {
+                slot.mtp_primed = false;
+            } else if cached == 0 {
+                slot.mtp_primed = true;
+            }
             slot.job = Some(Work {
                 tag: a.tag,
                 start,
@@ -278,7 +303,9 @@ impl Scheduler {
         s.engine.seg_meta.clear();
         s.engine.seg_meta.extend_from_slice(segs);
         s.engine.skip_e3_fuse = prime_toks.is_none() && seg_ends.iter().all(|&(_, need)| !need);
+        s.engine.skip_last_ffn = score == 0 && prime_toks.is_none() && !s.engine.capture_taps;
         let res = profile::run(m, g.default_stream(), || s.engine.trunk(m, indexed));
+        s.engine.skip_last_ffn = false;
         s.engine.skip_e3_fuse = false;
         s.engine.capture_taps = false;
         s.engine.capture_tap_off = 0;
@@ -389,7 +416,16 @@ impl Scheduler {
                 segs.push([i, p, tok0, len]);
                 seg_ends.push((ids.len(), req.max_tokens > 1));
             }
-            Self::run_packed(s, &toks, &pos_cmd, &segs, &seg_ends, Some(&prime), 0)?;
+            let need_prime = seg_ends.iter().any(|&(_, need)| need);
+            Self::run_packed(
+                s,
+                &toks,
+                &pos_cmd,
+                &segs,
+                &seg_ends,
+                if need_prime { Some(&prime) } else { None },
+                0,
+            )?;
             let g = s.engine.gpu;
             let stream = g.default_stream();
             for (&(i, _, _, stop, _), &len) in active.iter().zip(&take) {
@@ -400,6 +436,7 @@ impl Scheduler {
                 let w = slot.job.as_mut().unwrap();
                 w.pos += len;
                 if w.pos == stop {
+                    slot.mtp_primed = w.lane.req.max_tokens > 1;
                     g.copy_d2d_async(
                         s.engine.recurrent.offset(i * REC),
                         slot.snapshot,
@@ -421,19 +458,6 @@ impl Scheduler {
             }
         }
         if !ready.is_empty() {
-            let mut toks = Vec::with_capacity(ready.len());
-            let mut pos_cmd = Vec::with_capacity(2 + 2 * ready.len());
-            pos_cmd.extend([(-100i32) as u32, bank as u32]);
-            let mut segs = Vec::with_capacity(ready.len());
-            let mut seg_ends = Vec::with_capacity(ready.len());
-            for (k, &(i, end)) in ready.iter().enumerate() {
-                let req = &self.slots[i].job.as_ref().unwrap().lane.req;
-                let ids = &req.ids;
-                toks.push(ids[end]);
-                pos_cmd.extend([i as u32, end as u32]);
-                segs.push([i, end, k, 1]);
-                seg_ends.push((ids.len(), req.max_tokens > 1));
-            }
             let specs: Vec<_> = ready
                 .iter()
                 .map(|&(i, _)| self.slots[i].job.as_ref().unwrap().lane.req.sample)
@@ -443,25 +467,87 @@ impl Scheduler {
                 let p = sampling::pack_params(&specs)?;
                 s.engine.gpu.copy_h2d(&p, s.engine.sample_params)?;
             }
-            Self::run_packed(
-                s,
-                &toks,
-                &pos_cmd,
-                &segs,
-                &seg_ends,
-                None,
-                if any_sample { 2 } else { 1 },
-            )?;
-            let g = s.engine.gpu;
-            let stream = g.default_stream();
-            for (k, &(i, _)) in ready.iter().enumerate() {
-                g.copy_d2d_async(
-                    s.engine.mtp_hidden_src().offset(k * 6144),
-                    s.engine.slot(25).offset(i * 6144),
-                    6144,
-                    stream,
+            let use_graph = ready.len() <= 8
+                && s.engine.e3_taps.is_null()
+                && !s.engine.gpu.debug_sync_kernels();
+            if use_graph {
+                let n = ready.len();
+                let mut toks = Vec::with_capacity(n);
+                let mut pos_cmd = Vec::with_capacity(2 + 4 * n);
+                pos_cmd.extend([(-1i32) as u32, bank as u32]);
+                let mut indexed = false;
+                let mut need_df2 = false;
+                for &(i, end) in &ready {
+                    let req = &self.slots[i].job.as_ref().unwrap().lane.req;
+                    toks.push(req.ids[end]);
+                    pos_cmd.extend([i as u32, end as u32, 0u32, 0u32]);
+                    if end + 1 > 2048 {
+                        indexed = true;
+                    }
+                    if req.max_tokens > 1 {
+                        need_df2 = true;
+                    }
+                }
+                need_df2 &= s.engine.dflash2.is_some();
+                s.upload(&toks)?;
+                let pos_bytes: Vec<u8> = pos_cmd.iter().flat_map(|v| v.to_le_bytes()).collect();
+                s.engine.gpu.copy_h2d(&pos_bytes, s.engine.pos())?;
+                let mode: u16 = match (any_sample, need_df2) {
+                    (false, false) => 201,
+                    (true, false) => 202,
+                    (false, true) => 203,
+                    (true, true) => 204,
+                };
+                s.lane_graph(n, indexed, mode)?;
+                if let Some(df2) = &mut s.engine.dflash2 {
+                    let g = s.engine.gpu;
+                    for (k, &(i, end)) in ready.iter().enumerate() {
+                        let req = &self.slots[i].job.as_ref().unwrap().lane.req;
+                        if req.max_tokens <= 1 {
+                            df2.set_lane_window(i, end + 1);
+                        } else {
+                            if df2.lane_ctx_len[i] != end {
+                                df2.set_lane_window(i, end);
+                            }
+                            df2.ingest_taps(g, i, k, 1)?;
+                        }
+                    }
+                }
+            } else {
+                let mut toks = Vec::with_capacity(ready.len());
+                let mut pos_cmd = Vec::with_capacity(2 + 2 * ready.len());
+                pos_cmd.extend([(-100i32) as u32, bank as u32]);
+                let mut segs = Vec::with_capacity(ready.len());
+                let mut seg_ends = Vec::with_capacity(ready.len());
+                for (k, &(i, end)) in ready.iter().enumerate() {
+                    let req = &self.slots[i].job.as_ref().unwrap().lane.req;
+                    let ids = &req.ids;
+                    toks.push(ids[end]);
+                    pos_cmd.extend([i as u32, end as u32]);
+                    segs.push([i, end, k, 1]);
+                    seg_ends.push((ids.len(), req.max_tokens > 1));
+                }
+                Self::run_packed(
+                    s,
+                    &toks,
+                    &pos_cmd,
+                    &segs,
+                    &seg_ends,
+                    None,
+                    if any_sample { 2 } else { 1 },
                 )?;
+                let g = s.engine.gpu;
+                let stream = g.default_stream();
+                for (k, &(i, _)) in ready.iter().enumerate() {
+                    g.copy_d2d_async(
+                        s.engine.mtp_hidden_src().offset(k * 6144),
+                        s.engine.slot(25).offset(i * 6144),
+                        6144,
+                        stream,
+                    )?;
+                }
             }
+            let g = s.engine.gpu;
             let mut raw = vec![0u8; ready.len() * 4];
             g.copy_d2h(s.engine.token(), &mut raw)?;
             for (&(i, _), chunk) in ready.iter().zip(raw.chunks_exact(4)) {

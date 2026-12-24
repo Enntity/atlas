@@ -74,7 +74,7 @@ pub(super) fn quantize_nv4_mse(
         w.nv4_tiled.insert(key.clone(), (wt, st));
     }
     if (key.ends_with(".shared_experts.w2.weight") || key.ends_with(".ffn.ffn.w2.weight"))
-        && std::env::var("NANO_SPARSE_NV4_W2").as_deref() == Ok("1")
+        && std::env::var("NANO_SPARSE_NV4_W2").as_deref() != Ok("0")
         && n.is_multiple_of(128)
         && k.is_multiple_of(64)
         && inner.is_multiple_of(32)
@@ -165,7 +165,7 @@ pub(super) fn quantize_nv4_dual_mx(
         &[n as u32, k as u32],
     )?;
     if (key.ends_with(".shared_experts.w2.weight") || key.ends_with(".ffn.ffn.w2.weight"))
-        && std::env::var("NANO_SPARSE_NV4_W2").as_deref() == Ok("1")
+        && std::env::var("NANO_SPARSE_NV4_W2").as_deref() != Ok("0")
         && n.is_multiple_of(128)
         && k.is_multiple_of(64)
         && inner.is_multiple_of(32)

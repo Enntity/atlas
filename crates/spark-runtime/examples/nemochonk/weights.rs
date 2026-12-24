@@ -417,7 +417,8 @@ impl Weights {
             for b in blocks.iter().filter(|b| !b.sparse) {
                 let wb = weights.at(&format!("layers.{}.attention.w_beta.weight", b.idx));
                 let wd = weights.at(&format!("layers.{}.attention.w_decay.weight", b.idx));
-                let wbd = gpu.alloc(96 * 3072 * 2)?;
+                let wbd = gpu.alloc(128 * 3072 * 2)?;
+                gpu.memset_async(wbd.offset(96 * 3072 * 2), 0, 32 * 3072 * 2, stream)?;
                 gpu.copy_d2d_async(wb, wbd, 72 * 3072 * 2, stream)?;
                 gpu.copy_d2d_async(wd, wbd.offset(72 * 3072 * 2), 24 * 3072 * 2, stream)?;
                 weights
@@ -461,7 +462,11 @@ impl Weights {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(99);
-            let nv4_sparse_attn = std::env::var("NANO_NV4_SPARSE_ATTN").as_deref() == Ok("1");
+            let prefill_mx_dense_max: usize = std::env::var("NANO_PREFILL_MX_DENSE_MAX")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(99);
+            let nv4_sparse_attn = std::env::var("NANO_NV4_SPARSE_ATTN").as_deref() != Ok("0");
             let mtp_nv4 = draft && std::env::var("NANO_MTP_NV4").as_deref() != Ok("0");
             let mut mx_shapes = Vec::new();
             for (base, blocks_cnt) in scales {
@@ -494,7 +499,7 @@ impl Weights {
                             || key.starts_with("layers.3.ffn.ffn.")));
                 let dual_mx = !is_mtp
                     && ((is_sparse_attn && nv4_sparse_attn)
-                        || (is_dense_ffn && (prefill_mx & 2) != 0)
+                        || (is_dense_ffn && (prefill_mx & 2) != 0 && layer_idx < prefill_mx_dense_max)
                         || (is_shared
                             && ((prefill_mx & 8) != 0
                                 || ((prefill_mx & 16) != 0 && layer_idx < 10)
@@ -527,6 +532,21 @@ impl Weights {
                         } else {
                             quantize_nv4_mse(gpu, &mut weights, key, n, k)?;
                         }
+                    }
+                    let wbd_src_key = format!("layers.{}.attention.w_bd.weight", b.idx);
+                    if weights.has(&wbd_src_key)
+                        && std::env::var("NANO_WBD_NV4").as_deref() != Ok("0")
+                    {
+                        let wbd_nv4_key = format!("layers.{}.attention.w_bd_nv4.weight", b.idx);
+                        let wbd_copy = gpu.alloc(128 * 3072 * 2)?;
+                        gpu.copy_d2d_async(
+                            weights.at(&wbd_src_key),
+                            wbd_copy,
+                            128 * 3072 * 2,
+                            gpu.default_stream(),
+                        )?;
+                        weights.ptrs.insert(wbd_nv4_key.clone(), wbd_copy);
+                        quantize_nv4_mse(gpu, &mut weights, wbd_nv4_key, 128, 3072)?;
                     }
                 }
                 if b.ffn == Some(b'E') {

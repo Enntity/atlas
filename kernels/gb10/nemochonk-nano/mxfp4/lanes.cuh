@@ -409,6 +409,37 @@ extern "C" __global__ void nano_tree_prep_prime(
     }
 }
 
+// Fused single-pass MTP KV prime for Tree-DFlash2: primes P-1 (prev[slot], anchor p[4])
+// AND P..P+a-1 (winning tree path) in ONE prime(S) call, eliminating the separate prime(1)
+// at the start of verify_df2_tree while keeping MTP layer-0 KV + prev[slot] 100% exact.
+// Grid: (1, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void nano_tree_prep_prime_all(
+    const B *x, B *prev, B *prime, int *ids, int *p, const int *win_path, int S
+) {
+    int slot = p[2], t = threadIdx.x;
+    int a = ids[NANO_OUT_OFF];
+    int leaf = win_path[a];
+    for (int j = t; j < D; j += 256) {
+        B h_prev = prev[slot * D + j];
+        prime[j] = h_prev;
+        prev[slot * D + j] = x[leaf * D + j];
+        for (int r = 1; r < S; ++r) {
+            int src_r = win_path[(r - 1) < a ? (r - 1) : a];
+            prime[r * D + j] = x[src_r * D + j];
+        }
+    }
+    if (t == 0) {
+        p[0] = -S;
+        p[3] = p[3] - 1;
+        int t0 = p[4];
+        ids[0] = unsigned(t0) < 262144u ? t0 : 0;
+        for (int r = 1; r < S; ++r) {
+            int tok = ids[NANO_OUT_OFF + 1 + ((r - 1) < a ? (r - 1) : a)];
+            ids[r] = unsigned(tok) < 262144u ? tok : 0;
+        }
+    }
+}
+
 // Linear DFlash2 equivalent of nano_tree_prep_prime: preserves MTP KV + prev[slot] = x[a].
 // Grid: (1, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void nano_df2_prep_prime(
