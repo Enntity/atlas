@@ -89,15 +89,41 @@ impl Engine<'_> {
             .launch(self.gpu.default_stream())
     }
 
+    fn nv4_chunk_m() -> u32 {
+        static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *CHUNK.get_or_init(|| {
+            std::env::var("NANO_NV4_CHUNK_M")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|v| (v / 128) * 128)
+                .unwrap_or(8192)
+        })
+    }
+
+    fn nv4_proj_chunk_m() -> u32 {
+        static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *CHUNK.get_or_init(|| {
+            std::env::var("NANO_NV4_PROJ_CHUNK_M")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|v| (v / 128) * 128)
+                .unwrap_or(4096)
+        })
+    }
+
+    fn mx_chunk_m() -> u32 {
+        static CHUNK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *CHUNK.get_or_init(|| {
+            std::env::var("NANO_MX_CHUNK_M")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .map(|v| (v / 128) * 128)
+                .unwrap_or(4096)
+        })
+    }
+
     pub(super) fn nv_w4a4_gemm(&self, w: P, sf: P, scale2: f32, y: P, [m, n, k]: [u32; 3]) -> Result<()> {
-        spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned(
-            [self.slot(14).0, self.slot(16).0],
-            [w.0, sf.offset(n as usize * k as usize / 16).0],
-            y.0,
-            [m, n, k],
-            scale2 / ACT_G0,
-            self.gpu.default_stream(),
-        )
+        self.nv_w4a4_gemm_beta(w, sf, scale2, y, [m, n, k], 0.0)
     }
 
     fn nv_w4a4_gemm_2term(&self, w: P, sf: P, scale2: f32, y: P, [m, n, k]: [u32; 3]) -> Result<()> {
@@ -133,14 +159,41 @@ impl Engine<'_> {
         [m, n, k]: [u32; 3],
         beta: f32,
     ) -> Result<()> {
+        let stream = self.gpu.default_stream();
+        let w_sf = sf.offset(n as usize * k as usize / 16).0;
+        let chunk = if n <= 4096 {
+            Self::nv4_proj_chunk_m()
+        } else {
+            Self::nv4_chunk_m()
+        };
+        if chunk > 0 && m > chunk {
+            let mut base = 0u32;
+            while base < m {
+                let rows = (m - base).min(chunk);
+                spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned_beta(
+                    [
+                        self.slot(14).offset(base as usize * (k as usize / 2)).0,
+                        self.slot(16).offset(base as usize * (k as usize / 16)).0,
+                    ],
+                    [w.0, w_sf],
+                    y.offset(base as usize * n as usize * 2).0,
+                    [rows, n, k],
+                    scale2 / ACT_G0,
+                    beta,
+                    stream,
+                )?;
+                base += rows;
+            }
+            return Ok(());
+        }
         spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned_beta(
             [self.slot(14).0, self.slot(16).0],
-            [w.0, sf.offset(n as usize * k as usize / 16).0],
+            [w.0, w_sf],
             y.0,
             [m, n, k],
             scale2 / ACT_G0,
             beta,
-            self.gpu.default_stream(),
+            stream,
         )
     }
 
@@ -224,25 +277,80 @@ impl Engine<'_> {
                 .arg_u32(m)
                 .arg_u32(768)
                 .launch(self.gpu.default_stream())?;
-            launch(
-                self.gpu,
-                "nano_w4",
-                "nano_w4a4_up_ares16",
-                [(4096 / (16 * 128)) * 2, tiles, 1],
-                256,
-                &[
-                    x_codes,
-                    x_sf,
-                    w("experts.w1.weight"),
-                    w("experts.w1.weight_scale"),
-                    t(20),
-                    t(9),
-                ],
-                &[m, 4096, 768],
-            )?;
+            if std::env::var("NANO_MOE_UP_BN256").as_deref() != Ok("0") {
+                KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", "nano_w4a4_up_bm128_bn256")?)
+                    .grid([1, tiles, 1])
+                    .block([512, 1, 1])
+                    .shared_mem(92672)
+                    .arg_ptr(x_codes)
+                    .arg_ptr(x_sf)
+                    .arg_ptr(w("experts.w1.weight"))
+                    .arg_ptr(w("experts.w1.weight_scale"))
+                    .arg_ptr(t(20))
+                    .arg_ptr(t(9))
+                    .arg_u32(m)
+                    .arg_u32(4096)
+                    .arg_u32(768)
+                    .launch(self.gpu.default_stream())?;
+            } else {
+                launch(
+                    self.gpu,
+                    "nano_w4",
+                    "nano_w4a4_up_ares16",
+                    [(4096 / (16 * 128)) * 2, tiles, 1],
+                    256,
+                    &[
+                        x_codes,
+                        x_sf,
+                        w("experts.w1.weight"),
+                        w("experts.w1.weight_scale"),
+                        t(20),
+                        t(9),
+                    ],
+                    &[m, 4096, 768],
+                )?;
+            }
             profile::mark("expert_down")?;
             let mid_codes = t(9);
             let mid_sf = mid_codes.offset(m as usize * 10 * (4096 / 2));
+            if self.moe_down_red_active(f, m) {
+                self.gpu.memset_async(t(11), 0, m as usize * 768 * 2, self.gpu.default_stream())?;
+                return KernelLaunch::new(
+                    self.gpu,
+                    self.gpu.kernel("nano_w4", "nano_w4a4_down_col_bn256_red")?,
+                )
+                .grid([768 / 256, tiles, 1])
+                .block([512, 1, 1])
+                .shared_mem(86016)
+                .arg_ptr(mid_codes)
+                .arg_ptr(mid_sf)
+                .arg_ptr(w("experts.w2.weight"))
+                .arg_ptr(w("experts.w2.weight_scale"))
+                .arg_ptr(t(20))
+                .arg_ptr(t(7))
+                .arg_ptr(t(11))
+                .arg_u32(768)
+                .arg_u32(4096)
+                .launch(self.gpu.default_stream());
+            }
+            if std::env::var("NANO_MOE_DOWN_BN256").as_deref() != Ok("0") {
+                return KernelLaunch::new(
+                    self.gpu,
+                    self.gpu.kernel("nano_w4", "nano_w4a4_down_col_bn256")?,
+                )
+                .grid([768 / 256, tiles, 1])
+                .block([512, 1, 1])
+                .shared_mem(86016)
+                .arg_ptr(mid_codes)
+                .arg_ptr(mid_sf)
+                .arg_ptr(w("experts.w2.weight"))
+                .arg_ptr(w("experts.w2.weight_scale"))
+                .arg_ptr(t(20))
+                .arg_ptr(t(10))
+                .arg_u32(768)
+                .arg_u32(4096)
+                .launch(self.gpu.default_stream());
+            }
             return launch(
                 self.gpu,
                 "nano_w4",
@@ -473,6 +581,75 @@ impl Engine<'_> {
             .and_then(|n| n.parse::<usize>().ok())
             .unwrap_or(0);
         layer >= self.w.w4a4_gdp_min_layer
+    }
+
+    pub(super) fn nv_gdp_qkv_fused(&self, a: &str, m: u32, prequant: bool) -> Result<[f32; 4]> {
+        profile::mark("nvfp4_qkv")?;
+        let &(w_all, sf_lt, s2_v, ratios) = &self.w.gdp_qkv_fused[a];
+        let w4_min_m = std::env::var("NANO_W4A4_MIN_M")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1024);
+        let use_1term = self.w.w4a4_2term == 0
+            || (self.w.w4a4_2term == 3 && m >= w4_min_m)
+            || ((self.w.w4a4_2term == 2 || self.w.w4a4_2term == 4)
+                && self.gdp_w4a4(&format!("{a}.wq.weight")));
+        let stream = self.gpu.default_stream();
+        if use_1term {
+            if !prequant {
+                self.pack4_lt(self.slot(2), m, 3072, false)?;
+            }
+            let chunk = Self::nv4_chunk_m();
+            if chunk > 0 && m > chunk {
+                let mut base = 0u32;
+                while base < m {
+                    let rows = (m - base).min(chunk);
+                    spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned(
+                        [
+                            self.slot(14).offset(base as usize * (3072 / 2)).0,
+                            self.slot(16).offset(base as usize * (3072 / 16)).0,
+                        ],
+                        [w_all.0, sf_lt.0],
+                        self.slot(5).offset(base as usize * 18560 * 2).0,
+                        [rows, 18560, 3072],
+                        s2_v / ACT_G0,
+                        stream,
+                    )?;
+                    base += rows;
+                }
+            } else {
+                spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned(
+                    [self.slot(14).0, self.slot(16).0],
+                    [w_all.0, sf_lt.0],
+                    self.slot(5).0,
+                    [m, 18560, 3072],
+                    s2_v / ACT_G0,
+                    stream,
+                )?;
+            }
+        } else {
+            self.pack4_2term(self.slot(2), m, 3072, false)?;
+            let (x0, sf0, x1, sf1) = self.nv_act_ptrs(m, 3072);
+            spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned_beta(
+                [x0.0, sf0.0],
+                [w_all.0, sf_lt.0],
+                self.slot(5).0,
+                [m, 18560, 3072],
+                s2_v / ACT_G0,
+                0.0,
+                stream,
+            )?;
+            spark_runtime::cublaslt::nvfp4_gemm_act_weight_t_pinned_beta(
+                [x1.0, sf1.0],
+                [w_all.0, sf_lt.0],
+                self.slot(5).0,
+                [m, 18560, 3072],
+                s2_v / ACT_G1,
+                1.0,
+                stream,
+            )?;
+        }
+        Ok(ratios)
     }
 
     pub(super) fn nv_qkv(
@@ -776,16 +953,40 @@ impl Engine<'_> {
         )
     }
 
-    pub(super) fn mx_product(&self, (weight, scale): (P, P), y: P, shape: [u32; 3]) -> Result<()> {
+    pub(super) fn mx_product_from(
+        &self,
+        x_q: P,
+        x_sf: P,
+        (weight, scale): (P, P),
+        y: P,
+        [m, n, k]: [u32; 3],
+    ) -> Result<()> {
+        let stream = self.gpu.default_stream();
+        let chunk = Self::mx_chunk_m();
+        if chunk > 0 && m > chunk {
+            let mut base = 0u32;
+            while base < m {
+                let rows = (m - base).min(chunk);
+                spark_runtime::cublaslt::fp8_gemm_act_weight_t_mx_pinned(
+                    x_q.offset(base as usize * k as usize).0,
+                    x_sf.offset(base as usize * (k as usize / 32)).0,
+                    weight.0,
+                    scale.0,
+                    y.offset(base as usize * n as usize * 2).0,
+                    [rows, n, k],
+                    stream,
+                )?;
+                base += rows;
+            }
+            return Ok(());
+        }
         spark_runtime::cublaslt::fp8_gemm_act_weight_t_mx_pinned(
-            self.slot(14).0,
-            self.slot(15).0,
-            weight.0,
-            scale.0,
-            y.0,
-            shape,
-            self.gpu.default_stream(),
+            x_q.0, x_sf.0, weight.0, scale.0, y.0, [m, n, k], stream,
         )
+    }
+
+    pub(super) fn mx_product(&self, (weight, scale): (P, P), y: P, shape: [u32; 3]) -> Result<()> {
+        self.mx_product_from(self.slot(14), self.slot(15), (weight, scale), y, shape)
     }
 
     pub(super) fn proj(&self, key: &str, x: P, y: P, m: u32, n: u32, k: u32) -> Result<()> {

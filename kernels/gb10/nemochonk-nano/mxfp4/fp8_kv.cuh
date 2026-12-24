@@ -125,6 +125,20 @@ extern "C" __global__ void nano_cache_fp8(
     store_fp8_row(k + (size_t)r * 256u, v + (size_t)r * 256u, ik + (size_t)r * 128u, sb, tp & 63);
 }
 
+// Strided variant for fused [m, 4608] Sparse QKV layout (q=0..4095, k=4096..4351, v=4352..4607).
+// Grid: (m, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void nano_cache_fp8_strided(
+    const B* __restrict__ qkv, const B* __restrict__ ik,
+    unsigned char* __restrict__ cache, const int* __restrict__ pos
+) {
+    using namespace nano_fp8_kv;
+    const int r = blockIdx.x;
+    const int tp = nano_pos(pos, r);
+    unsigned char* sb = cache + bank_off(pos, r) + (size_t)(tp >> 6) * BLK_BYTES;
+    const B* row = qkv + (size_t)r * 4608u;
+    store_fp8_row(row + 4096u, row + 4352u, ik + (size_t)r * 128u, sb, tp & 63);
+}
+
 // Quantize and write S <= 16 tree rows into per-layer scratch super-block at row_off + r.
 // Grid: (m, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void nano_cache_tree_fp8(
@@ -1384,21 +1398,32 @@ extern "C" __global__ void nano_window_select_bf16(
 //   - 64 keys/chunk (32 chunks vs 64): zero Q@K^T split-K, 3.3x fewer barriers (3 vs 10 per 64 keys)
 //   - Native FP8 mma.sync.m16n8k32.e4m3.e4m3 for BOTH Q@K^T AND P@V (2x MMA throughput, 0 cvt.f16!)
 //   - 4x4 warp-shuffle LDS.U32 + PRMT byte transpose of s_v (4x fewer SMEM loads, 0 bank conflicts)
-//   - Overlaps V[ch] + load_tok(ch+1) behind Q@K^T and K[ch+1] behind Softmax + P@V
+//   - L2-pinning cache policy: ld.global.cs on streaming q & ids, st.global.cs on out/q_out,
+//     cp.async.cg on K & V so 805 MB of streaming q/ids/out never evict the 17 MB K+V working set!
+//   - Optional fused bit-exact cuBLASLt MXFP8 epilogue (OUT_MXFP8=true) eliminating t(17) round-trip.
 //   - 43,904 B static SMEM <= 48 KB (2 CTAs/SM = 512 threads/SM, 0 spills)
-// Grid: (1, m, 1), Block: (256, 1, 1).
-extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8(
+template <bool OUT_MXFP8, bool Q_STRIDED = false>
+__device__ __forceinline__ void nano_online_mqa_fp8_impl(
     const B* __restrict__ q,
     const unsigned char* __restrict__ cache,
     const int* __restrict__ ids,
     const int* __restrict__ pos,
-    B* __restrict__ out
+    B* __restrict__ out,
+    unsigned char* __restrict__ q_out,
+    unsigned char* __restrict__ sf_out,
+    int m_rows
 ) {
     using namespace nano_fp8_kv;
     const int t = blockIdx.y;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, c = lane & 3, g = lane >> 2;
+    if constexpr (OUT_MXFP8) {
+        if (t >= m_rows) {
+            if (tid < 128) sf_out[mx_sf_offset((unsigned int)t, (unsigned int)tid, 128u)] = 0u;
+            return;
+        }
+    }
     const int visible = nano_pos(pos, t) + 1;
     cache += bank_off(pos, t);
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, c = lane & 3, g = lane >> 2;
 
     __shared__ __align__(16) unsigned char s_k[64][256];      // 16,384 B (XOR swizzled)
     __shared__ __align__(16) unsigned char s_v[64][256];      // 16,384 B (XOR swizzled)
@@ -1413,15 +1438,16 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8(
 
     if (tid < 16) { max0[tid] = -INFINITY; den[tid] = 0.f; }
 
-    // Quantize Q[16][256] once per query block into XOR-swizzled s_q[16][256].
+    // Quantize Q[16][256] once per query block into XOR-swizzled s_q[16][256] (streaming ld.cs).
     {
         const int h = tid >> 4, q16 = tid & 15;
-        const uint4* qp = reinterpret_cast<const uint4*>(q + (size_t)(t * 16 + h) * 256u + q16 * 16);
+        const size_t q_row_off = Q_STRIDED ? ((size_t)t * 4608u + (size_t)h * 256u) : ((size_t)(t * 16 + h) * 256u);
+        const uint4* qp = reinterpret_cast<const uint4*>(q + q_row_off + q16 * 16);
         float vals[16];
         float amax = 0.f;
         #pragma unroll
         for (int u = 0; u < 2; ++u) {
-            const uint4 raw = qp[u];
+            const uint4 raw = ld_cs_u4(&qp[u]);
             const __nv_bfloat162* hb = reinterpret_cast<const __nv_bfloat162*>(&raw);
             #pragma unroll
             for (int m = 0; m < 4; ++m) {
@@ -1449,14 +1475,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8(
         *reinterpret_cast<uint4*>(&s_q[h][(q16 ^ (h & 7)) << 4]) = make_uint4(w[0], w[1], w[2], w[3]);
     }
 
-    auto cp16_ca = [](void* dst, const void* src) __attribute__((always_inline)) {
+    auto cp16_cg = [](void* dst, const void* src) __attribute__((always_inline)) {
         const unsigned int d = (unsigned int)__cvta_generic_to_shared(dst);
-        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(d), "l"(src));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(d), "l"(src));
+    };
+    auto ld_cs_i32 = [](const int* p) __attribute__((always_inline)) -> int {
+        int v;
+        asm volatile("ld.global.cs.s32 %0, [%1];" : "=r"(v) : "l"(p));
+        return v;
     };
     auto load_tok = [&](int slot, int ch, int count) __attribute__((always_inline)) {
         if (tid < 64) {
             const int j = 64 * ch + min(tid, count - 1);
-            const int tok = (visible > 2048) ? ids[(size_t)t * 2048u + j] : j;
+            const int tok = (visible > 2048) ? ld_cs_i32(ids + (size_t)t * 2048u + j) : j;
             s_tok[slot][tid] = tok;
             const unsigned char* sb = cache + (size_t)(tok >> 6) * BLK_BYTES;
             const int o = tok & 63;
@@ -1470,7 +1501,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8(
             const int r = idx >> 4, c16 = idx & 15;
             const int tok = s_tok[slot][r];
             const unsigned char* src = cache + (size_t)(tok >> 6) * BLK_BYTES + OFF_K + (size_t)(tok & 63) * 256u + (c16 << 4);
-            cp16_ca(&s_k[r][(c16 ^ (r & 7)) << 4], src);
+            cp16_cg(&s_k[r][(c16 ^ (r & 7)) << 4], src);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -1480,7 +1511,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8(
             const int r = idx >> 4, c16 = idx & 15;
             const int tok = s_tok[slot][r];
             const unsigned char* src = cache + (size_t)(tok >> 6) * BLK_BYTES + OFF_V + (size_t)(tok & 63) * 256u + (c16 << 4);
-            cp16_ca(&s_v[r][(c16 ^ (r & 7)) << 4], src);
+            cp16_cg(&s_v[r][(c16 ^ (r & 7)) << 4], src);
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -1642,15 +1673,87 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8(
         }
     }
 
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
+    if constexpr (OUT_MXFP8) {
+        __syncthreads();
         #pragma unroll
-        for (int z = 0; z < 4; ++z) {
-            const int h = g + 8 * (z >> 1);
-            out[(size_t)(t * 16 + h) * 256u + warp * 32 + j * 8 + 2 * c + (z & 1)] =
-                B(result[j][z] / den[h]);
+        for (int hi = 0; hi < 2; ++hi) {
+            const int h = g + hi * 8;
+            const float d_h = den[h];
+            float v[8], amax = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float v0 = float(B(result[j][hi * 2 + 0] / d_h));
+                const float v1 = float(B(result[j][hi * 2 + 1] / d_h));
+                v[j * 2 + 0] = v0;
+                v[j * 2 + 1] = v1;
+                amax = fmaxf(amax, fmaxf(mx_abs_clamped(v0), mx_abs_clamped(v1)));
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            const int e = mx_e8m0_exponent(amax);
+            const float inv_s = mx_inv_scale(e);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = warp * 32 + j * 8 + 2 * c;
+                s_k[h][col + 0] = mx_e4m3(v[j * 2 + 0], inv_s);
+                s_k[h][col + 1] = mx_e4m3(v[j * 2 + 1], inv_s);
+            }
+            if (c == 0) {
+                sf_out[mx_sf_offset((unsigned int)t, (unsigned int)(h * 8 + warp), 128u)] =
+                    (unsigned char)(e + 127);
+            }
+        }
+        __syncthreads();
+        const uint4 qv = *reinterpret_cast<const uint4*>(&s_k[tid >> 4][(tid & 15) * 16]);
+        st_cs_u4(reinterpret_cast<uint4*>(q_out + (size_t)t * 4096u + (size_t)tid * 16u), qv);
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            #pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const int h = g + 8 * (z >> 1);
+                out[(size_t)(t * 16 + h) * 256u + warp * 32 + j * 8 + 2 * c + (z & 1)] =
+                    B(result[j][z] / den[h]);
+            }
         }
     }
+}
+
+// Grid: (1, m, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8(
+    const B* __restrict__ q,
+    const unsigned char* __restrict__ cache,
+    const int* __restrict__ ids,
+    const int* __restrict__ pos,
+    B* __restrict__ out
+) {
+    nano_online_mqa_fp8_impl<false>(q, cache, ids, pos, out, nullptr, nullptr, 0);
+}
+
+// Grid: (1, ceil_128(m), 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8_mxfp8(
+    const B* __restrict__ q,
+    const unsigned char* __restrict__ cache,
+    const int* __restrict__ ids,
+    const int* __restrict__ pos,
+    unsigned char* __restrict__ q_out,
+    unsigned char* __restrict__ sf_out,
+    int m
+) {
+    nano_online_mqa_fp8_impl<true, false>(q, cache, ids, pos, nullptr, q_out, sf_out, m);
+}
+
+// Grid: (1, ceil_128(m), 1), Block: (256, 1, 1). Reads Q from fused [m, 4608] Sparse QKV!
+extern "C" __global__ void __launch_bounds__(256, 2) nano_online_mqa_fp8_mxfp8_strided(
+    const B* __restrict__ q,
+    const unsigned char* __restrict__ cache,
+    const int* __restrict__ ids,
+    const int* __restrict__ pos,
+    unsigned char* __restrict__ q_out,
+    unsigned char* __restrict__ sf_out,
+    int m
+) {
+    nano_online_mqa_fp8_impl<true, true>(q, cache, ids, pos, nullptr, q_out, sf_out, m);
 }
 
 // 4-Query Exact Union-Q FP8 online MQA for prefill (100% exact per-query top-2048 mask!):

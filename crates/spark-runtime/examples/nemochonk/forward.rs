@@ -208,6 +208,7 @@ impl Engine<'_> {
         spark_runtime::cublaslt::prewarm(gpu.default_stream());
         if width > 8 {
             let ref_m = (width as u32).min(8192);
+            let ref_m_mx = (width as u32).min(4096);
             let stream = gpu.default_stream();
             let mut mx_shapes = std::collections::BTreeSet::new();
             for key in w.fp8.keys() {
@@ -215,8 +216,14 @@ impl Engine<'_> {
                     mx_shapes.insert((n as u32, k as u32));
                 }
             }
+            if !w.sparse_qkv_fused.is_empty() {
+                mx_shapes.insert((4608, 3072));
+            }
+            if !w.router_mx.is_empty() {
+                mx_shapes.insert((512, 3072));
+            }
             for (n, k) in mx_shapes {
-                let _ = spark_runtime::cublaslt::fp8_gemm_mx_pinned_prepare(n, k, ref_m, stream);
+                let _ = spark_runtime::cublaslt::fp8_gemm_mx_pinned_prepare(n, k, ref_m_mx, stream);
             }
             let mut nv_shapes = std::collections::BTreeSet::new();
             for key in w.nv4.keys() {
@@ -224,8 +231,12 @@ impl Engine<'_> {
                     nv_shapes.insert((n as u32, k as u32));
                 }
             }
+            if !w.gdp_qkv_fused.is_empty() {
+                nv_shapes.insert((18560, 3072));
+            }
             for (n, k) in nv_shapes {
-                let _ = spark_runtime::cublaslt::nvfp4_gemm_pinned_prepare(n, k, ref_m, stream);
+                let rm = if n <= 4096 { ref_m_mx } else { ref_m };
+                let _ = spark_runtime::cublaslt::nvfp4_gemm_pinned_prepare(n, k, rm, stream);
             }
             // Prewarm BF16 router_proj (f32out) and fused GDP w_bd shapes so the first cold 8K/32K
             // prompt never pays ~45 ms cuBLASLt heuristic/kchain_pin JIT on request 1.
@@ -377,13 +388,59 @@ impl Engine<'_> {
         profile::mark(name)?;
         launch(self.gpu, "nano", name, [x, y, z], n, ptrs, args)
     }
-    fn routed(&self, f: &str, m: u32, out: P) -> Result<()> {
+    pub(super) fn moe_down_red_active(&self, f: &str, m: u32) -> bool {
+        if !self.wide(m)
+            || self.w.nv4.is_empty()
+            || !self.w.w2_col
+            || self.gpu.debug_sync_kernels()
+            || std::env::var("NANO_MOE_DOWN_RED").as_deref() == Ok("0")
+        {
+            return false;
+        }
+        let exp_w4 = std::env::var("NANO_EXPERT_W4A4")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(1);
+        let exp_w4_min = std::env::var("NANO_EXPERT_W4A4_MIN_LAYER")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let w4_min_m = std::env::var("NANO_W4A4_MIN_M")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1024);
+        let layer_idx = f
+            .strip_prefix("layers.")
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        let up_key = format!("{f}.routed_expert_up_proj.weight");
+        exp_w4 == 1
+            && layer_idx >= exp_w4_min
+            && m >= w4_min_m
+            && self.w.fp8.contains_key(&up_key)
+    }
+
+    fn routed(&self, f: &str, m: u32, out: P, o2_mx_prequant: bool) -> Result<()> {
         let t = |i| self.slot(i);
         let w = |k: &str| self.w.at(&format!("{f}.{k}"));
         let rbuf = if self.wide(m) { t(19) } else { t(5) };
+        let gate_key = format!("{f}.gate.weight");
+        let use_mx_router = o2_mx_prequant
+            && self.wide(m)
+            && self.w.router_mx.contains_key(&gate_key)
+            && std::env::var("NANO_MX_ROUTER").as_deref() != Ok("0");
         profile::mark("router_proj")?;
         let mut router_sk2 = false;
-        if self.wide(m) {
+        if use_mx_router {
+            let m_pad = m.next_multiple_of(128) as usize;
+            self.mx_product_from(
+                t(13),
+                t(13).offset(m_pad * 3072),
+                self.w.router_mx[&gate_key],
+                rbuf,
+                [m, 512, 3072],
+            )?;
+        } else if self.wide(m) {
             let m_pad = m.next_multiple_of(8);
             spark_runtime::cublaslt::bf16_gemm_act_weight_t_f32out(
                 t(3).0,
@@ -446,7 +503,17 @@ impl Engine<'_> {
                 )?;
             }
         }
-        if router_sk2 {
+        if use_mx_router {
+            self.op(
+                "nano_route_bf16",
+                m,
+                1,
+                1,
+                512,
+                &[rbuf, w("router_biases"), t(6), t(7)],
+                &[],
+            )?;
+        } else if router_sk2 {
             self.op(
                 "nano_route_sk2",
                 m,
@@ -467,16 +534,40 @@ impl Engine<'_> {
                 &[],
             )?;
         }
-        self.proj(
-            &format!("{f}.routed_expert_down_proj.weight"),
-            t(3),
-            t(8),
-            m,
-            768,
-            3072,
-        )?;
+        let down_key = format!("{f}.routed_expert_down_proj.weight");
+        if o2_mx_prequant && let Some(&(dw, dsf)) = self.w.fp8.get(&down_key) {
+            profile::mark("mx_proj")?;
+            let m_pad = m.next_multiple_of(128) as usize;
+            self.mx_product_from(
+                t(13),
+                t(13).offset(m_pad * 3072),
+                (dw, dsf),
+                t(8),
+                [m, 768, 3072],
+            )?;
+        } else {
+            self.proj(&down_key, t(3), t(8), m, 768, 3072)?;
+        }
         self.expert_pair(f, m)?;
         let up_key = format!("{f}.routed_expert_up_proj.weight");
+        if self.moe_down_red_active(f, m) {
+            self.op(
+                "nano_rmsnorm_mxfp8_bf16",
+                m.next_multiple_of(128),
+                1,
+                1,
+                96,
+                &[
+                    t(11),
+                    w("routed_expert_norm.weight"),
+                    t(14),
+                    t(15),
+                ],
+                &[m],
+            )?;
+            profile::mark("mx_proj")?;
+            return self.mx_product(self.w.fp8[&up_key], out, [m, 3072, 768]);
+        }
         if self.wide(m)
             && self.w.fp8.contains_key(&up_key)
             && !self.gpu.debug_sync_kernels()
@@ -537,31 +628,77 @@ impl Engine<'_> {
         ensure!((1..=self.width as u32).contains(&m), "unsupported tile");
         let t = |i| self.slot(i);
         let w = |k: &str| self.w.at(k);
-        self.op(
-            "nano_embed",
-            m,
-            1,
-            1,
-            256,
-            &[w("tok_embeddings.weight"), self.token(), t(1)],
-            &[],
-        )?;
+        let res_i8 = self.wide(m)
+            && !self.w.nv4.is_empty()
+            && image.is_none()
+            && m >= 1024
+            && std::env::var("NANO_RES_I8").as_deref() != Ok("0");
+        let res_s = t(1).offset((m as usize * 3 * 3072).next_multiple_of(256));
+        if res_i8 {
+            self.op(
+                "nano_embed_i8",
+                m,
+                1,
+                1,
+                192,
+                &[w("tok_embeddings.weight"), self.token(), t(1), res_s],
+                &[],
+            )?;
+        } else {
+            self.op(
+                "nano_embed",
+                m,
+                1,
+                1,
+                256,
+                &[w("tok_embeddings.weight"), self.token(), t(1)],
+                &[],
+            )?;
+        }
         if let Some((p, pos)) = image {
             p.insert(self.gpu, pos, m, t(1))?;
         }
         // On wide slabs defer each write until the next reader. Its
         // result and optional shortcut stay live in slots 4 and 18.
         let mut pending = None;
-        let transition = |writer: Option<[P; 3]>, inputs: [P; 6]| {
+        let m_pad = m.next_multiple_of(128);
+        let transition_ext = |writer: Option<[P; 3]>, inputs: [P; 6], o2_mx: Option<(P, P)>| {
             let [read, norm, out, r2, w2, o2] = inputs;
+            let (o2_q, o2_sf) = o2_mx.unwrap_or((P::NULL, P::NULL));
+            let grid_m = if !o2_q.is_null() { m_pad } else { m };
             if let Some([extra, wr, keep]) = writer {
+                if res_i8 {
+                    self.op(
+                        "nano_transition_i8",
+                        grid_m,
+                        1,
+                        1,
+                        192,
+                        &[
+                            t(1), res_s, t(4), extra, wr, keep, read, norm, out, r2, w2, o2, o2_q,
+                            o2_sf,
+                        ],
+                        &[m],
+                    )
+                } else {
+                    self.op(
+                        "nano_transition",
+                        m,
+                        1,
+                        1,
+                        192,
+                        &[t(1), t(4), extra, wr, keep, read, norm, out, r2, w2, o2],
+                        &[],
+                    )
+                }
+            } else if res_i8 {
                 self.op(
-                    "nano_transition",
+                    "nano_read_i8",
                     m,
-                    1,
+                    1 + u32::from(!r2.is_null()),
                     1,
                     192,
-                    &[t(1), t(4), extra, wr, keep, read, norm, out, r2, w2, o2],
+                    &[t(1), res_s, read, norm, out, r2, w2, o2],
                     &[],
                 )
             } else {
@@ -576,6 +713,7 @@ impl Engine<'_> {
                 )
             }
         };
+        let transition = |writer: Option<[P; 3]>, inputs: [P; 6]| transition_ext(writer, inputs, None);
         let (mut g, mut s) = (0, 0);
         let mut layer = 0;
         for (bi, b) in self.blocks.iter().enumerate() {
@@ -628,7 +766,28 @@ impl Engine<'_> {
                 .unwrap_or(1024);
             let key = format!("{a}.attention");
             let wq_key = format!("{key}.wq.weight");
-            let m_pad = m.next_multiple_of(128);
+            let fuse_mode: u8 = std::env::var("NANO_FUSE_CONV_GDP")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(if self.w.nv4.is_empty() { 1 } else { 2 });
+            let down_key = format!("{f}.routed_expert_down_proj.weight");
+            let gate_key = format!("{f}.gate.weight");
+            let prequant_o2 = res_i8
+                && pending.is_some()
+                && moe
+                && self.fp8_kv
+                && fuse_mode == 2
+                && self.w.fp8.contains_key(&down_key)
+                && !self.gpu.debug_sync_kernels();
+            let drop_o2_bf16 = prequant_o2
+                && self.w.router_mx.contains_key(&gate_key)
+                && std::env::var("NANO_MX_ROUTER").as_deref() != Ok("0");
+            let o2_bf16 = if drop_o2_bf16 { P::NULL } else { t(3) };
+            let (o2_q, o2_sf) = if prequant_o2 {
+                (t(13), t(13).offset(m_pad as usize * 3072))
+            } else {
+                (P::NULL, P::NULL)
+            };
             let fuse_gdp_q = !b.sparse
                 && pending.is_some()
                 && !self.gpu.debug_sync_kernels()
@@ -638,6 +797,12 @@ impl Engine<'_> {
                 && (self.w.w4a4_2term == 0 || (self.w.w4a4_2term == 3 && m >= w4_min_m))
                 && self.w.nv4.contains_key(&wq_key)
                 && !self.w.fp8.contains_key(&wq_key);
+            let fuse_sparse_mx = b.sparse
+                && pending.is_some()
+                && res_i8
+                && self.fp8_kv
+                && !self.gpu.debug_sync_kernels()
+                && self.w.sparse_qkv_fused.contains_key(&key);
             if fuse_gdp_q {
                 let [extra, wr, keep] = pending.unwrap();
                 let (r2, w2) = if moe {
@@ -649,38 +814,118 @@ impl Engine<'_> {
                     (P::NULL, P::NULL)
                 };
                 let wbd_nv4_key = format!("{key}.w_bd_nv4.weight");
-                let fuse_mode: u8 = std::env::var("NANO_FUSE_CONV_GDP")
-                    .ok()
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .unwrap_or(if self.w.nv4.is_empty() { 1 } else { 2 });
                 let drop_gdp_t2 = fuse_mode == 2
                     && self.w.nv4.contains_key(&wbd_nv4_key)
                     && self.e3_taps.is_null();
+                if res_i8 {
+                    self.op(
+                        "nano_transition_nvfp4_i8",
+                        m_pad,
+                        1,
+                        1,
+                        192,
+                        &[
+                            t(1),
+                            res_s,
+                            t(4),
+                            extra,
+                            wr,
+                            keep,
+                            w(&format!("{a}.attention_connection.reader.read_logit")),
+                            w(&format!("{a}.attention_norm.weight")),
+                            if drop_gdp_t2 { P::NULL } else { t(2) },
+                            t(14),
+                            t(16),
+                            r2,
+                            w2,
+                            o2_bf16,
+                            o2_q,
+                            o2_sf,
+                        ],
+                        &[m],
+                    )?;
+                } else {
+                    self.op(
+                        "nano_transition_nvfp4",
+                        m_pad,
+                        1,
+                        1,
+                        192,
+                        &[
+                            t(1),
+                            t(4),
+                            extra,
+                            wr,
+                            keep,
+                            w(&format!("{a}.attention_connection.reader.read_logit")),
+                            w(&format!("{a}.attention_norm.weight")),
+                            if drop_gdp_t2 { P::NULL } else { t(2) },
+                            t(14),
+                            t(16),
+                            r2,
+                            w2,
+                            t(3),
+                        ],
+                        &[m],
+                    )?;
+                }
+            } else if fuse_sparse_mx {
+                let [extra, wr, keep] = pending.unwrap();
+                let (r2, w2) = if moe {
+                    (
+                        w(&format!("{f}.shortcut_moe_reader.read_logit")),
+                        w(&format!("{f}.shortcut_moe_pre_norm.weight")),
+                    )
+                } else {
+                    (P::NULL, P::NULL)
+                };
                 self.op(
-                    "nano_transition_nvfp4",
+                    "nano_transition_mxfp8_i8",
                     m_pad,
                     1,
                     1,
                     192,
                     &[
                         t(1),
+                        res_s,
                         t(4),
                         extra,
                         wr,
                         keep,
                         w(&format!("{a}.attention_connection.reader.read_logit")),
                         w(&format!("{a}.attention_norm.weight")),
-                        if drop_gdp_t2 { P::NULL } else { t(2) },
+                        t(2),
                         t(14),
-                        t(16),
+                        t(15),
                         r2,
                         w2,
-                        t(3),
+                        o2_bf16,
+                        o2_q,
+                        o2_sf,
                     ],
                     &[m],
                 )?;
             } else {
-                read(pending, &a, "attention", moe)?;
+                let (r2, w2) = if moe {
+                    (
+                        w(&format!("{f}.shortcut_moe_reader.read_logit")),
+                        w(&format!("{f}.shortcut_moe_pre_norm.weight")),
+                    )
+                } else {
+                    (P::NULL, P::NULL)
+                };
+                transition_ext(
+                    pending,
+                    [
+                        w(&format!("{a}.attention_connection.reader.read_logit")),
+                        w(&format!("{a}.attention_norm.weight")),
+                        t(2),
+                        r2,
+                        w2,
+                        o2_bf16,
+                    ],
+                    prequant_o2.then_some((o2_q, o2_sf)),
+                )?;
             }
             self.probe(&format!("{key}.input"), t(2), m as usize * 3072)?;
             if !self.e3_taps.is_null() && !self.skip_e3_fuse && (bi == 3 || bi == 21) {
@@ -695,7 +940,7 @@ impl Engine<'_> {
                 )?;
             }
             if b.sparse {
-                self.sparse(&key, m, s, indexed)?;
+                self.sparse_prequant(&key, m, s, indexed, fuse_sparse_mx)?;
                 s += 1;
             } else {
                 self.gdp_prequant(&key, m, g, fuse_gdp_q)?;
@@ -732,59 +977,117 @@ impl Engine<'_> {
                         || (self.w.w4a4_2term == 0 && self.w.w4a4_ffn >= 1));
                 if fuse_ffn_mx {
                     let [extra, wr, keep] = pending.unwrap();
-                    self.op(
-                        "nano_transition_mxfp8",
-                        m_pad,
-                        1,
-                        1,
-                        192,
-                        &[
-                            t(1),
-                            t(4),
-                            extra,
-                            wr,
-                            keep,
-                            w(&format!("{f}.ffn_connection.reader.read_logit")),
-                            w(&format!("{f}.ffn_norm.weight")),
-                            t(14),
-                            t(15),
-                            P::NULL,
-                            P::NULL,
-                            t(3),
-                        ],
-                        &[m],
-                    )?;
+                    if res_i8 {
+                        self.op(
+                            "nano_transition_mxfp8_i8",
+                            m_pad,
+                            1,
+                            1,
+                            192,
+                            &[
+                                t(1),
+                                res_s,
+                                t(4),
+                                extra,
+                                wr,
+                                keep,
+                                w(&format!("{f}.ffn_connection.reader.read_logit")),
+                                w(&format!("{f}.ffn_norm.weight")),
+                                P::NULL,
+                                t(14),
+                                t(15),
+                                P::NULL,
+                                P::NULL,
+                                t(3),
+                                P::NULL,
+                                P::NULL,
+                            ],
+                            &[m],
+                        )?;
+                    } else {
+                        self.op(
+                            "nano_transition_mxfp8",
+                            m_pad,
+                            1,
+                            1,
+                            192,
+                            &[
+                                t(1),
+                                t(4),
+                                extra,
+                                wr,
+                                keep,
+                                w(&format!("{f}.ffn_connection.reader.read_logit")),
+                                w(&format!("{f}.ffn_norm.weight")),
+                                t(14),
+                                t(15),
+                                P::NULL,
+                                P::NULL,
+                                t(3),
+                            ],
+                            &[m],
+                        )?;
+                    }
                     profile::mark("mx_proj")?;
                     self.mx_product(self.w.fp8[&w1_key], t(5), [m, n, 3072])?;
                     if moe {
                         let r_dst = if fuse_moe_sum { t(4) } else { t(18) };
-                        self.routed(&f, m, r_dst)?;
+                        self.routed(&f, m, r_dst, prequant_o2)?;
                     }
                 } else if fuse_ffn_nv4 {
                     let [extra, wr, keep] = pending.unwrap();
-                    self.op(
-                        "nano_transition_nvfp4",
-                        m_pad,
-                        1,
-                        1,
-                        192,
-                        &[
-                            t(1),
-                            t(4),
-                            extra,
-                            wr,
-                            keep,
-                            w(&format!("{f}.ffn_connection.reader.read_logit")),
-                            w(&format!("{f}.ffn_norm.weight")),
-                            P::NULL,
-                            t(14),
-                            t(16),
-                            P::NULL,
-                            P::NULL,
-                            t(3),
-                        ],
-                        &[m],
-                    )?;
+                    if res_i8 {
+                        self.op(
+                            "nano_transition_nvfp4_i8",
+                            m_pad,
+                            1,
+                            1,
+                            192,
+                            &[
+                                t(1),
+                                res_s,
+                                t(4),
+                                extra,
+                                wr,
+                                keep,
+                                w(&format!("{f}.ffn_connection.reader.read_logit")),
+                                w(&format!("{f}.ffn_norm.weight")),
+                                P::NULL,
+                                t(14),
+                                t(16),
+                                P::NULL,
+                                P::NULL,
+                                t(3),
+                                P::NULL,
+                                P::NULL,
+                            ],
+                            &[m],
+                        )?;
+                    } else {
+                        self.op(
+                            "nano_transition_nvfp4",
+                            m_pad,
+                            1,
+                            1,
+                            192,
+                            &[
+                                t(1),
+                                t(4),
+                                extra,
+                                wr,
+                                keep,
+                                w(&format!("{f}.ffn_connection.reader.read_logit")),
+                                w(&format!("{f}.ffn_norm.weight")),
+                                P::NULL,
+                                t(14),
+                                t(16),
+                                P::NULL,
+                                P::NULL,
+                                t(3),
+                            ],
+                            &[m],
+                        )?;
+                    }
                     profile::mark("nvfp4_proj")?;
                     let s2 = self.w.nv4_scale.get(&w1_key).copied().unwrap_or(1. / 256.);
                     self.nv_w4a4_gemm(
@@ -796,13 +1099,13 @@ impl Engine<'_> {
                     )?;
                     if moe {
                         let r_dst = if fuse_moe_sum { t(4) } else { t(18) };
-                        self.routed(&f, m, r_dst)?;
+                        self.routed(&f, m, r_dst, prequant_o2)?;
                     }
                 } else {
                     read(pending, &f, "ffn", false)?;
                     if moe {
                         let r_dst = if fuse_moe_sum { t(4) } else { t(18) };
-                        self.routed(&f, m, r_dst)?;
+                        self.routed(&f, m, r_dst, prequant_o2)?;
                         if m == 2 && self.count_routes {
                             self.gpu.copy_d2d_async(
                                 t(6),
@@ -859,15 +1162,27 @@ impl Engine<'_> {
                 && let Some(tap_idx) = df2.tap_blocks.iter().position(|&id| id == bi)
             {
                 if let Some([extra, wr, keep]) = pending.take() {
-                    self.op(
-                        "nano_write",
-                        12 * m,
-                        1,
-                        1,
-                        256,
-                        &[t(1), t(4), extra, wr, keep],
-                        &[],
-                    )?;
+                    if res_i8 {
+                        self.op(
+                            "nano_write_i8",
+                            m,
+                            1,
+                            1,
+                            192,
+                            &[t(1), res_s, t(4), extra, wr, keep],
+                            &[],
+                        )?;
+                    } else {
+                        self.op(
+                            "nano_write",
+                            12 * m,
+                            1,
+                            1,
+                            256,
+                            &[t(1), t(4), extra, wr, keep],
+                            &[],
+                        )?;
+                    }
                 }
                 let (read_logit, norm_w) = if matches!(df2.tap_mode, 3 | 5 | 6)
                     && bi + 1 < self.blocks.len()
@@ -886,6 +1201,20 @@ impl Engine<'_> {
                         if cnt == 0 {
                             continue;
                         }
+                        let (res_src, off_arg) = if res_i8 {
+                            self.op(
+                                "nano_res_i8_to_bf16",
+                                cnt,
+                                1,
+                                1,
+                                192,
+                                &[t(1), res_s, t(13)],
+                                &[src_off],
+                            )?;
+                            (t(13), 0u32)
+                        } else {
+                            (t(1), src_off)
+                        };
                         launch(
                             self.gpu,
                             "dflash2_nano",
@@ -893,23 +1222,37 @@ impl Engine<'_> {
                             [cnt, 1, 1],
                             256,
                             &[
-                                t(1),
+                                res_src,
                                 read_logit,
                                 norm_w,
                                 df2.tap_buf.offset(dst_off as usize * tap_row_bytes),
                             ],
-                            &[tap_idx as u32, df2.tap_mode, src_off],
+                            &[tap_idx as u32, df2.tap_mode, off_arg],
                         )?;
                     }
                 } else {
+                    let (res_src, off_arg) = if res_i8 {
+                        self.op(
+                            "nano_res_i8_to_bf16",
+                            self.capture_tap_cnt,
+                            1,
+                            1,
+                            192,
+                            &[t(1), res_s, t(13)],
+                            &[self.capture_tap_off],
+                        )?;
+                        (t(13), 0u32)
+                    } else {
+                        (t(1), self.capture_tap_off)
+                    };
                     launch(
                         self.gpu,
                         "dflash2_nano",
                         "df2_tap_readout",
                         [self.capture_tap_cnt, 1, 1],
                         256,
-                        &[t(1), read_logit, norm_w, df2.tap_buf],
-                        &[tap_idx as u32, df2.tap_mode, self.capture_tap_off],
+                        &[res_src, read_logit, norm_w, df2.tap_buf],
+                        &[tap_idx as u32, df2.tap_mode, off_arg],
                     )?;
                 }
             }
