@@ -18,8 +18,10 @@ __device__ __forceinline__ float e2m1_val(unsigned c) {
 }
 
 __device__ __forceinline__ float sq_relu_bf16(float x) {
+    if (x <= 0.f) return 0.f;
     const float b = __bfloat162float(__float2bfloat16_rn(x));
-    const float t_in = fmaxf(b, 0.f) * (1.f / 16.f);
+    if (b <= 0.f) return 0.f;
+    const float t_in = b * (1.f / 16.f);
     float th;
     asm("tanh.approx.f32 %0, %1;" : "=f"(th) : "f"(t_in));
     const float z = 16.f * th;

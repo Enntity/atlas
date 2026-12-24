@@ -163,15 +163,33 @@ impl Engine<'_> {
         for start in (0..len).step_by(window as usize) {
             let rows = (len - start).min(window);
             let nblks = (pos_end - len + start + rows).div_ceil(64);
-            self.op(
-                idx_k,
-                nblks.div_ceil(16),
-                rows.div_ceil(64),
-                1,
-                256,
-                &[t(14), t(15), cache, self.scores, self.blk_max, pos_ptr],
-                &[stride, start, rows],
-            )?;
+            if use_u8 {
+                profile::mark(idx_k)?;
+                KernelLaunch::new(self.gpu, self.gpu.kernel("nano", idx_k)?)
+                    .grid([nblks.div_ceil(16), rows.div_ceil(64), 1])
+                    .block([256, 1, 1])
+                    .shared_mem(55296)
+                    .arg_ptr(t(14))
+                    .arg_ptr(t(15))
+                    .arg_ptr(cache)
+                    .arg_ptr(self.scores)
+                    .arg_ptr(self.blk_max)
+                    .arg_ptr(pos_ptr)
+                    .arg_u32(stride)
+                    .arg_u32(start)
+                    .arg_u32(rows)
+                    .launch(self.gpu.default_stream())?;
+            } else {
+                self.op(
+                    idx_k,
+                    nblks.div_ceil(16),
+                    rows.div_ceil(64),
+                    1,
+                    256,
+                    &[t(14), t(15), cache, self.scores, self.blk_max, pos_ptr],
+                    &[stride, start, rows],
+                )?;
+            }
             self.op(
                 sel_k,
                 rows,
@@ -297,7 +315,11 @@ impl Engine<'_> {
         let w = |k: &str| self.w.at(&format!("{f}.{k}"));
         profile::mark("route_sort")?;
         if self.accelerated {
-            if self.wide(m) {
+            let moe_tc_max_m: u32 = std::env::var("NANO_MOE_TC_MAX_M")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(256);
+            if self.wide(m) && m > moe_tc_max_m {
                 if !self.w.nv4.is_empty() {
                     group(self.gpu, t(6), t(20), m, 128)?;
                     return self.expert_w4a8(f, m);
@@ -327,117 +349,132 @@ impl Engine<'_> {
                 }
                 return Ok(());
             }
-            self.op("nano_moe_plan", 1, 1, 1, 512, &[t(6), t(20)], &[m * 10])?;
-            {
-                let weight = w("experts.w1.weight");
-                let scale = w("experts.w1.weight_scale");
-                let spectral_max_m: u32 = std::env::var("NANO_SPECTRAL_MAX_M")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(8);
-                if self.w.spectral_c > 0.0
-                    && m <= spectral_max_m
-                    && let Some(&(v_basis, p16)) = self.w.spectral_w1.get(f)
+            for base in (0..m as usize).step_by(64) {
+                let rows = (m as usize - base).min(64) as u32;
+                let ids_p = t(6).offset(base * 10 * 4);
+                let x_p = t(8).offset(base * 768 * 2);
+                let out_p = t(10).offset(base * 10 * 768 * 2);
+                self.op("nano_moe_plan", 1, 1, 1, 512, &[ids_p, t(20)], &[rows * 10])?;
                 {
-                    let spec_tok = t(20).offset(16384);
-                    profile::mark("nano_spectral_proj_x")?;
-                    KernelLaunch::new(self.gpu, self.gpu.kernel("nano", "nano_spectral_proj_x")?)
-                        .grid([m, 1, 1])
+                    let weight = w("experts.w1.weight");
+                    let scale = w("experts.w1.weight_scale");
+                    let spectral_max_m: u32 = std::env::var("NANO_SPECTRAL_MAX_M")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(8);
+                    if self.w.spectral_c > 0.0
+                        && m <= spectral_max_m
+                        && let Some(&(v_basis, p16)) = self.w.spectral_w1.get(f)
+                    {
+                        let spec_tok = t(20).offset(16384);
+                        profile::mark("nano_spectral_proj_x")?;
+                        KernelLaunch::new(
+                            self.gpu,
+                            self.gpu.kernel("nano", "nano_spectral_proj_x")?,
+                        )
+                        .grid([rows, 1, 1])
                         .block([256, 1, 1])
-                        .arg_ptr(t(8))
+                        .arg_ptr(x_p)
                         .arg_ptr(v_basis)
                         .arg_ptr(spec_tok)
                         .arg_f32(self.w.spectral_c)
                         .arg_f32(self.w.spectral_tau_z)
                         .launch(self.gpu.default_stream())?;
-                    self.op(
-                        "nano_moe_tc_w1_spectral_nt1",
-                        192,
-                        1,
-                        1,
-                        256,
-                        &[t(8), weight, scale, p16, spec_tok, t(20), t(9)],
-                        &[],
-                    )?;
-                } else {
-                    self.op(
-                        "nano_moe_tc_w1_nt1",
-                        192,
-                        1,
-                        1,
-                        256,
-                        &[t(8), weight, scale, t(20), t(9)],
-                        &[],
-                    )?;
-                }
-                if m > 8 {
-                    self.op(
-                        "nano_moe_tc_heavy",
-                        192,
-                        1,
-                        1,
-                        256,
-                        &[t(8), weight, scale, t(20), t(9)],
-                        &[0],
-                    )?;
-                }
-            }
-            {
-                let weight = w("experts.w2.weight");
-                let scale = w("experts.w2.weight_scale");
-                if self.w.w2_col {
-                    if std::env::var("NANO_SPARSE_W2_V2").as_deref() != Ok("0") {
                         self.op(
-                            "nano_moe_sparse_w2_v2",
+                            "nano_moe_tc_w1_spectral_nt1",
                             192,
                             1,
                             1,
                             256,
-                            &[t(9), weight, scale, t(20), t(10)],
+                            &[x_p, weight, scale, p16, spec_tok, t(20), t(9)],
                             &[],
                         )?;
                     } else {
                         self.op(
-                            "nano_moe_sparse_w2_c1",
+                            "nano_moe_tc_w1_nt1",
                             192,
                             1,
                             1,
                             256,
-                            &[t(9), weight, scale, t(20), t(10)],
+                            &[x_p, weight, scale, t(20), t(9)],
                             &[],
                         )?;
-                        if m > 1 {
-                            self.op(
-                                "nano_moe_sparse_w2_multi",
-                                192,
-                                1,
-                                1,
-                                256,
-                                &[t(9), weight, scale, t(20), t(10)],
-                                &[],
-                            )?;
-                        }
                     }
-                } else {
-                    self.op(
-                        "nano_moe_tc_w2_nt1",
-                        192,
-                        1,
-                        1,
-                        256,
-                        &[t(9), weight, scale, t(20), t(10)],
-                        &[],
-                    )?;
-                    if m > 8 {
+                    if rows > 8 {
                         self.op(
                             "nano_moe_tc_heavy",
                             192,
                             1,
                             1,
                             256,
-                            &[t(9), weight, scale, t(20), t(10)],
-                            &[1],
+                            &[x_p, weight, scale, t(20), t(9)],
+                            &[0],
                         )?;
+                    }
+                }
+                {
+                    let weight = w("experts.w2.weight");
+                    let scale = w("experts.w2.weight_scale");
+                    if self.w.w2_col {
+                        if std::env::var("NANO_SPARSE_W2_V2").as_deref() != Ok("0") {
+                            let use_v3 = rows > 2
+                                && std::env::var("NANO_SPARSE_W2_V3").as_deref() != Ok("0");
+                            self.op(
+                                if use_v3 {
+                                    "nano_moe_sparse_w2_v3"
+                                } else {
+                                    "nano_moe_sparse_w2_v2"
+                                },
+                                192,
+                                1,
+                                1,
+                                256,
+                                &[t(9), weight, scale, t(20), out_p],
+                                &[],
+                            )?;
+                        } else {
+                            self.op(
+                                "nano_moe_sparse_w2_c1",
+                                192,
+                                1,
+                                1,
+                                256,
+                                &[t(9), weight, scale, t(20), out_p],
+                                &[],
+                            )?;
+                            if rows > 1 {
+                                self.op(
+                                    "nano_moe_sparse_w2_multi",
+                                    192,
+                                    1,
+                                    1,
+                                    256,
+                                    &[t(9), weight, scale, t(20), out_p],
+                                    &[],
+                                )?;
+                            }
+                        }
+                    } else {
+                        self.op(
+                            "nano_moe_tc_w2_nt1",
+                            192,
+                            1,
+                            1,
+                            256,
+                            &[t(9), weight, scale, t(20), out_p],
+                            &[],
+                        )?;
+                        if rows > 8 {
+                            self.op(
+                                "nano_moe_tc_heavy",
+                                192,
+                                1,
+                                1,
+                                256,
+                                &[t(9), weight, scale, t(20), out_p],
+                                &[1],
+                            )?;
+                        }
                     }
                 }
             }

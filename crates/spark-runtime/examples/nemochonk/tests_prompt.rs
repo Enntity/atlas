@@ -206,7 +206,7 @@ fn device_transition() -> Result<()> {
                 "nano",
                 "nano_read",
                 [11, 1 + u32::from(dual), 1],
-                256,
+                192,
                 &[res, r, v, z, aux, v2, z2],
                 &[],
             )?;
@@ -215,7 +215,7 @@ fn device_transition() -> Result<()> {
                 "nano",
                 "nano_transition",
                 [11, 1, 1],
-                256,
+                192,
                 &[check, a, extra, w, h, r, v, y, aux, v2, y2],
                 &[],
             )?;

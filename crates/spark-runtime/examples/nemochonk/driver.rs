@@ -1,8 +1,50 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 impl Scheduler {
-    pub fn prepare(&mut self, _s: &mut Session<'_>) -> Result<()> {
-        // Continuous mode packs prefills and captures decode lane graphs lazily per active width.
+    pub fn prepare(&mut self, s: &mut Session<'_>) -> Result<()> {
+        if self.slots.is_empty()
+            || s.engine.gpu.debug_sync_kernels()
+            || std::env::var("NANO_PRECAPTURE").as_deref() == Ok("0")
+        {
+            return Ok(());
+        }
+        // Pre-capture the hot decode and prompt-end lane graphs at startup (without
+        // launching them) so Round 1 of replay, decode, staggered C4, and C8 pays zero
+        // lazy CUDA-graph capture stall.
+        let cap = s.engine.capacity;
+        let has_df2 = s.engine.dflash2.is_some();
+        for indexed in [false, true] {
+            let _ = s.ensure_lane_graph(1, indexed, 201);
+            if has_df2 {
+                let _ = s.ensure_lane_graph(1, indexed, 203);
+                for mode in [74u16, 77u16, 85u16] {
+                    let _ = s.ensure_lane_graph(1, indexed, mode);
+                }
+            }
+        }
+        for n in [1usize, 2, 3, 4] {
+            if n <= cap {
+                let _ = s.ensure_lane_graph(n, false, 1);
+                let _ = s.ensure_lane_graph(n, true, 1);
+            }
+        }
+        if 2 <= cap {
+            let _ = s.ensure_lane_graph(2, false, 3);
+        }
+        if 8 <= cap {
+            let _ = s.ensure_lane_graph(8, false, 1);
+            let _ = s.ensure_lane_graph(8, false, 0);
+            let _ = s.ensure_lane_graph(8, false, 201);
+            if has_df2 {
+                let _ = s.ensure_lane_graph(8, false, 203);
+            }
+        }
+        if !s.engine.codes.is_null() || !s.engine.cert_q.is_null() {
+            s.capturing = true;
+            let _ = s.step(0, 1, Some(true), false);
+            let _ = s.step(4096, 1, Some(true), false);
+            s.capturing = false;
+        }
         Ok(())
     }
     fn legacy(&mut self, s: &mut Session<'_>, rs: &[Request]) -> Result<()> {
@@ -48,7 +90,10 @@ impl Scheduler {
     }
     fn dispatch(&mut self, s: &mut Session<'_>, line: &str) -> Result<serde_json::Value> {
         if line.trim_start().starts_with('[') {
-            let rs: Vec<Request> = serde_json::from_str(line)?;
+            let mut rs: Vec<Request> = serde_json::from_str(line)?;
+            for r in &mut rs {
+                r.decode_ids()?;
+            }
             self.legacy(s, &rs)?;
             return s.batch(rs);
         }
@@ -59,8 +104,14 @@ impl Scheduler {
             Single(Request),
         }
         match serde_json::from_str(line)? {
-            Command::Step(t) => self.advance(s, t),
-            Command::Single(r) => {
+            Command::Step(mut t) => {
+                for a in &mut t.tick {
+                    a.req.decode_ids()?;
+                }
+                self.advance(s, t)
+            }
+            Command::Single(mut r) => {
+                r.decode_ids()?;
                 self.legacy(s, std::slice::from_ref(&r))?;
                 s.run(r)
             }

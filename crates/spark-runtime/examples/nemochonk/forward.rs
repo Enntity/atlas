@@ -227,6 +227,18 @@ impl Engine<'_> {
             for (n, k) in nv_shapes {
                 let _ = spark_runtime::cublaslt::nvfp4_gemm_pinned_prepare(n, k, ref_m, stream);
             }
+            // Prewarm BF16 router_proj (f32out) and fused GDP w_bd shapes so the first cold 8K/32K
+            // prompt never pays ~45 ms cuBLASLt heuristic/kchain_pin JIT on request 1.
+            let x_tmp = base.offset(offsets[3]);
+            let y_tmp = base.offset(offsets[19]);
+            let w_tmp = base.offset(offsets[2]);
+            let _ = spark_runtime::cublaslt::bf16_gemm_act_weight_t_f32out(
+                x_tmp.0, w_tmp.0, y_tmp.0, ref_m, 512, 3072, stream,
+            );
+            let _ = spark_runtime::cublaslt::bf16_gemm_act_weight_t(
+                x_tmp.0, w_tmp.0, y_tmp.0, ref_m, 96, 3072, stream,
+            );
+            let _ = gpu.synchronize(stream);
         }
         let [codes, scales, cert_q, cert_scale, cert_err, cert_i8_q, cert_i8_scale, cert_i8_err] =
             head::init_sidecars(
@@ -372,11 +384,12 @@ impl Engine<'_> {
         profile::mark("router_proj")?;
         let mut router_sk2 = false;
         if self.wide(m) {
+            let m_pad = m.next_multiple_of(8);
             spark_runtime::cublaslt::bf16_gemm_act_weight_t_f32out(
                 t(3).0,
                 w("gate.weight").0,
                 rbuf.0,
-                m,
+                m_pad,
                 512,
                 3072,
                 self.gpu.default_stream(),
@@ -463,23 +476,39 @@ impl Engine<'_> {
             3072,
         )?;
         self.expert_pair(f, m)?;
+        let up_key = format!("{f}.routed_expert_up_proj.weight");
+        if self.wide(m)
+            && self.w.fp8.contains_key(&up_key)
+            && !self.gpu.debug_sync_kernels()
+        {
+            self.op(
+                "nano_combine_mxfp8",
+                m.next_multiple_of(128),
+                1,
+                1,
+                96,
+                &[
+                    t(10),
+                    t(7),
+                    w("routed_expert_norm.weight"),
+                    t(14),
+                    t(15),
+                ],
+                &[m],
+            )?;
+            profile::mark("mx_proj")?;
+            return self.mx_product(self.w.fp8[&up_key], out, [m, 3072, 768]);
+        }
         self.op(
             "nano_combine",
             m,
             1,
             1,
-            256,
+            96,
             &[t(10), t(7), w("routed_expert_norm.weight"), t(11)],
             &[],
         )?;
-        self.proj(
-            &format!("{f}.routed_expert_up_proj.weight"),
-            t(11),
-            out,
-            m,
-            3072,
-            768,
-        )
+        self.proj(&up_key, t(11), out, m, 3072, 768)
     }
     fn probe(&self, label: &str, buf: P, len: usize) -> Result<()> {
         if !self.gpu.debug_sync_kernels() {
@@ -531,7 +560,7 @@ impl Engine<'_> {
                     m,
                     1,
                     1,
-                    256,
+                    192,
                     &[t(1), t(4), extra, wr, keep, read, norm, out, r2, w2, o2],
                     &[],
                 )
@@ -541,7 +570,7 @@ impl Engine<'_> {
                     m,
                     1 + u32::from(!r2.is_null()),
                     1,
-                    256,
+                    192,
                     &[t(1), read, norm, out, r2, w2, o2],
                     &[],
                 )
@@ -619,12 +648,20 @@ impl Engine<'_> {
                 } else {
                     (P::NULL, P::NULL)
                 };
+                let wbd_nv4_key = format!("{key}.w_bd_nv4.weight");
+                let fuse_mode: u8 = std::env::var("NANO_FUSE_CONV_GDP")
+                    .ok()
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or(if self.w.nv4.is_empty() { 1 } else { 2 });
+                let drop_gdp_t2 = fuse_mode == 2
+                    && self.w.nv4.contains_key(&wbd_nv4_key)
+                    && self.e3_taps.is_null();
                 self.op(
                     "nano_transition_nvfp4",
                     m_pad,
                     1,
                     1,
-                    256,
+                    192,
                     &[
                         t(1),
                         t(4),
@@ -633,7 +670,7 @@ impl Engine<'_> {
                         keep,
                         w(&format!("{a}.attention_connection.reader.read_logit")),
                         w(&format!("{a}.attention_norm.weight")),
-                        t(2),
+                        if drop_gdp_t2 { P::NULL } else { t(2) },
                         t(14),
                         t(16),
                         r2,
@@ -700,7 +737,7 @@ impl Engine<'_> {
                         m_pad,
                         1,
                         1,
-                        256,
+                        192,
                         &[
                             t(1),
                             t(4),
@@ -730,7 +767,7 @@ impl Engine<'_> {
                         m_pad,
                         1,
                         1,
-                        256,
+                        192,
                         &[
                             t(1),
                             t(4),

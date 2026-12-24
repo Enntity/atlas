@@ -58,13 +58,13 @@ impl Engine<'_> {
                         3072,
                     )?;
                     self.op(
-                        "nano_scores_tree_fp8_kv",
+                        "nano_scores_tree_fp8_grouped",
                         256,
-                        m,
+                        1,
                         1,
                         256,
                         &[t(11), t(9), cache, tkv, self.scores, self.pos(), self.tree_meta],
-                        &[self.cap],
+                        &[self.cap, m],
                     )?;
                     self.op(
                         "nano_select_tree",
@@ -76,15 +76,27 @@ impl Engine<'_> {
                         &[self.cap],
                     )?;
                 }
-                self.op(
-                    "nano_mqa_tree_fp8_kv",
-                    16,
-                    16,
-                    m,
-                    256,
-                    &[t(5), cache, tkv, t(12), self.pos(), self.tree_meta, t(13)],
-                    &[],
-                )?;
+                if std::env::var("NANO_MQA_DEC_TC").as_deref() != Ok("0") {
+                    self.op(
+                        "nano_mqa_tree_fp8_tc",
+                        16,
+                        m,
+                        1,
+                        256,
+                        &[t(5), cache, tkv, t(12), self.pos(), self.tree_meta, t(13)],
+                        &[],
+                    )?;
+                } else {
+                    self.op(
+                        "nano_mqa_tree_fp8_kv",
+                        16,
+                        16,
+                        m,
+                        256,
+                        &[t(5), cache, tkv, t(12), self.pos(), self.tree_meta, t(13)],
+                        &[],
+                    )?;
+                }
                 self.op(
                     "nano_merge_tree",
                     16 * m,

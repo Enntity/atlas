@@ -308,16 +308,30 @@ impl Engine<'_> {
                 self.proj(&format!("{a}.wo_gate.weight"), t(2), t(10), m, 1536, 3072)?;
             }
         } else if fused_bd {
-            profile::mark("bf16_proj")?;
-            spark_runtime::cublaslt::bf16_gemm_act_weight_t(
-                t(2).0,
-                w("w_bd.weight").0,
-                t(8).0,
-                m,
-                96,
-                3072,
-                self.gpu.default_stream(),
-            )?;
+            let wbd_nv4_key = format!("{a}.w_bd_nv4.weight");
+            if prequant && self.w.nv4.contains_key(&wbd_nv4_key) {
+                profile::mark("nvfp4_qkv")?;
+                let s2 = self.w.nv4_scale.get(&wbd_nv4_key).copied().unwrap_or(1. / 256.);
+                self.nv_w4a4_gemm(
+                    w("w_bd_nv4.weight"),
+                    self.w.nv4[&wbd_nv4_key],
+                    s2,
+                    t(8),
+                    [m, 128, 3072],
+                )?;
+            } else {
+                profile::mark("bf16_proj")?;
+                let m_pad = m.next_multiple_of(8);
+                spark_runtime::cublaslt::bf16_gemm_act_weight_t(
+                    t(2).0,
+                    w("w_bd.weight").0,
+                    t(8).0,
+                    m_pad,
+                    128,
+                    3072,
+                    self.gpu.default_stream(),
+                )?;
+            }
             if !fused_gate {
                 self.proj(&format!("{a}.wo_gate.weight"), t(2), t(10), m, 1536, 3072)?;
             }
@@ -343,7 +357,7 @@ impl Engine<'_> {
             let (kname, gx, threads, smem) = if fuse_mode == 3 {
                 ("nano_gdp_chunk_tc_fast", 4, 256, 0u32)
             } else if fuse_mode == 2 {
-                ("nano_gdp_chunk_tc_dv32_w16", 2, 512, 64256u32)
+                ("nano_gdp_chunk_tc_dv32_w16", 2, 512, 78464u32)
             } else {
                 ("nano_gdp_chunk_tc_conv", 4, 256, 0u32)
             };

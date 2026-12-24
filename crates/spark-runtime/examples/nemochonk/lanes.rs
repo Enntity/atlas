@@ -168,16 +168,6 @@ impl Engine<'_> {
         let stage = |name, blocks, y, threads, p: &[P], args: &[u32]| {
             launch(g, "nano", name, [blocks, y, 1], threads, p, args)
         };
-        // Prime MTP layer-0 KV at position P-1 so MTP stays 100% synced for instant multi-lane handoff.
-        stage(
-            "nano_lanes_input",
-            1,
-            1,
-            256,
-            &[self.slot(2), self.slot(25), self.token(), self.pos()],
-            &[],
-        )?;
-        self.prime(1)?;
         stage(
             "nano_tree_pack",
             1,
@@ -236,28 +226,24 @@ impl Engine<'_> {
             &[df2.tap_buf, self.win_path, self.token()],
             &[],
         )?;
+        // Prime P-1 (prev[slot], anchor) AND P..P+a-1 in one prime(s) pass,
+        // eliminating the separate prime(1) launch while keeping MTP layer-0 KV 100% synced.
         stage(
-            "nano_tree_prep_prime",
+            "nano_tree_prep_prime_all",
             1,
             1,
             256,
             &[
                 self.mtp_hidden_src(),
                 self.slot(25),
-                self.slot(19),
+                self.slot(18),
                 self.token(),
                 self.pos(),
                 self.win_path,
             ],
             &[s],
         )?;
-        g.copy_d2d_async(
-            self.slot(19),
-            self.slot(2),
-            (s - 1) as usize * 6144,
-            g.default_stream(),
-        )?;
-        self.prime(s - 1)
+        self.prime_from(self.slot(18), s)
     }
 
     /// In-graph Dynamic Beam Tree-MTP (single-lane greedy, B in 1..=2, D in 1..=7, S in 3..=16).
@@ -774,6 +760,28 @@ impl Engine<'_> {
             &[],
         )
     }
+    /// CUDA-graphable 1-token-per-lane prompt-end / warm-replay pass (`p[0] = -1, step = 1`).
+    /// Replaces ungraphed `run_packed` (`seg_count = 1`) for `ready.len() <= 8`, cutting
+    /// 32K warm replay from ~24 ms (prefill kernels + eager launches) to ~11 ms (0.01 s).
+    pub(super) fn verify_prompt_end(&self, indexed: bool, sample: bool) -> Result<()> {
+        let g = self.gpu;
+        let n = self.parallel;
+        self.trunk(n, indexed)?;
+        if sample {
+            self.score_sample(0, n)?;
+        } else {
+            self.score(0, n, true, VOCAB, false)?;
+        }
+        launch(
+            g,
+            "nano",
+            "nano_lanes_save_hidden",
+            [n, 1, 1],
+            256,
+            &[self.mtp_hidden_src(), self.slot(25), self.pos()],
+            &[],
+        )
+    }
 }
 
 pub(super) struct Lane {
@@ -876,24 +884,32 @@ impl Lane {
 }
 
 impl Session<'_> {
-    fn lane_graph(&mut self, n: usize, indexed: bool, mode: u16) -> Result<()> {
+    pub(super) fn ensure_lane_graph(&mut self, n: usize, indexed: bool, mode: u16) -> Result<Option<GraphHandle>> {
         let g = self.engine.gpu;
         let stream = g.default_stream();
+        let prof_all = std::env::var("NANO_PROFILE").as_deref() == Ok("2");
+        if g.debug_sync_kernels() || prof_all {
+            return Ok(None);
+        }
+        let key = (n, indexed, mode);
+        if let Some(&handle) = self.lane_graphs.get(&key) {
+            return Ok(Some(handle));
+        }
         let mtp_tree = decode_mtp_tree_mode(mode);
         let step = if let Some((_, _, s)) = mtp_tree {
             s
         } else {
             match mode {
                 3..=8 => u32::from(mode),
-                11..=16 => u32::from(mode - 8), // Tier-0 suffix bypass: K = mode - 9, step = K + 1
-                121..=128 => u32::from(mode - 112), // Single-lane long suffix bypass: K = mode - 113 (8..=15), step = K + 1
-                20 | 21 => 8,                   // Tier-1 hybrid MTP-(2|3) + GPU suffix -> K = 7
-                22 => 4,                        // Tier-1 batched hybrid MTP-2 + 1 GPU suffix -> K = 3
-                31..=45 => u32::from(mode - 29), // DFlash2 greedy: K = mode - 30, step = K + 1
-                51..=65 => u32::from(mode - 49), // DFlash2 stochastic: K = mode - 50, step = K + 1
-                71..=85 => u32::from(mode - 69), // Tree-DFlash2 greedy: S = mode - 69 (2..=16)
-                91..=105 => u32::from(mode - 89), // Tree-DFlash2 stochastic: S = mode - 89 (2..=16)
-                111..=117 => u32::from(mode - 109), // Batched multi-lane DFlash2 greedy: K = mode - 110, step = K + 1
+                11..=16 => u32::from(mode - 8),
+                121..=128 => u32::from(mode - 112),
+                20 | 21 => 8,
+                22 => 4,
+                31..=45 => u32::from(mode - 29),
+                51..=65 => u32::from(mode - 49),
+                71..=85 => u32::from(mode - 69),
+                91..=105 => u32::from(mode - 89),
+                111..=117 => u32::from(mode - 109),
                 1 => 2,
                 _ => 1,
             }
@@ -903,57 +919,12 @@ impl Session<'_> {
             || (51..=65).contains(&mode)
             || is_df2_tree
             || (111..=117).contains(&mode)
+            || matches!(mode, 203 | 204)
             || (mode == 2 && self.engine.dflash2.is_some() && n <= dflash2::DF2_BATCH_MAX)
             || (n == 1
                 && self.engine.dflash2.is_some()
-                && df2_adapt_greedy_enabled()
+                && (df2_greedy_enabled() || df2_adapt_greedy_enabled())
                 && matches!(mode, 1 | 3..=8 | 11..=16 | 121..=128));
-        let run_step = |e: &mut Engine<'_>| {
-            if let Some((b, d, s)) = mtp_tree {
-                return e.verify_mtp_tree(indexed, b, d, s);
-            }
-            match mode {
-                3..=8 => e.verify_lanes_k(indexed, u32::from(mode - 1)),
-                11..=16 => e.verify_lanes_suffix_k(indexed, u32::from(mode - 9)),
-                121..=128 => e.verify_df2_k(indexed, u32::from(mode - 113)),
-                20 => e.verify_lanes_hybrid_k(indexed, 2, 7),
-                21 => e.verify_lanes_hybrid_k(indexed, 3, 7),
-                22 => e.verify_lanes_hybrid_k(indexed, 2, 3),
-                31..=45 => e.verify_df2_k(indexed, u32::from(mode - 30)),
-                51..=65 => e.verify_df2_sample_k(indexed, u32::from(mode - 50)),
-                71..=85 => e.verify_df2_tree(indexed, u32::from(mode - 69), false),
-                91..=105 => e.verify_df2_tree(indexed, u32::from(mode - 89), true),
-                111..=117 => e.verify_df2_lanes_k(indexed, u32::from(mode - 110)),
-                1 => e.verify_lanes(indexed),
-                2 => e.verify_lanes_direct(indexed, true),
-                _ => e.verify_lanes_direct(indexed, false),
-            }
-        };
-        let prof_all = std::env::var("NANO_PROFILE").as_deref() == Ok("2");
-        if g.debug_sync_kernels() || prof_all {
-            self.engine.parallel = n as u32;
-            self.engine.mtp_step = step;
-            self.engine.tree_mode = is_df2_tree;
-            self.engine.tree_kv_off = 0;
-            if is_df2 {
-                self.engine.capture_taps = true;
-                self.engine.capture_tap_off = 0;
-                self.engine.capture_tap_cnt = step * n as u32;
-            }
-            let res = profile::run(step * n as u32, stream, || run_step(&mut self.engine));
-            self.engine.tree_mode = false;
-            self.engine.tree_kv_off = 0;
-            self.engine.capture_taps = false;
-            self.engine.capture_tap_off = 0;
-            self.engine.capture_tap_cnt = 0;
-            self.engine.parallel = 0;
-            self.engine.mtp_step = 1;
-            return res;
-        }
-        let key = (n, indexed, mode);
-        if let Some(&handle) = self.lane_graphs.get(&key) {
-            return g.launch_graph(handle, stream);
-        }
         self.engine.parallel = n as u32;
         self.engine.mtp_step = step;
         self.engine.tree_mode = is_df2_tree;
@@ -965,7 +936,28 @@ impl Session<'_> {
         }
         let capture = (|| -> Result<GraphHandle> {
             g.begin_capture(stream)?;
-            run_step(&mut self.engine)?;
+            if let Some((b, d, s)) = mtp_tree {
+                self.engine.verify_mtp_tree(indexed, b, d, s)?;
+            } else {
+                match mode {
+                    3..=8 => self.engine.verify_lanes_k(indexed, u32::from(mode - 1))?,
+                    11..=16 => self.engine.verify_lanes_suffix_k(indexed, u32::from(mode - 9))?,
+                    121..=128 => self.engine.verify_df2_k(indexed, u32::from(mode - 113))?,
+                    20 => self.engine.verify_lanes_hybrid_k(indexed, 2, 7)?,
+                    21 => self.engine.verify_lanes_hybrid_k(indexed, 3, 7)?,
+                    22 => self.engine.verify_lanes_hybrid_k(indexed, 2, 3)?,
+                    31..=45 => self.engine.verify_df2_k(indexed, u32::from(mode - 30))?,
+                    51..=65 => self.engine.verify_df2_sample_k(indexed, u32::from(mode - 50))?,
+                    71..=85 => self.engine.verify_df2_tree(indexed, u32::from(mode - 69), false)?,
+                    91..=105 => self.engine.verify_df2_tree(indexed, u32::from(mode - 89), true)?,
+                    111..=117 => self.engine.verify_df2_lanes_k(indexed, u32::from(mode - 110))?,
+                    201 | 203 => self.engine.verify_prompt_end(indexed, false)?,
+                    202 | 204 => self.engine.verify_prompt_end(indexed, true)?,
+                    1 => self.engine.verify_lanes(indexed)?,
+                    2 => self.engine.verify_lanes_direct(indexed, true)?,
+                    _ => self.engine.verify_lanes_direct(indexed, false)?,
+                }
+            }
             g.end_capture(stream)
         })();
         if capture.is_err() {
@@ -980,7 +972,85 @@ impl Session<'_> {
         self.engine.mtp_step = 1;
         let handle = capture?;
         self.lane_graphs.insert(key, handle);
-        g.launch_graph(handle, stream)
+        Ok(Some(handle))
+    }
+
+    pub(super) fn lane_graph(&mut self, n: usize, indexed: bool, mode: u16) -> Result<()> {
+        let g = self.engine.gpu;
+        let stream = g.default_stream();
+        if let Some(handle) = self.ensure_lane_graph(n, indexed, mode)? {
+            return g.launch_graph(handle, stream);
+        }
+        let mtp_tree = decode_mtp_tree_mode(mode);
+        let step = if let Some((_, _, s)) = mtp_tree {
+            s
+        } else {
+            match mode {
+                3..=8 => u32::from(mode),
+                11..=16 => u32::from(mode - 8),
+                121..=128 => u32::from(mode - 112),
+                20 | 21 => 8,
+                22 => 4,
+                31..=45 => u32::from(mode - 29),
+                51..=65 => u32::from(mode - 49),
+                71..=85 => u32::from(mode - 69),
+                91..=105 => u32::from(mode - 89),
+                111..=117 => u32::from(mode - 109),
+                1 => 2,
+                _ => 1,
+            }
+        };
+        let is_df2_tree = (71..=85).contains(&mode) || (91..=105).contains(&mode);
+        let is_df2 = (31..=45).contains(&mode)
+            || (51..=65).contains(&mode)
+            || is_df2_tree
+            || (111..=117).contains(&mode)
+            || matches!(mode, 203 | 204)
+            || (mode == 2 && self.engine.dflash2.is_some() && n <= dflash2::DF2_BATCH_MAX)
+            || (n == 1
+                && self.engine.dflash2.is_some()
+                && (df2_greedy_enabled() || df2_adapt_greedy_enabled())
+                && matches!(mode, 1 | 3..=8 | 11..=16 | 121..=128));
+        self.engine.parallel = n as u32;
+        self.engine.mtp_step = step;
+        self.engine.tree_mode = is_df2_tree;
+        self.engine.tree_kv_off = 0;
+        if is_df2 {
+            self.engine.capture_taps = true;
+            self.engine.capture_tap_off = 0;
+            self.engine.capture_tap_cnt = step * n as u32;
+        }
+        let res = profile::run(step * n as u32, stream, || {
+            if let Some((b, d, s)) = mtp_tree {
+                return self.engine.verify_mtp_tree(indexed, b, d, s);
+            }
+            match mode {
+                3..=8 => self.engine.verify_lanes_k(indexed, u32::from(mode - 1)),
+                11..=16 => self.engine.verify_lanes_suffix_k(indexed, u32::from(mode - 9)),
+                121..=128 => self.engine.verify_df2_k(indexed, u32::from(mode - 113)),
+                20 => self.engine.verify_lanes_hybrid_k(indexed, 2, 7),
+                21 => self.engine.verify_lanes_hybrid_k(indexed, 3, 7),
+                22 => self.engine.verify_lanes_hybrid_k(indexed, 2, 3),
+                31..=45 => self.engine.verify_df2_k(indexed, u32::from(mode - 30)),
+                51..=65 => self.engine.verify_df2_sample_k(indexed, u32::from(mode - 50)),
+                71..=85 => self.engine.verify_df2_tree(indexed, u32::from(mode - 69), false),
+                91..=105 => self.engine.verify_df2_tree(indexed, u32::from(mode - 89), true),
+                111..=117 => self.engine.verify_df2_lanes_k(indexed, u32::from(mode - 110)),
+                201 | 203 => self.engine.verify_prompt_end(indexed, false),
+                202 | 204 => self.engine.verify_prompt_end(indexed, true),
+                1 => self.engine.verify_lanes(indexed),
+                2 => self.engine.verify_lanes_direct(indexed, true),
+                _ => self.engine.verify_lanes_direct(indexed, false),
+            }
+        });
+        self.engine.tree_mode = false;
+        self.engine.tree_kv_off = 0;
+        self.engine.capture_taps = false;
+        self.engine.capture_tap_off = 0;
+        self.engine.capture_tap_cnt = 0;
+        self.engine.parallel = 0;
+        self.engine.mtp_step = 1;
+        res
     }
 
     pub(super) fn verify_rows(
@@ -1052,13 +1122,16 @@ impl Session<'_> {
         let mut df2_tree_s = 0usize;
         let mut df2_batch_k_used = 0usize;
         let mut df2_drafts: Vec<u32> = Vec::new();
+        let suf_min_k = std::env::var("NANO_DF2_SUFFIX_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(5);
+        let allow_df2_greedy = (df2_greedy_enabled()
+            || (df2_adapt_greedy_enabled() && live[0].3.use_df2_greedy))
+            && (suf_min_k == 0 || suffix_bypass_k < suf_min_k);
         if single
             && min_headroom >= 1
-            && (live[0].3.req.sample.is_some()
-                || df2_greedy_enabled()
-                || (df2_adapt_greedy_enabled()
-                    && live[0].3.use_df2_greedy
-                    && suffix_bypass_k < 5))
+            && (live[0].3.req.sample.is_some() || allow_df2_greedy)
             && let Some(df2) = &self.engine.dflash2
         {
             let slot = live[0].0;
@@ -1089,9 +1162,17 @@ impl Session<'_> {
                                 .ok()
                                 .and_then(|v| v.parse::<usize>().ok())
                                 .unwrap_or(16);
-                            if l.df2_ema >= 4.2 {
+                            let mid_ema = std::env::var("NANO_DF2_MID_EMA")
+                                .ok()
+                                .and_then(|v| v.parse::<f32>().ok())
+                                .unwrap_or(2.0);
+                            let high_ema = std::env::var("NANO_DF2_HIGH_EMA")
+                                .ok()
+                                .and_then(|v| v.parse::<f32>().ok())
+                                .unwrap_or(3.2);
+                            if l.df2_ema >= high_ema {
                                 s_high
-                            } else if l.df2_ema >= 2.0 {
+                            } else if l.df2_ema >= mid_ema {
                                 s_mid
                             } else {
                                 s_low
@@ -1620,7 +1701,7 @@ impl Session<'_> {
                 emit(tag, &l.ids[begin..]);
             }
             let sync_info = l.active().then(|| (slot, l.ids.len() - begin, l.position()));
-            if df2_adapt_greedy_enabled()
+            if (df2_greedy_enabled() || df2_adapt_greedy_enabled())
                 && let Some((slot, emitted, pos)) = sync_info
                 && let Some(df2) = &mut self.engine.dflash2
                 && slot < df2.lane_ctx_len.len()
@@ -1757,7 +1838,7 @@ impl Session<'_> {
                     single_sync = Some((*slot, l.ids.len() - begin, l.position()));
                 }
             }
-            if df2_adapt_greedy_enabled()
+            if (df2_greedy_enabled() || df2_adapt_greedy_enabled())
                 && let Some((slot, emitted, pos)) = single_sync
                 && let Some(df2) = &mut self.engine.dflash2
                 && slot < df2.lane_ctx_len.len()
@@ -1813,7 +1894,7 @@ impl Session<'_> {
                 single_sync = Some((*slot, l.ids.len() - begin, l.position()));
             }
         }
-        if df2_adapt_greedy_enabled()
+        if (df2_greedy_enabled() || df2_adapt_greedy_enabled())
             && let Some((slot, emitted, pos)) = single_sync
             && let Some(df2) = &mut self.engine.dflash2
             && slot < df2.lane_ctx_len.len()
@@ -1859,6 +1940,7 @@ impl Session<'_> {
                 cache_salt: None,
                 sample: None,
                 ids: l.req.ids.clone(),
+                ids_b64: None,
                 max_tokens: 1,
                 eos: l.req.eos,
                 screen: true,

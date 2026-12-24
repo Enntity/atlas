@@ -404,9 +404,10 @@ impl DFlash2 {
             quantize_df2_linear(gpu, raw, n, k, use_bf16)
         };
 
-        // Keep fc.weight in BF16 (94 MiB, runs only on ingest_taps) to avoid quantizing
-        // the 5-layer residual readout projection, while quantizing the 5-layer body to MSE-NVFP4.
-        let fc = quantize_df2_linear(gpu, get_raw("fc.weight", &[3072, 15360])?, 3072, 15360, true)?;
+        // Keep fc.weight in BF16 by default (94 MiB, runs only on ingest_taps) or optionally
+        // quantize to MSE-NVFP4 via NANO_DF2_FC_NV4=1 (23.6 MiB, ~3x faster ingest_taps).
+        let fc_bf16 = use_bf16 || std::env::var("NANO_DF2_FC_NV4").as_deref() != Ok("1");
+        let fc = quantize_df2_linear(gpu, get_raw("fc.weight", &[3072, 15360])?, 3072, 15360, fc_bf16)?;
         let hidden_norm = upload_bf16("hidden_norm.weight", &[3072])?;
         let norm = upload_bf16("norm.weight", &[3072])?;
 
@@ -737,6 +738,14 @@ impl DFlash2 {
         }
     }
 
+    pub fn has_prefix(&self, lane: usize, pos: usize) -> bool {
+        lane < self.lane_ctx_len.len()
+            && pos <= self.max_ctx
+            && self.lane_ctx_len[lane] <= self.max_ctx
+            && self.lane_ctx_len[lane] >= pos
+            && self.lane_ctx_start[lane] <= pos
+    }
+
     /// Reconcile DFlash2 KV cache on a prefix cache hit or NVMe restore at `pos`.
     /// When `in_device` is true and the circular KV cache never wrapped past `pos`,
     /// the cached prefix taps `[0..pos)` are still intact in `k_cache/v_cache` (zero recompute!).
@@ -745,12 +754,7 @@ impl DFlash2 {
         if lane >= self.lane_ctx_len.len() {
             return;
         }
-        if in_device
-            && pos <= self.max_ctx
-            && self.lane_ctx_len[lane] <= self.max_ctx
-            && self.lane_ctx_len[lane] >= pos
-            && self.lane_ctx_start[lane] <= pos
-        {
+        if in_device && self.has_prefix(lane, pos) {
             self.lane_ctx_len[lane] = pos;
         } else {
             self.lane_ctx_len[lane] = pos;
