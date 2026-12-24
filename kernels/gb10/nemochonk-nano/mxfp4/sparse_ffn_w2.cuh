@@ -444,44 +444,61 @@ __device__ __forceinline__ void nvfp4_sparse_w2_body(
         if (!mask32) continue;
 
         const unsigned int k_base = kg << 5;
-        // Process low 16 neurons (NVFP4 block 2*kg) and high 16 neurons (NVFP4 block 2*kg + 1).
+        const unsigned int m_lo = mask32 & 0xFFFFu;
+        const unsigned int m_hi = mask32 >> 16;
+        // Issue both half-block scale loads upfront when active so LPDDR5X latency overlaps.
+        const unsigned short sc16_lo = m_lo ? ld_cs_u16(sn + (size_t)(kg << 1) * N) : 0u;
+        const unsigned short sc16_hi = m_hi ? ld_cs_u16(sn + (size_t)((kg << 1) + 1u) * N) : 0u;
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            unsigned int m16 = (half == 0) ? (mask32 & 0xFFFFu) : (mask32 >> 16);
+            unsigned int m16 = (half == 0) ? m_lo : m_hi;
             if (!m16) continue;
-            const unsigned int kb16 = (kg << 1) + (unsigned int)half;
-            const unsigned short sc16 = ld_cs_u16(sn + (size_t)kb16 * N);
-            const float2 sf = e4m3x2_to_float2(sc16);
+            const float2 sf = e4m3x2_to_float2((half == 0) ? sc16_lo : sc16_hi);
             const unsigned int h_off = (unsigned int)half * 16u;
-            unsigned int b = h_off + ((unsigned int)__ffs((int)m16) - 1u);
-            m16 &= m16 - 1u;
-            unsigned char w_cur = ld_cs_u8(wn + (size_t)(k_base + b) * nh);
 
             if constexpr (R <= 8) {
                 float blk0[R], blk1[R];
                 #pragma unroll
                 for (int r = 0; r < R; ++r) blk0[r] = blk1[r] = 0.f;
-                while (m16) {
-                    const unsigned int bn = h_off + ((unsigned int)__ffs((int)m16) - 1u);
-                    m16 &= m16 - 1u;
-                    const unsigned char w_nxt = ld_cs_u8(wn + (size_t)(k_base + bn) * nh);
-                    const float2 wf = e2m1x2_to_float2(w_cur);
+                auto accum_blk = [&](unsigned int b, unsigned char wb) {
+                    const float2 wf = e2m1x2_to_float2(wb);
                     #pragma unroll
                     for (int r = 0; r < R; ++r) {
                         const float xk = __shfl_sync(0xffffffffu, xv[r], (int)b);
                         blk0[r] = fmaf(xk, wf.x, blk0[r]);
                         blk1[r] = fmaf(xk, wf.y, blk1[r]);
                     }
-                    b = bn;
-                    w_cur = w_nxt;
-                }
-                {
-                    const float2 wf = e2m1x2_to_float2(w_cur);
-                    #pragma unroll
-                    for (int r = 0; r < R; ++r) {
-                        const float xk = __shfl_sync(0xffffffffu, xv[r], (int)b);
-                        blk0[r] = fmaf(xk, wf.x, blk0[r]);
-                        blk1[r] = fmaf(xk, wf.y, blk1[r]);
+                };
+                while (m16) {
+                    const unsigned int nbits = (unsigned int)__popc(m16);
+                    if (nbits >= 4u) {
+                        const unsigned int b0 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned int b1 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned int b2 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned int b3 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned char w0 = ld_cs_u8(wn + (size_t)(k_base + b0) * nh);
+                        const unsigned char w1 = ld_cs_u8(wn + (size_t)(k_base + b1) * nh);
+                        const unsigned char w2 = ld_cs_u8(wn + (size_t)(k_base + b2) * nh);
+                        const unsigned char w3 = ld_cs_u8(wn + (size_t)(k_base + b3) * nh);
+                        accum_blk(b0, w0); accum_blk(b1, w1); accum_blk(b2, w2); accum_blk(b3, w3);
+                    } else if (nbits == 3u) {
+                        const unsigned int b0 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned int b1 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned int b2 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 = 0u;
+                        const unsigned char w0 = ld_cs_u8(wn + (size_t)(k_base + b0) * nh);
+                        const unsigned char w1 = ld_cs_u8(wn + (size_t)(k_base + b1) * nh);
+                        const unsigned char w2 = ld_cs_u8(wn + (size_t)(k_base + b2) * nh);
+                        accum_blk(b0, w0); accum_blk(b1, w1); accum_blk(b2, w2);
+                    } else if (nbits == 2u) {
+                        const unsigned int b0 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned int b1 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 = 0u;
+                        const unsigned char w0 = ld_cs_u8(wn + (size_t)(k_base + b0) * nh);
+                        const unsigned char w1 = ld_cs_u8(wn + (size_t)(k_base + b1) * nh);
+                        accum_blk(b0, w0); accum_blk(b1, w1);
+                    } else {
+                        const unsigned int b0 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 = 0u;
+                        const unsigned char w0 = ld_cs_u8(wn + (size_t)(k_base + b0) * nh);
+                        accum_blk(b0, w0);
                     }
                 }
                 #pragma unroll
@@ -490,11 +507,8 @@ __device__ __forceinline__ void nvfp4_sparse_w2_body(
                     acc1[r] = fmaf(blk1[r], sf.y, acc1[r]);
                 }
             } else {
-                while (m16) {
-                    const unsigned int bn = h_off + ((unsigned int)__ffs((int)m16) - 1u);
-                    m16 &= m16 - 1u;
-                    const unsigned char w_nxt = ld_cs_u8(wn + (size_t)(k_base + bn) * nh);
-                    float2 wf = e2m1x2_to_float2(w_cur);
+                auto accum_dir = [&](unsigned int b, unsigned char wb) {
+                    float2 wf = e2m1x2_to_float2(wb);
                     wf.x *= sf.x;
                     wf.y *= sf.y;
                     #pragma unroll
@@ -503,18 +517,37 @@ __device__ __forceinline__ void nvfp4_sparse_w2_body(
                         acc0[r] = fmaf(xk, wf.x, acc0[r]);
                         acc1[r] = fmaf(xk, wf.y, acc1[r]);
                     }
-                    b = bn;
-                    w_cur = w_nxt;
-                }
-                {
-                    float2 wf = e2m1x2_to_float2(w_cur);
-                    wf.x *= sf.x;
-                    wf.y *= sf.y;
-                    #pragma unroll
-                    for (int r = 0; r < R; ++r) {
-                        const float xk = __shfl_sync(0xffffffffu, xv[r], (int)b);
-                        acc0[r] = fmaf(xk, wf.x, acc0[r]);
-                        acc1[r] = fmaf(xk, wf.y, acc1[r]);
+                };
+                while (m16) {
+                    const unsigned int nbits = (unsigned int)__popc(m16);
+                    if (nbits >= 4u) {
+                        const unsigned int b0 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned int b1 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned int b2 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned int b3 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned char w0 = ld_cs_u8(wn + (size_t)(k_base + b0) * nh);
+                        const unsigned char w1 = ld_cs_u8(wn + (size_t)(k_base + b1) * nh);
+                        const unsigned char w2 = ld_cs_u8(wn + (size_t)(k_base + b2) * nh);
+                        const unsigned char w3 = ld_cs_u8(wn + (size_t)(k_base + b3) * nh);
+                        accum_dir(b0, w0); accum_dir(b1, w1); accum_dir(b2, w2); accum_dir(b3, w3);
+                    } else if (nbits == 3u) {
+                        const unsigned int b0 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned int b1 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned int b2 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 = 0u;
+                        const unsigned char w0 = ld_cs_u8(wn + (size_t)(k_base + b0) * nh);
+                        const unsigned char w1 = ld_cs_u8(wn + (size_t)(k_base + b1) * nh);
+                        const unsigned char w2 = ld_cs_u8(wn + (size_t)(k_base + b2) * nh);
+                        accum_dir(b0, w0); accum_dir(b1, w1); accum_dir(b2, w2);
+                    } else if (nbits == 2u) {
+                        const unsigned int b0 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 &= m16 - 1u;
+                        const unsigned int b1 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 = 0u;
+                        const unsigned char w0 = ld_cs_u8(wn + (size_t)(k_base + b0) * nh);
+                        const unsigned char w1 = ld_cs_u8(wn + (size_t)(k_base + b1) * nh);
+                        accum_dir(b0, w0); accum_dir(b1, w1);
+                    } else {
+                        const unsigned int b0 = h_off + ((unsigned int)__ffs((int)m16) - 1u); m16 = 0u;
+                        const unsigned char w0 = ld_cs_u8(wn + (size_t)(k_base + b0) * nh);
+                        accum_dir(b0, w0);
                     }
                 }
             }

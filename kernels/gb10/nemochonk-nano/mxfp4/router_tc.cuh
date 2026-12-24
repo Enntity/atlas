@@ -165,6 +165,99 @@ extern "C" __global__ void __launch_bounds__(256, 4) nano_router_tc8(
     nano_bf16_tc_sweep<1, true>(A, W, C, M, N, K);
 }
 
+// Split-K=2 router BF16->FP32 TC kernel: 64 CTAs on 48 SMs (2x occupancy vs 32 CTAs).
+// Grid: (ceil(N / 16), 2, 1), Block: (256, 1, 1). Writes split 0 to C[0..M*N), split 1 to C[M*N..2*M*N).
+extern "C" __global__ void __launch_bounds__(256, 4) nano_router_tc8_sk2(
+    const B* __restrict__ A, const B* __restrict__ W, float* __restrict__ C,
+    unsigned int M, unsigned int N, unsigned int K
+) {
+    constexpr unsigned int K_TILE = 128u;
+    constexpr unsigned int S_STRIDE = 136u;
+    constexpr unsigned int STAGES = 3u;
+    __shared__ __align__(16) B s_w[STAGES][16][S_STRIDE];
+    __shared__ float s_red[8][32][4];
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    const unsigned int g = lane >> 2;
+    const unsigned int c = lane & 3u;
+    const unsigned int n_base = blockIdx.x * 16u;
+    const unsigned int r0 = n_base + g;
+    const unsigned int r1 = r0 + 8u;
+
+    const unsigned int lr = tid >> 4;
+    const unsigned int gr = n_base + lr;
+    const unsigned int c8 = (tid & 15u) * 8u;
+    const unsigned int n_tiles = (K + K_TILE - 1u) >> 7;
+    const unsigned int mid = n_tiles >> 1;
+    const unsigned int split = blockIdx.y;
+    const unsigned int t_begin = split ? mid : 0u;
+    const unsigned int t_end = split ? n_tiles : mid;
+    const unsigned int count = t_end - t_begin;
+
+    auto issue_tile = [&](unsigned int local_ti, unsigned int buf) {
+        if (local_ti < count) {
+            const unsigned int ti = t_begin + local_ti;
+            const unsigned int kl = ti * K_TILE + c8;
+            const bool valid = (gr < N) && (kl < K);
+            const unsigned int dst = (unsigned int)__cvta_generic_to_shared(&s_w[buf][lr][c8]);
+            const void* src = W + (size_t)(valid ? gr : 0u) * K + (valid ? kl : 0u);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(dst), "l"(src), "r"(valid ? 16u : 0u));
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    issue_tile(0u, 0u);
+    issue_tile(1u, 1u);
+
+    const unsigned int ks = warp * 16u;
+    const unsigned int off = ks + 2u * c;
+
+    for (unsigned int lti = 0u; lti < count; ++lti) {
+        const unsigned int buf = lti % STAGES;
+        issue_tile(lti + 2u, (lti + 2u) % STAGES);
+        asm volatile("cp.async.wait_group 2;\n" ::);
+        __syncthreads();
+
+        const unsigned int k0 = (t_begin + lti) * K_TILE;
+        if (k0 + ks < K) {
+            const unsigned int a0 = *reinterpret_cast<const unsigned int*>(&s_w[buf][g][off]);
+            const unsigned int a1 = *reinterpret_cast<const unsigned int*>(&s_w[buf][g + 8u][off]);
+            const unsigned int a2 = *reinterpret_cast<const unsigned int*>(&s_w[buf][g][off + 8u]);
+            const unsigned int a3 = *reinterpret_cast<const unsigned int*>(&s_w[buf][g + 8u][off + 8u]);
+            const unsigned int ak = k0 + off;
+            unsigned int b0 = 0u, b1 = 0u;
+            if (g < M && ak < K) {
+                const B* ap = A + (size_t)g * K + ak;
+                b0 = *reinterpret_cast<const unsigned int*>(ap);
+                b1 = *reinterpret_cast<const unsigned int*>(ap + 8u);
+            }
+            nano_bf16_tc_mma16(acc, a0, a1, a2, a3, b0, b1);
+        }
+        __syncthreads();
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) s_red[warp][lane][i] = acc[i];
+    __syncthreads();
+    if (warp == 0u) {
+        float* dst_c = C + (split ? (size_t)M * N : 0u);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float v = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) v += s_red[w][lane][i];
+            const unsigned int n = (i < 2) ? r0 : r1;
+            const unsigned int m = 2u * c + (i & 1u);
+            if (n < N && m < M) dst_c[(size_t)m * N + n] = v;
+        }
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256, 2) nano_router_tc16(
     const B* __restrict__ A, const B* __restrict__ W, float* __restrict__ C,
     unsigned int M, unsigned int N, unsigned int K

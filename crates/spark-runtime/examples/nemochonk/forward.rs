@@ -75,6 +75,9 @@ pub struct Engine<'a> {
     pub tree_kv: P,
     pub win_path: P,
     pub mtp_tree_buf: P,
+    pub e3_taps: P,
+    pub e3_fused: P,
+    pub skip_e3_fuse: bool,
 }
 impl Engine<'_> {
     pub(super) fn wide(&self, m: u32) -> bool {
@@ -107,6 +110,13 @@ impl Engine<'_> {
     }
     pub fn pos(&self) -> P {
         self.slot(0).offset(MAX_PROMPT_TILE * 4)
+    }
+    pub fn mtp_hidden_src(&self) -> P {
+        if !self.e3_fused.is_null() {
+            self.e3_fused
+        } else {
+            self.slot(2)
+        }
     }
     pub fn new<'a>(
         gpu: &'a dyn GpuBackend,
@@ -273,6 +283,12 @@ impl Engine<'_> {
         } else {
             P::NULL
         };
+        let (e3_taps, e3_fused) = if w.has("mtp_fc_3tap.weight") {
+            let cap_rows = width.max(64);
+            (gpu.alloc(cap_rows * 3 * 3072 * 2)?, gpu.alloc(cap_rows * 3072 * 2)?)
+        } else {
+            (P::NULL, P::NULL)
+        };
         Ok(Engine {
             gpu,
             w,
@@ -331,6 +347,9 @@ impl Engine<'_> {
             tree_kv,
             win_path,
             mtp_tree_buf,
+            e3_taps,
+            e3_fused,
+            skip_e3_fuse: false,
         })
     }
     fn op(
@@ -351,6 +370,7 @@ impl Engine<'_> {
         let w = |k: &str| self.w.at(&format!("{f}.{k}"));
         let rbuf = if self.wide(m) { t(19) } else { t(5) };
         profile::mark("router_proj")?;
+        let mut router_sk2 = false;
         if self.wide(m) {
             spark_runtime::cublaslt::bf16_gemm_act_weight_t_f32out(
                 t(3).0,
@@ -360,6 +380,17 @@ impl Engine<'_> {
                 512,
                 3072,
                 self.gpu.default_stream(),
+            )?;
+        } else if self.accelerated && (2..=8).contains(&m) {
+            router_sk2 = true;
+            self.op(
+                "nano_router_tc8_sk2",
+                32,
+                2,
+                1,
+                256,
+                &[t(3), w("gate.weight"), t(5)],
+                &[m, 512, 3072],
             )?;
         } else if self.accelerated && m > 1 {
             for base in (0..m as usize).step_by(32) {
@@ -402,15 +433,27 @@ impl Engine<'_> {
                 )?;
             }
         }
-        self.op(
-            "nano_route",
-            m,
-            1,
-            1,
-            512,
-            &[rbuf, w("router_biases"), t(6), t(7)],
-            &[],
-        )?;
+        if router_sk2 {
+            self.op(
+                "nano_route_sk2",
+                m,
+                1,
+                1,
+                512,
+                &[rbuf, w("router_biases"), t(6), t(7)],
+                &[m],
+            )?;
+        } else {
+            self.op(
+                "nano_route",
+                m,
+                1,
+                1,
+                512,
+                &[rbuf, w("router_biases"), t(6), t(7)],
+                &[],
+            )?;
+        }
         self.proj(
             &format!("{f}.routed_expert_down_proj.weight"),
             t(3),
@@ -603,6 +646,17 @@ impl Engine<'_> {
                 read(pending, &a, "attention", moe)?;
             }
             self.probe(&format!("{key}.input"), t(2), m as usize * 3072)?;
+            if !self.e3_taps.is_null() && !self.skip_e3_fuse && (bi == 3 || bi == 21) {
+                self.op(
+                    "nano_e3_pack_tap",
+                    m,
+                    1,
+                    1,
+                    256,
+                    &[t(2), self.e3_taps],
+                    &[if bi == 3 { 0 } else { 1 }],
+                )?;
+            }
             if b.sparse {
                 self.sparse(&key, m, s, indexed)?;
                 s += 1;
@@ -765,7 +819,7 @@ impl Engine<'_> {
             if self.capture_taps
                 && (self.capture_tap_cnt > 0 || !self.capture_tap_spans.is_empty())
                 && let Some(df2) = &self.dflash2
-                && let Some(tap_idx) = dflash2::DF2_TAPS.iter().position(|&id| id == bi)
+                && let Some(tap_idx) = df2.tap_blocks.iter().position(|&id| id == bi)
             {
                 if let Some([extra, wr, keep]) = pending.take() {
                     self.op(
@@ -833,6 +887,20 @@ impl Engine<'_> {
                 P::NULL,
                 P::NULL,
             ],
-        )
+        )?;
+        if !self.e3_taps.is_null() && !self.skip_e3_fuse {
+            self.op("nano_e3_pack_tap", m, 1, 1, 256, &[t(2), self.e3_taps], &[2])?;
+            self.proj("mtp_fc_3tap.weight", self.e3_taps, self.e3_fused, m, 3072, 9216)?;
+            self.op(
+                "nano_bf16_add_inplace",
+                (m * 3072).div_ceil(256),
+                1,
+                1,
+                256,
+                &[self.e3_fused, t(2)],
+                &[m * 3072],
+            )?;
+        }
+        Ok(())
     }
 }

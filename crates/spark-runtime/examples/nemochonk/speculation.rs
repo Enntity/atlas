@@ -28,16 +28,16 @@ impl Session<'_> {
             Phase::Prime(8) => 3,
             Phase::Prime(32) if !e.wide(32) => 23,
             Phase::Prime(1) => 4,
-            Phase::Prime(n) => return e.prime(n),
+            Phase::Prime(n) => return e.prime_from(e.mtp_hidden_src(), n),
             Phase::Verify(screen, _) => (if indexed { 10 } else { 5 }) + usize::from(screen),
         };
         let dispatch = || match phase {
-            Phase::Prime(n) => e.prime(n),
+            Phase::Prime(n) => e.prime_from(e.mtp_hidden_src(), n),
             Phase::Accept => {
                 // The verifier left the draft id at token[2] and the
                 // accepted position in cmd[0]. No host upload is needed.
                 g.copy_d2d_async(e.token().offset(8), e.token(), 4, s)?;
-                e.prime(1)?;
+                e.prime_from(e.mtp_hidden_src(), 1)?;
                 g.copy_d2d_async(e.slot(25), e.slot(2), 6144, s)
             }
             Phase::Verify(screen, _) => {
@@ -121,7 +121,7 @@ impl Session<'_> {
         }
         let ttft = start.elapsed().as_secs_f64();
         if r.screen && !self.engine.count_routes {
-            g.copy_d2d_async(self.engine.slot(2), self.engine.slot(25), 6144, stream)?;
+            g.copy_d2d_async(self.engine.mtp_hidden_src(), self.engine.slot(25), 6144, stream)?;
             let mut lane = lanes::Lane::new(r, ids, ttft);
             while lane.active() {
                 let mut rows = [(0, 0, start, &mut lane)];

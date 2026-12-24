@@ -407,16 +407,20 @@ impl Engine<'_> {
         for base in (0..m as usize).step_by(32) {
             let rows = (m as usize - base).min(32) as u32;
             if let Some((wt, st)) = tiled {
-                let kname = if rows <= 8 {
-                    "nano_w4a16_gemv_tc8_tiled"
+                let (kname, block_x) = if rows <= 8 && k == 1536 {
+                    ("nano_w4a16_gemv_tc8_tiled_w4", 128u32)
+                } else if rows <= 8 && k == 768 {
+                    ("nano_w4a16_gemv_tc8_tiled_w6", 192u32)
+                } else if rows <= 8 {
+                    ("nano_w4a16_gemv_tc8_tiled", 256u32)
                 } else if rows <= 16 {
-                    "nano_w4a16_gemv_tc16_tiled"
+                    ("nano_w4a16_gemv_tc16_tiled", 256u32)
                 } else {
-                    "nano_w4a16_gemv_tc32_tiled"
+                    ("nano_w4a16_gemv_tc32_tiled", 256u32)
                 };
                 KernelLaunch::new(self.gpu, self.gpu.kernel("nano_w4", kname)?)
                     .grid([n / 16, 1, 1])
-                    .block([256, 1, 1])
+                    .block([block_x, 1, 1])
                     .arg_ptr(x.offset(base * k as usize * 2))
                     .arg_ptr(wt)
                     .arg_ptr(st)

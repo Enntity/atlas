@@ -1235,3 +1235,332 @@ extern "C" __global__ void __launch_bounds__(256, 2) nano_moe_sparse_w2_multi(
         }
     }
 }
+
+// ── Unified single-launch 4x-ILP ReLU^2 sparse FC2 (NTILES=6, D_TILE=128, 4 ch/lane) ──
+// Eliminates the 2-launch c1+multi split (28 launches/step instead of 56), doubles CTA
+// parallelism at M=1 (60 CTAs vs 30 CTAs on 48 SMs), halves register pressure & SMEM (4 KB),
+// and issues up to 4 independent ld.global.cs.u16 loads concurrently per warp to hide GB10
+// LPDDR5X latency. 100% lossless (bit-compatible FP32 accumulation), works in Spark & Strict.
+namespace nano_moe_tc_ns {
+
+template <unsigned int RC>
+__device__ __forceinline__ void sparse_w2_v2_chunk(
+    const B* __restrict__ x,
+    const unsigned char* ew,
+    const unsigned char* es,
+    const int* s_slots,
+    unsigned int r_off,
+    float (*s_red)[32][4],
+    B* __restrict__ out,
+    unsigned int n_base
+) {
+    const unsigned int warp = threadIdx.x >> 5;
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned short* xp[RC];
+    #pragma unroll
+    for (unsigned int r = 0u; r < RC; ++r) {
+        xp[r] = reinterpret_cast<const unsigned short*>(x + (size_t)(unsigned int)s_slots[r_off + r] * 4096u);
+    }
+    float acc[RC][4];
+    #pragma unroll
+    for (unsigned int r = 0u; r < RC; ++r) {
+        acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = 0.f;
+    }
+
+    for (unsigned int kb = warp; kb < 128u; kb += 8u) {
+        const unsigned int kl = (kb << 5) + lane;
+        float xv[RC];
+        unsigned int any_nz = 0u;
+        #pragma unroll
+        for (unsigned int r = 0u; r < RC; ++r) {
+            const unsigned short bits = __ldg(xp[r] + kl);
+            any_nz |= (bits & 0x7FFFu);
+            xv[r] = __bfloat162float(__ushort_as_bfloat16(bits));
+        }
+        unsigned int mask = __ballot_sync(0xffffffffu, any_nz != 0u);
+        if (!mask) continue;
+
+        const unsigned int sc32 = ld_cs_u32(es + (size_t)kb * 768u);
+        const unsigned int k_base = kb << 5;
+        float blk[RC][4];
+        #pragma unroll
+        for (unsigned int r = 0u; r < RC; ++r) {
+            blk[r][0] = blk[r][1] = blk[r][2] = blk[r][3] = 0.f;
+        }
+
+        auto accum1 = [&](unsigned int b, unsigned short wp) {
+            float w0, w1, w2, w3;
+            e2m1x4_to_float4(wp, w0, w1, w2, w3);
+            #pragma unroll
+            for (unsigned int r = 0u; r < RC; ++r) {
+                const float xk = __shfl_sync(0xffffffffu, xv[r], (int)b);
+                blk[r][0] = fmaf(xk, w0, blk[r][0]);
+                blk[r][1] = fmaf(xk, w1, blk[r][1]);
+                blk[r][2] = fmaf(xk, w2, blk[r][2]);
+                blk[r][3] = fmaf(xk, w3, blk[r][3]);
+            }
+        };
+
+        while (mask) {
+            const unsigned int nbits = (unsigned int)__popc(mask);
+            if (nbits >= 4u) {
+                const unsigned int b0 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                const unsigned int b1 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                const unsigned int b2 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                const unsigned int b3 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                const unsigned short w0 = ld_cs_u16(ew + (size_t)(k_base + b0) * 384u);
+                const unsigned short w1 = ld_cs_u16(ew + (size_t)(k_base + b1) * 384u);
+                const unsigned short w2 = ld_cs_u16(ew + (size_t)(k_base + b2) * 384u);
+                const unsigned short w3 = ld_cs_u16(ew + (size_t)(k_base + b3) * 384u);
+                accum1(b0, w0);
+                accum1(b1, w1);
+                accum1(b2, w2);
+                accum1(b3, w3);
+            } else if (nbits == 3u) {
+                const unsigned int b0 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                const unsigned int b1 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                const unsigned int b2 = (unsigned int)__ffs((int)mask) - 1u; mask = 0u;
+                const unsigned short w0 = ld_cs_u16(ew + (size_t)(k_base + b0) * 384u);
+                const unsigned short w1 = ld_cs_u16(ew + (size_t)(k_base + b1) * 384u);
+                const unsigned short w2 = ld_cs_u16(ew + (size_t)(k_base + b2) * 384u);
+                accum1(b0, w0);
+                accum1(b1, w1);
+                accum1(b2, w2);
+            } else if (nbits == 2u) {
+                const unsigned int b0 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                const unsigned int b1 = (unsigned int)__ffs((int)mask) - 1u; mask = 0u;
+                const unsigned short w0 = ld_cs_u16(ew + (size_t)(k_base + b0) * 384u);
+                const unsigned short w1 = ld_cs_u16(ew + (size_t)(k_base + b1) * 384u);
+                accum1(b0, w0);
+                accum1(b1, w1);
+            } else {
+                const unsigned int b0 = (unsigned int)__ffs((int)mask) - 1u; mask = 0u;
+                const unsigned short w0 = ld_cs_u16(ew + (size_t)(k_base + b0) * 384u);
+                accum1(b0, w0);
+            }
+        }
+        const float sc0 = __uint_as_float((sc32 & 0xFFu) << 23);
+        const float sc1 = __uint_as_float(((sc32 >> 8) & 0xFFu) << 23);
+        const float sc2 = __uint_as_float(((sc32 >> 16) & 0xFFu) << 23);
+        const float sc3 = __uint_as_float((sc32 >> 24) << 23);
+        #pragma unroll
+        for (unsigned int r = 0u; r < RC; ++r) {
+            acc[r][0] = fmaf(blk[r][0], sc0, acc[r][0]);
+            acc[r][1] = fmaf(blk[r][1], sc1, acc[r][1]);
+            acc[r][2] = fmaf(blk[r][2], sc2, acc[r][2]);
+            acc[r][3] = fmaf(blk[r][3], sc3, acc[r][3]);
+        }
+    }
+
+    #pragma unroll
+    for (unsigned int r = 0u; r < RC; ++r) {
+        if (r > 0u) __syncthreads();
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) s_red[warp][lane][c] = acc[r][c];
+        __syncthreads();
+        if (warp == 0u) {
+            float v[4];
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                v[c] = s_red[0][lane][c] + s_red[1][lane][c] + s_red[2][lane][c] + s_red[3][lane][c]
+                     + s_red[4][lane][c] + s_red[5][lane][c] + s_red[6][lane][c] + s_red[7][lane][c];
+            }
+            const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0], v[1]);
+            const __nv_bfloat162 p1 = __floats2bfloat162_rn(v[2], v[3]);
+            const unsigned int sl = (unsigned int)s_slots[r_off + r];
+            *reinterpret_cast<uint2*>(out + (size_t)sl * 768u + n_base + 4u * lane) =
+                make_uint2(*reinterpret_cast<const unsigned int*>(&p0),
+                           *reinterpret_cast<const unsigned int*>(&p1));
+        }
+    }
+    __syncthreads();
+}
+
+} // namespace nano_moe_tc_ns
+
+// Unified persistent 8-warp split-K 4x-ILP ReLU^2 sparse FC2 over ALL units [0..U).
+// Grid: (192, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256, 4) nano_moe_sparse_w2_v2(
+    const B* __restrict__ x,
+    const unsigned char* __restrict__ w_col,
+    const unsigned char* __restrict__ s_col,
+    int* __restrict__ meta,
+    B* __restrict__ out
+) {
+    using namespace nano_moe_tc_ns;
+    const unsigned int U = (unsigned int)meta[0];
+    if (U == 0u) return;
+
+    __shared__ int s_slots[MAX_UNIT_ROWS];
+    __shared__ int s_item;
+    __shared__ float s_red[8][32][4]; // 4 KB (half of v1!)
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    constexpr unsigned int NTILES = 6u; // 768 / 128 -> 4 ch/lane, 64B coalesced weights, 60 CTAs @ M=1!
+    const unsigned int total_items = U * NTILES;
+    int* claim_ptr = meta + 7;
+
+    while (true) {
+        if (tid == 0u) s_item = atomicAdd(claim_ptr, 1);
+        __syncthreads();
+        const unsigned int item = (unsigned int)s_item;
+        if (item >= total_items) break;
+
+        const unsigned int u = item / NTILES;
+        const unsigned int ntile = item % NTILES;
+        const int* desc = meta + UNIT_OFF + 3u * u;
+        const unsigned int expert = (unsigned int)desc[0];
+        const unsigned int off = (unsigned int)desc[1];
+        const unsigned int cnt = (unsigned int)desc[2];
+        if (tid < cnt) s_slots[tid] = meta[ORDER_OFF + off + tid];
+        __syncthreads();
+
+        const unsigned int n_base = ntile * 128u;
+        const unsigned char* ew = w_col + (size_t)expert * (4096u * 384u) + (size_t)ntile * 64u + 2u * lane;
+        const unsigned char* es = s_col + (size_t)expert * (128u * 768u) + n_base + 4u * lane;
+
+        if (cnt == 1u) {
+            sparse_w2_v2_chunk<1u>(x, ew, es, s_slots, 0u, s_red, out, n_base);
+        } else if (cnt == 2u) {
+            sparse_w2_v2_chunk<2u>(x, ew, es, s_slots, 0u, s_red, out, n_base);
+        } else if (cnt == 3u) {
+            sparse_w2_v2_chunk<3u>(x, ew, es, s_slots, 0u, s_red, out, n_base);
+        } else if (cnt == 4u) {
+            sparse_w2_v2_chunk<4u>(x, ew, es, s_slots, 0u, s_red, out, n_base);
+        } else {
+            for (unsigned int r_off = 0u; r_off < cnt; r_off += 8u) {
+                const unsigned int rc = min(8u, cnt - r_off);
+                if (rc == 1u) {
+                    sparse_w2_v2_chunk<1u>(x, ew, es, s_slots, r_off, s_red, out, n_base);
+                    continue;
+                }
+                if (rc == 2u) {
+                    sparse_w2_v2_chunk<2u>(x, ew, es, s_slots, r_off, s_red, out, n_base);
+                    continue;
+                }
+                if (rc == 3u) {
+                    sparse_w2_v2_chunk<3u>(x, ew, es, s_slots, r_off, s_red, out, n_base);
+                    continue;
+                }
+                if (rc == 4u) {
+                    sparse_w2_v2_chunk<4u>(x, ew, es, s_slots, r_off, s_red, out, n_base);
+                    continue;
+                }
+                const unsigned short* xp[8];
+                #pragma unroll
+                for (unsigned int r = 0u; r < 8u; ++r) {
+                    const unsigned int sl = (unsigned int)s_slots[r_off + (r < rc ? r : 0u)];
+                    xp[r] = reinterpret_cast<const unsigned short*>(x + (size_t)sl * 4096u);
+                }
+                float acc[8][4];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = 0.f;
+
+                for (unsigned int kb = warp; kb < 128u; kb += 8u) {
+                    const unsigned int kl = (kb << 5) + lane;
+                    float xv[8];
+                    unsigned int any_nz = 0u;
+                    #pragma unroll
+                    for (unsigned int r = 0u; r < 8u; ++r) {
+                        if (r < rc) {
+                            const unsigned short bits = __ldg(xp[r] + kl);
+                            any_nz |= (bits & 0x7FFFu);
+                            xv[r] = __bfloat162float(__ushort_as_bfloat16(bits));
+                        } else {
+                            xv[r] = 0.f;
+                        }
+                    }
+                    unsigned int mask = __ballot_sync(0xffffffffu, any_nz != 0u);
+                    if (!mask) continue;
+
+                    const unsigned int sc32 = ld_cs_u32(es + (size_t)kb * 768u);
+                    const float sc0 = __uint_as_float((sc32 & 0xFFu) << 23);
+                    const float sc1 = __uint_as_float(((sc32 >> 8) & 0xFFu) << 23);
+                    const float sc2 = __uint_as_float(((sc32 >> 16) & 0xFFu) << 23);
+                    const float sc3 = __uint_as_float((sc32 >> 24) << 23);
+                    const unsigned int k_base = kb << 5;
+
+                    auto accum8 = [&](unsigned int b, unsigned short wp) {
+                        float w0, w1, w2, w3;
+                        e2m1x4_to_float4(wp, w0, w1, w2, w3);
+                        w0 *= sc0; w1 *= sc1; w2 *= sc2; w3 *= sc3;
+                        #pragma unroll
+                        for (unsigned int r = 0u; r < 8u; ++r) {
+                            const float xk = __shfl_sync(0xffffffffu, xv[r], (int)b);
+                            acc[r][0] = fmaf(xk, w0, acc[r][0]);
+                            acc[r][1] = fmaf(xk, w1, acc[r][1]);
+                            acc[r][2] = fmaf(xk, w2, acc[r][2]);
+                            acc[r][3] = fmaf(xk, w3, acc[r][3]);
+                        }
+                    };
+
+                    while (mask) {
+                        const unsigned int nbits = (unsigned int)__popc(mask);
+                        if (nbits >= 4u) {
+                            const unsigned int b0 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                            const unsigned int b1 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                            const unsigned int b2 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                            const unsigned int b3 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                            const unsigned short w0 = ld_cs_u16(ew + (size_t)(k_base + b0) * 384u);
+                            const unsigned short w1 = ld_cs_u16(ew + (size_t)(k_base + b1) * 384u);
+                            const unsigned short w2 = ld_cs_u16(ew + (size_t)(k_base + b2) * 384u);
+                            const unsigned short w3 = ld_cs_u16(ew + (size_t)(k_base + b3) * 384u);
+                            accum8(b0, w0);
+                            accum8(b1, w1);
+                            accum8(b2, w2);
+                            accum8(b3, w3);
+                        } else if (nbits == 3u) {
+                            const unsigned int b0 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                            const unsigned int b1 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                            const unsigned int b2 = (unsigned int)__ffs((int)mask) - 1u; mask = 0u;
+                            const unsigned short w0 = ld_cs_u16(ew + (size_t)(k_base + b0) * 384u);
+                            const unsigned short w1 = ld_cs_u16(ew + (size_t)(k_base + b1) * 384u);
+                            const unsigned short w2 = ld_cs_u16(ew + (size_t)(k_base + b2) * 384u);
+                            accum8(b0, w0);
+                            accum8(b1, w1);
+                            accum8(b2, w2);
+                        } else if (nbits == 2u) {
+                            const unsigned int b0 = (unsigned int)__ffs((int)mask) - 1u; mask &= mask - 1u;
+                            const unsigned int b1 = (unsigned int)__ffs((int)mask) - 1u; mask = 0u;
+                            const unsigned short w0 = ld_cs_u16(ew + (size_t)(k_base + b0) * 384u);
+                            const unsigned short w1 = ld_cs_u16(ew + (size_t)(k_base + b1) * 384u);
+                            accum8(b0, w0);
+                            accum8(b1, w1);
+                        } else {
+                            const unsigned int b0 = (unsigned int)__ffs((int)mask) - 1u; mask = 0u;
+                            const unsigned short w0 = ld_cs_u16(ew + (size_t)(k_base + b0) * 384u);
+                            accum8(b0, w0);
+                        }
+                    }
+                }
+
+                #pragma unroll
+                for (unsigned int r = 0u; r < 8u; ++r) {
+                    if (r < rc) {
+                        if (r > 0u) __syncthreads();
+                        #pragma unroll
+                        for (int c = 0; c < 4; ++c) s_red[warp][lane][c] = acc[r][c];
+                        __syncthreads();
+                        if (warp == 0u) {
+                            float v[4];
+                            #pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                v[c] = s_red[0][lane][c] + s_red[1][lane][c] + s_red[2][lane][c] + s_red[3][lane][c]
+                                     + s_red[4][lane][c] + s_red[5][lane][c] + s_red[6][lane][c] + s_red[7][lane][c];
+                            }
+                            const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0], v[1]);
+                            const __nv_bfloat162 p1 = __floats2bfloat162_rn(v[2], v[3]);
+                            const unsigned int sl = (unsigned int)s_slots[r_off + r];
+                            *reinterpret_cast<uint2*>(out + (size_t)sl * 768u + n_base + 4u * lane) =
+                                make_uint2(*reinterpret_cast<const unsigned int*>(&p0),
+                                           *reinterpret_cast<const unsigned int*>(&p1));
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+}

@@ -27,6 +27,19 @@ __device__ float sum256(float v) {
     __syncthreads();
     return sum32((i&31)<8 ? p[i&31] : 0.f);
 }
+// Fused dual 256-thread reduction in 2 barriers instead of 4 (bit-identical to 2x sum256).
+__device__ float2 sum256_pair(float v0, float v1) {
+    __shared__ float p0[8], p1[8];
+    int i = threadIdx.x;
+    v0 = sum32(v0);
+    v1 = sum32(v1);
+    __syncthreads();
+    if (!(i & 31)) { p0[i >> 5] = v0; p1[i >> 5] = v1; }
+    __syncthreads();
+    return make_float2(
+        sum32((i & 31) < 8 ? p0[i & 31] : 0.f),
+        sum32((i & 31) < 8 ? p1[i & 31] : 0.f));
+}
 extern "C" __global__ void nano_embed(const B *table,const int *ids,B *res) {
     int t=blockIdx.x;
     for(int i=threadIdx.x;i<D;i+=256) {
@@ -115,8 +128,14 @@ extern "C" __global__ void nano_transition(B *res,const B *a,const B *b,
         }
         rv0[vi]=p0; rv1[vi]=p1; rv2[vi]=p2;
     }
-    float inv=rsqrtf(sum256(s)/D+1.e-5f);
-    float inv2=r2?rsqrtf(sum256(d)/D+1.e-5f):0.f;
+    float inv, inv2 = 0.f;
+    if (r2) {
+        float2 sd = sum256_pair(s, d);
+        inv = rsqrtf(sd.x / D + 1.e-5f);
+        inv2 = rsqrtf(sd.y / D + 1.e-5f);
+    } else {
+        inv = rsqrtf(sum256(s) / D + 1.e-5f);
+    }
     const uint2 *wv=reinterpret_cast<const uint2*>(w);
     const uint2 *w2v=r2?reinterpret_cast<const uint2*>(w2):nullptr;
     uint2 *ov=reinterpret_cast<uint2*>(out+t*D);
@@ -198,8 +217,16 @@ extern "C" __global__ void nano_transition_mxfp8(
         }
         rv0[vi] = p0; rv1[vi] = p1; rv2[vi] = p2;
     }
-    const float inv = rsqrtf(sum256(s) / D + 1.e-5f);
-    const float inv2 = r2 ? rsqrtf(sum256(d) / D + 1.e-5f) : 0.f;
+    float inv_m, inv2_m = 0.f;
+    if (r2) {
+        float2 sd = sum256_pair(s, d);
+        inv_m = rsqrtf(sd.x / D + 1.e-5f);
+        inv2_m = rsqrtf(sd.y / D + 1.e-5f);
+    } else {
+        inv_m = rsqrtf(sum256(s) / D + 1.e-5f);
+    }
+    const float inv = inv_m;
+    const float inv2 = inv2_m;
     const uint2 *wv = reinterpret_cast<const uint2*>(w);
     const uint2 *w2v = r2 ? reinterpret_cast<const uint2*>(w2) : nullptr;
     unsigned int *qv = reinterpret_cast<unsigned int*>(q_out + (size_t)t * D);
@@ -299,8 +326,16 @@ extern "C" __global__ void nano_transition_nvfp4(
         }
         rv0[vi] = p0; rv1[vi] = p1; rv2[vi] = p2;
     }
-    const float inv = rsqrtf(sum256(s) / D + 1.e-5f);
-    const float inv2 = r2 ? rsqrtf(sum256(d) / D + 1.e-5f) : 0.f;
+    float inv_m, inv2_m = 0.f;
+    if (r2) {
+        float2 sd = sum256_pair(s, d);
+        inv_m = rsqrtf(sd.x / D + 1.e-5f);
+        inv2_m = rsqrtf(sd.y / D + 1.e-5f);
+    } else {
+        inv_m = rsqrtf(sum256(s) / D + 1.e-5f);
+    }
+    const float inv = inv_m;
+    const float inv2 = inv2_m;
     const uint2 *wv = reinterpret_cast<const uint2*>(w);
     const uint2 *w2v = r2 ? reinterpret_cast<const uint2*>(w2) : nullptr;
     uint2 *ov = out ? reinterpret_cast<uint2*>(out + (size_t)t * D) : nullptr;
@@ -462,6 +497,129 @@ extern "C" __global__ void nano_conv_tree(
                 + float(z) * float(w[4 * i + 2]) + float(a) * float(w[4 * i + 3]);
         x[row * dim + i] = B(s * sig(s));
         B *dst = (row == 0) ? src : (k_snap + size_t(row) * (NANO_REC / 2));
+        dst[i] = v; dst[i + dim] = z; dst[i + dim * 2] = a;
+    }
+}
+// Fused Q+K+V decode/verify 4-tap causal conv (66 CTAs = 12 Q + 36 K + 18 V, eliminates 64 launches/step).
+__device__ __forceinline__ void conv_select_qkv(
+    B *xq, B *xk, B *xv, const B *wq, const B *wk, const B *wv,
+    B *&x, const B *&w, int &dim, int &i, size_t &h_off
+) {
+    int bx = blockIdx.x;
+    if (bx < 12) {
+        x = xq; w = wq; dim = 3072; i = bx * 256 + threadIdx.x; h_off = 0u;
+    } else if (bx < 48) {
+        x = xk; w = wk; dim = 9216; i = (bx - 12) * 256 + threadIdx.x; h_off = 3072u * 3u;
+    } else {
+        x = xv; w = wv; dim = 4608; i = (bx - 48) * 256 + threadIdx.x; h_off = 12288u * 3u;
+    }
+}
+extern "C" __global__ void nano_conv_qkv(
+    B *xq, B *xk, B *xv, const B *wq, const B *wk, const B *wv,
+    B *hist, B *saved, int rows
+) {
+    B *x; const B *w; int dim, i; size_t h_off;
+    conv_select_qkv(xq, xk, xv, wq, wk, wv, x, w, dim, i, h_off);
+    hist += h_off;
+    if (saved) saved += h_off;
+    B u = hist[i], v = hist[i + dim], z = hist[i + dim * 2];
+    for (int t = 0; t < rows; ++t) {
+        B a = x[t * dim + i];
+        float s = float(u) * float(w[4 * i]) + float(v) * float(w[4 * i + 1])
+                + float(z) * float(w[4 * i + 2]) + float(a) * float(w[4 * i + 3]);
+        x[t * dim + i] = B(s * sig(s));
+        u = v; v = z; z = a;
+        if (saved && !t) { saved[i] = u; saved[i + dim] = v; saved[i + dim * 2] = z; }
+    }
+    hist[i] = u; hist[i + dim] = v; hist[i + dim * 2] = z;
+}
+extern "C" __global__ void nano_conv_lanes_qkv(
+    B *xq, B *xk, B *xv, const B *wq, const B *wk, const B *wv,
+    B *hist, B *saved, const int *p
+) {
+    B *x; const B *w; int dim, i; size_t h_off;
+    conv_select_qkv(xq, xk, xv, wq, wk, wv, x, w, dim, i, h_off);
+    int step = -p[0], l = blockIdx.y, slot = p[2 + l * 4], parity = p[5 + l * 4];
+    size_t shift = size_t(slot) * (NANO_REC / 2) + h_off;
+    B *src = (parity ? saved : hist) + shift;
+    B *alt = (parity ? hist : saved) + shift;
+    if (step == 1) {
+        B u = src[i], v = src[i + dim], z = src[i + dim * 2];
+        B a = x[l * dim + i];
+        float s = float(u) * float(w[4 * i]) + float(v) * float(w[4 * i + 1])
+                + float(z) * float(w[4 * i + 2]) + float(a) * float(w[4 * i + 3]);
+        x[l * dim + i] = B(s * sig(s));
+        src[i] = v; src[i + dim] = z; src[i + dim * 2] = a;
+        return;
+    }
+    B u = src[i], v = src[i + dim], z = src[i + dim * 2];
+    B *xl = x + l * 2 * dim;
+    B a0 = xl[i];
+    float s0 = float(u) * float(w[4 * i]) + float(v) * float(w[4 * i + 1])
+             + float(z) * float(w[4 * i + 2]) + float(a0) * float(w[4 * i + 3]);
+    xl[i] = B(s0 * sig(s0));
+    u = v; v = z; z = a0;
+    src[i] = u; src[i + dim] = v; src[i + dim * 2] = z;
+    B a1 = xl[dim + i];
+    float s1 = float(u) * float(w[4 * i]) + float(v) * float(w[4 * i + 1])
+             + float(z) * float(w[4 * i + 2]) + float(a1) * float(w[4 * i + 3]);
+    xl[dim + i] = B(s1 * sig(s1));
+    alt[i] = v; alt[i + dim] = z; alt[i + dim * 2] = a1;
+}
+extern "C" __global__ void nano_conv_lanes_k_qkv(
+    B *xq, B *xk, B *xv, const B *wq, const B *wk, const B *wv,
+    B *hist, B *saved, B *k_snap, const int *p
+) {
+    B *x; const B *w; int dim, i; size_t h_off;
+    conv_select_qkv(xq, xk, xv, wq, wk, wv, x, w, dim, i, h_off);
+    int step = -p[0], l = blockIdx.y, slot = p[2 + l * 4], parity = p[5 + l * 4];
+    size_t shift = size_t(slot) * (NANO_REC / 2) + h_off;
+    B *src = (parity ? saved : hist) + shift;
+    B *alt = (parity ? hist : saved) + shift;
+    B u = src[i], v = src[i + dim], z = src[i + dim * 2];
+    B *xl = x + l * step * dim;
+    for (int row = 0; row < step; ++row) {
+        B a = xl[row * dim + i];
+        float s = float(u) * float(w[4 * i]) + float(v) * float(w[4 * i + 1])
+                + float(z) * float(w[4 * i + 2]) + float(a) * float(w[4 * i + 3]);
+        xl[row * dim + i] = B(s * sig(s));
+        u = v; v = z; z = a;
+        B *dst = (row == 0) ? src : ((row == 1) ? alt : (k_snap + size_t(l * step + row) * (NANO_REC / 2) + h_off));
+        dst[i] = u; dst[i + dim] = v; dst[i + dim * 2] = z;
+    }
+}
+extern "C" __global__ void nano_conv_tree_qkv(
+    B *xq, B *xk, B *xv, const B *wq, const B *wk, const B *wv,
+    B *hist, B *saved, B *k_snap, const int *p, const int *tree_meta
+) {
+    B *x; const B *w; int dim, i; size_t h_off;
+    conv_select_qkv(xq, xk, xv, wq, wk, wv, x, w, dim, i, h_off);
+    int step = -p[0], slot = p[2], parity = p[5];
+    size_t shift = size_t(slot) * (NANO_REC / 2) + h_off;
+    B *src = (parity ? saved : hist) + shift;
+    B h0 = src[i], h1 = src[i + dim], h2 = src[i + dim * 2];
+    const int *tree_parent = tree_meta;
+    B raw[16];
+    for (int row = 0; row < step; ++row) {
+        B a = x[row * dim + i];
+        raw[row] = a;
+        int p1 = tree_parent[row];
+        int p2 = (p1 >= 0) ? tree_parent[p1] : -1;
+        int p3 = (p2 >= 0) ? tree_parent[p2] : -1;
+        B u, v, z;
+        if (p1 < 0) {
+            u = h0; v = h1; z = h2;
+        } else if (p2 < 0) {
+            u = h1; v = h2; z = raw[p1];
+        } else if (p3 < 0) {
+            u = h2; v = raw[p2]; z = raw[p1];
+        } else {
+            u = raw[p3]; v = raw[p2]; z = raw[p1];
+        }
+        float s = float(u) * float(w[4 * i]) + float(v) * float(w[4 * i + 1])
+                + float(z) * float(w[4 * i + 2]) + float(a) * float(w[4 * i + 3]);
+        x[row * dim + i] = B(s * sig(s));
+        B *dst = (row == 0) ? src : (k_snap + size_t(row) * (NANO_REC / 2) + h_off);
         dst[i] = v; dst[i + dim] = z; dst[i + dim * 2] = a;
     }
 }
@@ -757,6 +915,37 @@ extern "C" __global__ void nano_route(const float *logits,const float *bias,int 
     if(i<10) {
         float total=0; for(int j=0;j<10;j++) total+=p[chosen[j]];
         ids[t*10+i]=chosen[i]; mix[t*10+i]=3.16f*p[chosen[i]]/total;
+    }
+}
+// Split-K=2 companion router selection: sums the two partial router buffers [0..m) and [m..2m).
+extern "C" __global__ void nano_route_sk2(
+    const float *logits, const float *bias, int *ids, float *mix, unsigned int m
+) {
+    __shared__ float p[512];
+    __shared__ unsigned best[16], chosen[10];
+    unsigned i = threadIdx.x, t = blockIdx.x, lane = i % 32, warp = i / 32;
+    p[i] = sig(logits[t * 512 + i] + logits[(m + t) * 512 + i]);
+    float value = p[i] + bias[i];
+    unsigned bits = __float_as_uint(value == 0.f ? 0.f : value);
+    unsigned key = (bits >> 31) ? ~bits : bits ^ 0x80000000u;
+    #pragma unroll
+    for (int j = 0; j < 10; j++) {
+        unsigned local = __reduce_max_sync(0xffffffff, key);
+        unsigned winner = __ffs(__ballot_sync(0xffffffff, local == key)) - 1;
+        if (!lane) best[warp] = local;
+        __syncthreads();
+        unsigned v = lane < 16 ? best[lane] : 0;
+        unsigned top = __reduce_max_sync(0xffffffff, v);
+        unsigned w = __ffs(__ballot_sync(0xffffffff, v == top)) - 1;
+        __syncthreads();
+        if (w == warp && lane == winner) { chosen[j] = i; key = 0; }
+    }
+    __syncthreads();
+    if (i < 10) {
+        float total = 0;
+        for (int j = 0; j < 10; j++) total += p[chosen[j]];
+        ids[t * 10 + i] = chosen[i];
+        mix[t * 10 + i] = 3.16f * p[chosen[i]] / total;
     }
 }
 // Direct U8 E2M1 + E8M0. One lane loads a full 32-value MX block.
@@ -1213,6 +1402,43 @@ extern "C" __global__ void nano_mtp_norm(const B *x,const B *a,const B *b,const 
         out[t*D+i]=B(values[j]*inv*float(w[i]));
     }
 }
+// 3-Tap EAGLE-3 unit-weight RMSNorm (eps=1e-5) into taps[(t * 3 + tap_slot) * 3072].
+// Grid: (m, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void nano_e3_pack_tap(const B *src, B *taps, unsigned int tap_slot) {
+    const unsigned int t = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    const uint2 *sv = reinterpret_cast<const uint2*>(src + (size_t)t * D);
+    float vals[12];
+    float ss = 0.f;
+    #pragma unroll
+    for (int z = 0; z < 3; ++z) {
+        const unsigned int vi = tid + 256u * z;
+        const uint2 p = sv[vi];
+        const B *pb = reinterpret_cast<const B*>(&p);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float v = float(pb[k]);
+            vals[4 * z + k] = v;
+            ss = fmaf(v, v, ss);
+        }
+    }
+    const float inv = rsqrtf(sum256(ss) / (float)D + 1.e-5f);
+    uint2 *dv = reinterpret_cast<uint2*>(taps + ((size_t)t * 3u + tap_slot) * D);
+    #pragma unroll
+    for (int z = 0; z < 3; ++z) {
+        const unsigned int vi = tid + 256u * z;
+        uint2 oo;
+        B *ob = reinterpret_cast<B*>(&oo);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) ob[k] = B(vals[4 * z + k] * inv);
+        dv[vi] = oo;
+    }
+}
+// Vectorized in-place BF16 residual add: dst[i] = B(float(dst[i]) + float(src[i])).
+extern "C" __global__ void nano_bf16_add_inplace(B *dst, const B *src, unsigned int n) {
+    const unsigned int i = blockIdx.x * 256u + threadIdx.x;
+    if (i < n) dst[i] = B(float(dst[i]) + float(src[i]));
+}
 
 // Match dense_gemv_bf16_fp32out's accumulation order, including the two
 // warps per output. Reuse every weight load across the verifier pair.
@@ -1221,20 +1447,11 @@ template<int M, bool Screen, unsigned B0 = 512u, unsigned B1 = 1536u>
 __device__ __forceinline__ void vocab_dot(const B *x,const B *w,float *out,
                                           const unsigned *counts,const unsigned *ids) {
     int lane=threadIdx.x%64, group=threadIdx.x/64;
-    int row=blockIdx.y, i=4*blockIdx.x+group, token=i;
-    bool valid=true;
-    int stride=262144;
-    if constexpr(Screen) {
-        if (counts[2*row+1] == 0xFFFFFFFFu) return;
-        unsigned a=min(counts[2*row],B0), b=min(counts[2*row+1],B1);
-        valid=i<a+b;
-        token=valid?ids[row*2048+(i<a?i:512+i-a)]:0;
-        stride=2048;
-        x+=row*D;
-        out+=row*stride;
-    }
-    float acc[M]={};
-    if(valid) {
+    int row=blockIdx.y;
+    __shared__ float scratch[M][8];
+    if constexpr(!Screen) {
+        int i=4*blockIdx.x+group, token=i;
+        float acc[M]={};
         const uint4 *wv=(const uint4*)(w+(size_t)token*D);
         for(int k=lane;k<D/8;k+=64) {
             const uint4 value=wv[k];
@@ -1250,16 +1467,49 @@ __device__ __forceinline__ void vocab_dot(const B *x,const B *w,float *out,
                 }
             }
         }
+        #pragma unroll
+        for(int t=0;t<M;t++) {
+            for(int d=16;d;d>>=1) acc[t]+=__shfl_down_sync(0xffffffff,acc[t],d);
+            if(!(lane%32)) scratch[t][threadIdx.x/32]=acc[t];
+        }
+        __syncthreads();
+        if(!lane) {
+            for(int t=0;t<M;t++) out[t*262144+i]=scratch[t][2*group]+scratch[t][2*group+1];
+        }
+        return;
     }
-    __shared__ float scratch[M][8];
-    #pragma unroll
-    for(int t=0;t<M;t++) {
-        for(int d=16;d;d>>=1) acc[t]+=__shfl_down_sync(0xffffffff,acc[t],d);
-        if(!(lane%32)) scratch[t][threadIdx.x/32]=acc[t];
-    }
-    __syncthreads();
-    if(!lane && valid) {
-        for(int t=0;t<M;t++) out[t*stride+i]=scratch[t][2*group]+scratch[t][2*group+1];
+    if (counts[2*row+1] == 0xFFFFFFFFu) return;
+    const unsigned a_cnt = min(counts[2*row], B0);
+    const unsigned b_cnt = min(counts[2*row+1], B1);
+    const unsigned tot = a_cnt + b_cnt;
+    if (4u * blockIdx.x >= tot) return;
+    x += row * D;
+    out += row * 2048;
+    const unsigned stride_i = 4u * gridDim.x;
+    for (unsigned i_base = 4u * blockIdx.x; i_base < tot; i_base += stride_i) {
+        const unsigned i = i_base + (unsigned)group;
+        const bool valid = i < tot;
+        const unsigned token = valid ? ids[row * 2048 + (i < a_cnt ? i : 512u + i - a_cnt)] : 0u;
+        float acc = 0.f;
+        if (valid) {
+            const uint4 *wv = (const uint4*)(w + (size_t)token * D);
+            for (int k = lane; k < D / 8; k += 64) {
+                const uint4 value = wv[k];
+                const unsigned b[4] = {value.x, value.y, value.z, value.w};
+                const uint4 v = ((const uint4*)x)[k];
+                const unsigned a[4] = {v.x, v.y, v.z, v.w};
+                #pragma unroll
+                for (int z = 0; z < 4; z++) {
+                    acc += float(__ushort_as_bfloat16(a[z] & 65535)) * float(__ushort_as_bfloat16(b[z] & 65535));
+                    acc += float(__ushort_as_bfloat16(a[z] >> 16)) * float(__ushort_as_bfloat16(b[z] >> 16));
+                }
+            }
+        }
+        for (int d = 16; d; d >>= 1) acc += __shfl_down_sync(0xffffffff, acc, d);
+        if (!(lane % 32)) scratch[0][threadIdx.x / 32] = acc;
+        __syncthreads();
+        if (!lane && valid) out[i] = scratch[0][2 * group] + scratch[0][2 * group + 1];
+        if (i_base + stride_i < tot) __syncthreads();
     }
 }
 extern "C" __global__ void nano_head_pair(const B *x,const B *w,float *out) {
@@ -1419,6 +1669,7 @@ extern "C" __global__ void nano_expert_pair(const B *x,const unsigned char *w,co
 #include "logprobs.cuh"
 #include "router_tc.cuh"
 #include "moe_tc.cuh"
+#include "moe_spectral.cuh"
 #include "sparse_ffn_w2.cuh"
 #include "gdp_chunk_tc.cuh"
 #include "fp8_kv.cuh"

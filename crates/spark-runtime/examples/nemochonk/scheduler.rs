@@ -230,12 +230,12 @@ impl Scheduler {
         // prompt end, and share DF2_TAP_CAP across all segments finishing near their ends.
         let mut df2_plan: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
         s.engine.capture_tap_spans.clear();
-        if s.engine.dflash2.is_some() {
+        if let Some(df2) = &s.engine.dflash2 {
             let prefill_ctx: usize = std::env::var("NANO_DF2_PREFILL_CTX")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(512)
-                .min(dflash2::DF2_MAX_CTX);
+                .min(df2.max_ctx);
             let mut wants = Vec::with_capacity(segs.len());
             for (&[_, pos_start, _, len], &(req_len, needs_df2)) in segs.iter().zip(seg_ends) {
                 if !needs_df2 || prefill_ctx == 0 {
@@ -277,7 +277,9 @@ impl Scheduler {
         s.engine.seg_max_len = max_len;
         s.engine.seg_meta.clear();
         s.engine.seg_meta.extend_from_slice(segs);
+        s.engine.skip_e3_fuse = prime_toks.is_none() && seg_ends.iter().all(|&(_, need)| !need);
         let res = profile::run(m, g.default_stream(), || s.engine.trunk(m, indexed));
+        s.engine.skip_e3_fuse = false;
         s.engine.capture_taps = false;
         s.engine.capture_tap_off = 0;
         s.engine.capture_tap_cnt = 0;
@@ -322,7 +324,7 @@ impl Scheduler {
         }
         if let Some(pt) = prime_toks {
             s.upload(pt)?;
-            s.engine.prime(m)?;
+            s.engine.prime_from(s.engine.mtp_hidden_src(), m)?;
         }
         if score == 1 {
             s.engine.score(0, m, true, VOCAB, false)?;
@@ -454,7 +456,7 @@ impl Scheduler {
             let stream = g.default_stream();
             for (k, &(i, _)) in ready.iter().enumerate() {
                 g.copy_d2d_async(
-                    s.engine.slot(2).offset(k * 6144),
+                    s.engine.mtp_hidden_src().offset(k * 6144),
                     s.engine.slot(25).offset(i * 6144),
                     6144,
                     stream,

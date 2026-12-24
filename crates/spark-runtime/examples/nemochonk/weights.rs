@@ -3,6 +3,7 @@
 //! fragments directly into final GPU storage. Never materialize BF16 experts.
 use super::*;
 mod quant;
+pub(crate) mod spectral;
 use memmap2::MmapOptions;
 use quant::{finalize_mx, pack_mx, quantize_mxfp8, quantize_nv4_dual_mx, quantize_nv4_mse};
 use safetensors::{Dtype, SafeTensors};
@@ -23,6 +24,9 @@ pub struct Weights {
     pub w4a4_2term: u8,
     pub tiled: bool,
     pub w2_col: bool,
+    pub spectral_w1: HashMap<String, (P, P)>,
+    pub spectral_c: f32,
+    pub spectral_tau_z: f32,
     pub fp8: HashMap<String, (P, P)>,
     pub(crate) shapes: HashMap<String, (usize, usize)>,
 }
@@ -327,6 +331,9 @@ impl Weights {
                 },
                 tiled: options.tiled || options.nv4,
                 w2_col: false,
+                spectral_w1: HashMap::new(),
+                spectral_c: 0.0,
+                spectral_tau_z: 0.0,
                 fp8: HashMap::new(),
                 shapes: HashMap::new(),
             },
@@ -368,6 +375,41 @@ impl Weights {
             l.slots.keys().take(4).collect::<Vec<_>>()
         );
         let mut weights = l.weights;
+        // Optional drop-in 3-Tap EAGLE-3 MTP overlay (0.0000 trunk KL; Spark mode only).
+        // Overwrites the 24 mtp_* BF16/qscale_weight tensors in-place BEFORE quantization
+        // and uploads mtp_fc_3tap.weight [3072, 9216] BF16.
+        if draft && options.nv4 {
+            let e3_path = match std::env::var("NANO_EAGLE3") {
+                Ok(p) if !p.trim().is_empty() && p.trim() != "0" => Some(std::path::PathBuf::from(p.trim())),
+                _ => None,
+            };
+            if let Some(ep) = e3_path {
+                let ef = File::open(&ep)
+                    .with_context(|| format!("open EAGLE3 overlay {:?}", ep))?;
+                // SAFETY: read-only immutable overlay safetensors file.
+                let emap = unsafe { MmapOptions::new().map(&ef)? };
+                let est = SafeTensors::deserialize(&emap)?;
+                for name in est.names() {
+                    let v = est.tensor(name)?;
+                    if name == "mtp_fc_3tap.weight" {
+                        ensure!(
+                            v.dtype() == Dtype::BF16 && v.shape() == [3072, 9216],
+                            "unexpected mtp_fc_3tap.weight: {:?} {:?}",
+                            v.dtype(),
+                            v.shape()
+                        );
+                        let addr = gpu.alloc(v.data().len())?;
+                        gpu.copy_h2d(v.data(), addr)?;
+                        weights.ptrs.insert(name.to_string(), addr);
+                        weights.shapes.insert(name.to_string(), (3072, 9216));
+                    } else if let Some(&dst) = weights.ptrs.get(name) {
+                        gpu.copy_h2d(v.data(), dst)?;
+                    } else {
+                        bail!("unknown EAGLE3 overlay tensor {name}");
+                    }
+                }
+            }
+        }
         // Pack fused [w_beta (72x3072); w_decay (24x3072)] = [96, 3072] BF16 per GDP layer (~18.8 MB total)
         // so prefill reads t(2) ONCE instead of TWICE per GDP layer (-30 ms at 32K, -240 ms at 262K).
         if options.width > 8 {
@@ -385,6 +427,9 @@ impl Weights {
             gpu.synchronize(stream)?;
         }
         if options.nv4 {
+            // Build Spectral Conformal W1 basis + P16 descriptors BEFORE routed_expert_down_proj
+            // is quantized to NVFP4 (so zero-file W_down SVD sees exact BF16 weights).
+            spectral::build_spectral_w1(gpu, &mut weights, blocks, root, draft)?;
             // Hybrid Spark v0.6.0 mode:
             // Decode/verify uses pure chunk-tiled MSE-NVFP4 across ALL 32 GDP layers,
             // ALL 4 Dense FFNs, ALL 36 Shared Experts, ALL 36 Routed Bottlenecks, and MTP
@@ -417,7 +462,7 @@ impl Weights {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(99);
             let nv4_sparse_attn = std::env::var("NANO_NV4_SPARSE_ATTN").as_deref() == Ok("1");
-            let mtp_nv4 = draft && std::env::var("NANO_MTP_NV4").as_deref() == Ok("1");
+            let mtp_nv4 = draft && std::env::var("NANO_MTP_NV4").as_deref() != Ok("0");
             let mut mx_shapes = Vec::new();
             for (base, blocks_cnt) in scales {
                 let key = format!("{base}.weight");
@@ -455,7 +500,8 @@ impl Weights {
                                 || ((prefill_mx & 16) != 0 && layer_idx < 10)
                                 || ((prefill_mx & 64) != 0
                                     && key.ends_with(".w1.weight")
-                                    && layer_idx < prefill_mx_sh_max))));
+                                    && layer_idx < prefill_mx_sh_max)
+                                || ((prefill_mx & 128) != 0 && key.ends_with(".w2.weight")))));
                 if use_nv4 && dual_mx {
                     let (n, k) = weights.shapes[&key];
                     quantize_nv4_dual_mx(gpu, &mut weights, key, n, k, Some((s, blocks_cnt)))?;
@@ -510,6 +556,11 @@ impl Weights {
                         quantize_mxfp8(gpu, &mut weights, key.clone(), n, k)?;
                         mx_shapes.push((key, n * k));
                     }
+                }
+                if weights.has("mtp_fc_3tap.weight") {
+                    let key = "mtp_fc_3tap.weight".to_string();
+                    quantize_mxfp8(gpu, &mut weights, key.clone(), 3072, 9216)?;
+                    mx_shapes.push((key, 3072 * 9216));
                 }
             }
             finalize_mx(gpu, &mut weights, &mx_shapes, true, true, false)?;

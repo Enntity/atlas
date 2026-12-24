@@ -331,15 +331,45 @@ impl Engine<'_> {
             {
                 let weight = w("experts.w1.weight");
                 let scale = w("experts.w1.weight_scale");
-                self.op(
-                    "nano_moe_tc_w1_nt1",
-                    192,
-                    1,
-                    1,
-                    256,
-                    &[t(8), weight, scale, t(20), t(9)],
-                    &[],
-                )?;
+                let spectral_max_m: u32 = std::env::var("NANO_SPECTRAL_MAX_M")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(8);
+                if self.w.spectral_c > 0.0
+                    && m <= spectral_max_m
+                    && let Some(&(v_basis, p16)) = self.w.spectral_w1.get(f)
+                {
+                    let spec_tok = t(20).offset(16384);
+                    profile::mark("nano_spectral_proj_x")?;
+                    KernelLaunch::new(self.gpu, self.gpu.kernel("nano", "nano_spectral_proj_x")?)
+                        .grid([m, 1, 1])
+                        .block([256, 1, 1])
+                        .arg_ptr(t(8))
+                        .arg_ptr(v_basis)
+                        .arg_ptr(spec_tok)
+                        .arg_f32(self.w.spectral_c)
+                        .arg_f32(self.w.spectral_tau_z)
+                        .launch(self.gpu.default_stream())?;
+                    self.op(
+                        "nano_moe_tc_w1_spectral_nt1",
+                        192,
+                        1,
+                        1,
+                        256,
+                        &[t(8), weight, scale, p16, spec_tok, t(20), t(9)],
+                        &[],
+                    )?;
+                } else {
+                    self.op(
+                        "nano_moe_tc_w1_nt1",
+                        192,
+                        1,
+                        1,
+                        256,
+                        &[t(8), weight, scale, t(20), t(9)],
+                        &[],
+                    )?;
+                }
                 if m > 8 {
                     self.op(
                         "nano_moe_tc_heavy",
@@ -356,18 +386,9 @@ impl Engine<'_> {
                 let weight = w("experts.w2.weight");
                 let scale = w("experts.w2.weight_scale");
                 if self.w.w2_col {
-                    self.op(
-                        "nano_moe_sparse_w2_c1",
-                        192,
-                        1,
-                        1,
-                        256,
-                        &[t(9), weight, scale, t(20), t(10)],
-                        &[],
-                    )?;
-                    if m > 1 {
+                    if std::env::var("NANO_SPARSE_W2_V2").as_deref() != Ok("0") {
                         self.op(
-                            "nano_moe_sparse_w2_multi",
+                            "nano_moe_sparse_w2_v2",
                             192,
                             1,
                             1,
@@ -375,6 +396,27 @@ impl Engine<'_> {
                             &[t(9), weight, scale, t(20), t(10)],
                             &[],
                         )?;
+                    } else {
+                        self.op(
+                            "nano_moe_sparse_w2_c1",
+                            192,
+                            1,
+                            1,
+                            256,
+                            &[t(9), weight, scale, t(20), t(10)],
+                            &[],
+                        )?;
+                        if m > 1 {
+                            self.op(
+                                "nano_moe_sparse_w2_multi",
+                                192,
+                                1,
+                                1,
+                                256,
+                                &[t(9), weight, scale, t(20), t(10)],
+                                &[],
+                            )?;
+                        }
                     }
                 } else {
                     self.op(
