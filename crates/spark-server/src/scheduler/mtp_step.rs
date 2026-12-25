@@ -231,9 +231,9 @@ pub fn step_mtp(
 
     // Chunking: the 128-row buffer bound `can_batch_verify` enforces, with
     // the per-chunk sequence cap DERIVED from it (`VERIFY_ROW_BUDGET /
-    // widest rows` — chunk_ranges; n is separately bounded at 32 by
-    // VERIFY_WY_TABLE_SEQS, so the 32:2 shape at 96 rows still fits one
-    // chunk). Default-ladder shapes chunk exactly as before (every default
+    // widest rows` — chunk_ranges; n is separately bounded by the model's
+    // `verify_batch_max_seqs`, 32 or more, so the 32:2 shape at 96 rows still
+    // fits one chunk). Default-ladder shapes chunk exactly as before (every default
     // rung's row total already fit the old 64-row budget in one chunk).
     //
     // History — the SAME stale-cap artifact, twice: rows=4 was once capped at
@@ -245,7 +245,7 @@ pub fn step_mtp(
     // shape above n=8 the same way (fixer r2 2026-07-30: a 16:2 env-ladder
     // leg read `n=8 k_drafts=2` in its accept telemetry — two chunks). The
     // cap is now anchored to the row budget so the artifact class is closed.
-    for (lo, hi) in mtp_dcut::chunk_ranges(&ks) {
+    for (lo, hi) in mtp_dcut::chunk_ranges(&ks, model.verify_batch_max_seqs()) {
         let chunk = &batchable_idxs[lo..hi];
         let chunk_ks = &ks[lo..hi];
         let chunk_live = live_drafts.as_deref().map(|v| &v[lo..hi]);

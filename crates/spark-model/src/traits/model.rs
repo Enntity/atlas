@@ -1012,6 +1012,12 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// The most sequences one [`Self::decode_verify_batched`] takes; the
+    /// scheduler splits a wider batch into several forwards.
+    fn verify_batch_max_seqs(&self) -> usize {
+        crate::layer::verify_batch_max_seqs()
+    }
+
     /// Batched K-row verify: `ks.len()` sequences × `ks[i]` rows in ONE eager
     /// forward (flat seq-major rows, `tokens.len() == Σ ks`). Weight matrices
     /// are read once for all `Σ ks` rows. Sequence i occupies rows

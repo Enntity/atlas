@@ -842,6 +842,9 @@ impl Model for TransformerModel {
     fn can_batch_verify(&self, ks: &[usize]) -> bool {
         self.can_batch_verify_dispatch(ks)
     }
+    fn verify_batch_max_seqs(&self) -> usize {
+        self.verify_batch_seq_cap()
+    }
     fn decode_verify_batched(
         &self,
         tokens: &[u32],

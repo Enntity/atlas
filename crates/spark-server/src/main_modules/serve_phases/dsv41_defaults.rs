@@ -50,7 +50,7 @@ const COMMON: &[Lever] = &[
 const SPECULATIVE: &[Lever] = &[
     ("ATLAS_DSV41_DRAFT", "1"),
     ("ATLAS_DFLASH_TREE", "16"),
-    ("ATLAS_MTP_MAX_SEQS", "16"),
+    ("ATLAS_MTP_MAX_SEQS", "64"),
     ("ATLAS_MTP_DFLASH_CTX_SCOPED", "1"),
     ("ATLAS_MTP_GATE_FORCE", "1"),
     ("ATLAS_MTP_SPEC_THINK", "1"),
@@ -88,10 +88,12 @@ const FOUR_RANK_SPECULATIVE: &[Lever] = &[
     ("ATLAS_MTP_DCUT_COST", "19.0,0.29,1.5"),
 ];
 
+/// Drafts a sequence by batch width. Past 16 sequences one draft each: 64 of
+/// them fill the 128 rows of a batched verify.
 fn ladder_for(num_drafts: usize) -> String {
     let d = num_drafts.max(1);
     format!(
-        "1:{d},2:{},4:{},8:{},16:{}",
+        "1:{d},2:{},4:{},8:{},16:{},64:1",
         d.min(5),
         d.min(3),
         d.min(5),
@@ -263,7 +265,8 @@ mod tests {
         let vars = build_vars(true, 15, false);
         let map: HashMap<_, _> = vars.into_iter().collect();
         assert_eq!(map["ATLAS_DFLASH_TREE"], "16");
-        assert_eq!(map["ATLAS_MTP_K_LADDER"], "1:15,2:5,4:3,8:5,16:3");
+        assert_eq!(map["ATLAS_MTP_K_LADDER"], "1:15,2:5,4:3,8:5,16:3,64:1");
+        assert_eq!(map["ATLAS_MTP_MAX_SEQS"], "64");
         assert_eq!(map["ATLAS_MTP_DCUT_MIN_SEQS"], "5");
         assert_eq!(map["ATLAS_MTP_DCUT_RATIO"], "0.25");
         assert_eq!(map["ATLAS_MTP_DCUT_ADAPTIVE"], "0");
@@ -362,7 +365,7 @@ mod tests {
         assert_eq!(set_n + kept_n, vars.len());
         assert_eq!(kept_n, 1);
         assert_eq!(env["ATLAS_DFLASH_TREE"], "0");
-        assert_eq!(env["ATLAS_MTP_K_LADDER"], "1:5,2:5,4:3,8:5,16:3");
+        assert_eq!(env["ATLAS_MTP_K_LADDER"], "1:5,2:5,4:3,8:5,16:3,64:1");
     }
 
     #[test]

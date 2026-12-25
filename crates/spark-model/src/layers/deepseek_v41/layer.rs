@@ -546,6 +546,12 @@ impl TransformerLayer for Layer {
         };
         kv + usize::from(self.lookup.is_some()) * 4
     }
+
+    fn aux_bytes_per_sequence(&self) -> usize {
+        let hidden = self.block.shared.shape.hidden;
+        SeqState::fixed_bytes(self.compresses)
+            + self.target.as_ref().map_or(0, |t| t.sequence_bytes(hidden))
+    }
 }
 
 #[path = "layer_draft.rs"]

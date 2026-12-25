@@ -352,6 +352,26 @@ mod tests {
     }
 
     #[test]
+    fn fixed_sequence_bytes_are_what_a_sequence_allocates() {
+        use super::super::super::draft_seq::DraftSeq;
+        let gpu = spark_runtime::gpu::mock::MockGpuBackend::new();
+        let per_group = FP4_KV_BYTES + IK_DATA_BYTES + IK_SCALE_BYTES;
+        for ratio in [0usize, 1, 2] {
+            let before = gpu.live_bytes();
+            SeqState::alloc(&gpu, ratio, 4096).unwrap();
+            let keys = 4096usize.checked_div(ratio).unwrap_or(0) * per_group;
+            assert_eq!(
+                gpu.live_bytes() - before,
+                SeqState::fixed_bytes(ratio) + keys,
+                "ratio {ratio}"
+            );
+        }
+        let before = gpu.live_bytes();
+        DraftSeq::alloc(&gpu, 5120, 3, 3).unwrap();
+        assert_eq!(gpu.live_bytes() - before, DraftSeq::bytes(5120, 3, 3));
+    }
+
+    #[test]
     fn empty_padding_state_holds_no_gpu_memory_and_frees_cleanly() {
         let gpu = spark_runtime::gpu::mock::MockGpuBackend::new();
         let mut st = SeqState::empty();
