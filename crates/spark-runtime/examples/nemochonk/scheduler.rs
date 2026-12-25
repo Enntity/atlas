@@ -25,7 +25,7 @@ struct Tick {
     tick: Vec<Arrival>,
 }
 use spill::Key;
-struct Work {
+struct Work<'g> {
     tag: usize,
     start: Instant,
     admission_s: f64,
@@ -35,24 +35,30 @@ struct Work {
     from_disk: bool,
     joined: bool,
     peak: usize,
+    placement: Option<vision::Placement<'g>>,
+    vision_s: f64,
+    vision_images: usize,
+    vision_skipped: usize,
+    vision_hits: usize,
+    vision_encoded: usize,
 }
-struct Slot {
-    job: Option<Work>,
+struct Slot<'g> {
+    job: Option<Work<'g>>,
     key: Option<Key>,
     snapshot: P,
     touched: u64,
     mtp_primed: bool,
 }
-pub(super) struct Scheduler {
-    slots: Vec<Slot>,
+pub(super) struct Scheduler<'g> {
+    slots: Vec<Slot<'g>>,
     queue: VecDeque<Arrival>,
     epoch: u64,
     limit: usize,
     quantum: usize,
     disk: Option<spill::Disk>,
 }
-impl Scheduler {
-    pub fn new(s: &Session<'_>, limit: usize) -> Result<Self> {
+impl<'g> Scheduler<'g> {
+    pub fn new(s: &Session<'g>, limit: usize) -> Result<Self> {
         let e = &s.engine;
         let mut slots = Vec::new();
         if e.pool.is_some() {
@@ -121,14 +127,15 @@ impl Scheduler {
             Self::resize(s, j, 0)?;
         }
     }
-    fn admit(&mut self, s: &mut Session<'_>) -> Result<()> {
+    fn admit(&mut self, s: &mut Session<'g>) -> Result<()> {
         while let Some(a) = self.queue.front() {
             if self.slots.iter().filter(|slot| slot.job.is_some()).count() >= s.engine.capacity {
                 break;
             }
             let req = &a.req;
             let n = req.ids.len() + req.max_tokens;
-            let key = Key::new(a.scope.as_deref(), &req.ids);
+            let key_ids = vision::cache_key(&req.ids, &req.images)?;
+            let key = Key::new(a.scope.as_deref(), &key_ids);
             let Some((i, cached)) = self
                 .slots
                 .iter()
@@ -161,7 +168,8 @@ impl Scheduler {
             if !self.room(s, i, n)? {
                 break;
             }
-            let a = self.queue.pop_front().unwrap();
+            let mut a = self.queue.pop_front().unwrap();
+            s.tower.unpin_images(&a.req.images);
             let start = Instant::now();
             if cached == 0 {
                 self.spill(s, i);
@@ -191,6 +199,21 @@ impl Scheduler {
                     Err(err) => eprintln!("Nano cold fallback: {err:#}"),
                 }
             }
+            let vision_images = a.req.images.len();
+            let (placement, vision_s, vision_skipped, vision_hits, vision_encoded) =
+                if vision_images > 0 {
+                    let prep = s.tower.prepare_from(g, &a.req.images, &a.req.ids, pos)?;
+                    a.req.images.clear();
+                    (
+                        prep.placement,
+                        prep.vision_s,
+                        prep.skipped,
+                        prep.hits,
+                        prep.encoded,
+                    )
+                } else {
+                    (None, 0.0, 0, 0, 0)
+                };
             let state = e.recurrent.offset(i * REC);
             if pos > 0 {
                 g.copy_d2d_async(slot.snapshot, state, REC, g.default_stream())?;
@@ -220,16 +243,23 @@ impl Scheduler {
                 from_disk: pos > 0 && cached == 0,
                 joined: occupied,
                 peak: 1,
+                placement,
+                vision_s,
+                vision_images,
+                vision_skipped,
+                vision_hits,
+                vision_encoded,
             });
         }
         Ok(())
     }
     fn run_packed(
-        s: &mut Session<'_>,
+        s: &mut Session<'g>,
         toks: &[u32],
         pos_cmd: &[u32],
         segs: &[[usize; 4]],
         seg_ends: &[(usize, bool)],
+        seg_images: &[vision::Splice],
         prime_toks: Option<&[u32]>,
         score: u8,
     ) -> Result<()> {
@@ -304,7 +334,9 @@ impl Scheduler {
         s.engine.seg_meta.extend_from_slice(segs);
         s.engine.skip_e3_fuse = prime_toks.is_none() && seg_ends.iter().all(|&(_, need)| !need);
         s.engine.skip_last_ffn = score == 0 && prime_toks.is_none() && !s.engine.capture_taps;
-        let res = profile::run(m, g.default_stream(), || s.engine.trunk(m, indexed));
+        let res = profile::run(m, g.default_stream(), || {
+            s.engine.trunk_impl(m, indexed, seg_images)
+        });
         s.engine.skip_last_ffn = false;
         s.engine.skip_e3_fuse = false;
         s.engine.capture_taps = false;
@@ -360,7 +392,7 @@ impl Scheduler {
         }
         Ok(())
     }
-    fn prefill_packed(&mut self, s: &mut Session<'_>, budget: usize) -> Result<()> {
+    fn prefill_packed(&mut self, s: &mut Session<'g>, budget: usize) -> Result<()> {
         let bank = 9 * s.engine.cap as usize;
         let mut left = budget;
         while left > 0 {
@@ -401,12 +433,14 @@ impl Scheduler {
             pos_cmd.extend([(-100i32) as u32, bank as u32]);
             let mut segs = Vec::with_capacity(active.len());
             let mut seg_ends = Vec::with_capacity(active.len());
+            let mut seg_images = Vec::new();
             for (&(i, p, _, _, _), &len) in active.iter().zip(&take) {
                 if len == 0 {
                     continue;
                 }
                 let tok0 = toks.len();
-                let req = &self.slots[i].job.as_ref().unwrap().lane.req;
+                let w = self.slots[i].job.as_ref().unwrap();
+                let req = &w.lane.req;
                 let ids = &req.ids;
                 toks.extend_from_slice(&ids[p..p + len]);
                 prime.extend_from_slice(&ids[p + 1..p + len + 1]);
@@ -415,6 +449,11 @@ impl Scheduler {
                 }
                 segs.push([i, p, tok0, len]);
                 seg_ends.push((ids.len(), req.max_tokens > 1));
+                if let Some(pl) = &w.placement
+                    && let Some(splice) = pl.splice(p, tok0, len)
+                {
+                    seg_images.push(splice);
+                }
             }
             let need_prime = seg_ends.iter().any(|&(_, need)| need);
             Self::run_packed(
@@ -423,6 +462,7 @@ impl Scheduler {
                 &pos_cmd,
                 &segs,
                 &seg_ends,
+                &seg_images,
                 if need_prime { Some(&prime) } else { None },
                 0,
             )?;
@@ -533,6 +573,7 @@ impl Scheduler {
                     &pos_cmd,
                     &segs,
                     &seg_ends,
+                    &[],
                     None,
                     if any_sample { 2 } else { 1 },
                 )?;
@@ -554,6 +595,8 @@ impl Scheduler {
                 let token = u32::from_le_bytes(chunk.try_into()?);
                 ensure!(token < VOCAB, "invalid first token");
                 let w = self.slots[i].job.as_mut().unwrap();
+                // copy_d2h synchronized default_stream; release temporary prefill vision buffers now.
+                w.placement = None;
                 let l = &mut w.lane;
                 l.push_token(token);
                 l.ttft = w.start.elapsed().as_secs_f64();
@@ -565,18 +608,17 @@ impl Scheduler {
         }
         Ok(())
     }
-    fn advance(&mut self, s: &mut Session<'_>, tick: Tick) -> Result<serde_json::Value> {
+    fn advance(&mut self, s: &mut Session<'g>, mut tick: Tick) -> Result<serde_json::Value> {
         ensure!(
             !self.slots.is_empty(),
             "continuous mode requires dynamic KV"
         );
         ensure!(self.queue.len() + tick.tick.len() <= 128, "queue full");
-        for a in &tick.tick {
-            let r = &a.req;
+        for a in &mut tick.tick {
+            let r = &mut a.req;
             validate(&r.ids, r.max_tokens, self.limit)?;
             ensure!(
-                r.images.is_empty()
-                    && !r.logprobs
+                !r.logprobs
                     && !r.serial
                     && !r.cache
                     && r.eos <= VOCAB
@@ -589,6 +631,12 @@ impl Scheduler {
                     .is_none_or(|v| !v.is_empty() && v.len() <= 256),
                 "bad session scope"
             );
+            if !r.images.is_empty() {
+                vision::prepare_images(&mut r.images, &r.ids, &s.tower)?;
+            }
+        }
+        for a in &tick.tick {
+            s.tower.pin_images(&a.req.images);
         }
         self.queue.extend(tick.tick);
         s.prefix.clear();
@@ -646,7 +694,15 @@ impl Scheduler {
                 slot.key = None;
             }
             Self::resize(s, i, keep)?;
-            done.push(json!({"tag":w.tag,"row":{"ids":l.ids,"prompt":l.req.ids.len(),"cached":w.cached,"cache_source":if w.from_disk{"nvme"}else if w.cached>0{"device"}else{"cold"},"joined":w.joined,"peak_lanes":w.peak,"admission_s":w.admission_s,"ttft_s":l.ttft,"elapsed_s":l.end,"drafted":l.drafted,"accepted":l.accepted,"decode_tps":(l.ids.len()-1) as f64/(l.end-l.ttft).max(1e-9)}}));
+            let mut row = json!({"ids":l.ids,"prompt":l.req.ids.len(),"cached":w.cached,"cache_source":if w.from_disk{"nvme"}else if w.cached>0{"device"}else{"cold"},"joined":w.joined,"peak_lanes":w.peak,"admission_s":w.admission_s,"ttft_s":l.ttft,"elapsed_s":l.end,"drafted":l.drafted,"accepted":l.accepted,"decode_tps":(l.ids.len()-1) as f64/(l.end-l.ttft).max(1e-9)});
+            if w.vision_images > 0 {
+                row["vision_s"] = json!(w.vision_s);
+                row["vision_images"] = json!(w.vision_images);
+                row["vision_skipped"] = json!(w.vision_skipped);
+                row["vision_hits"] = json!(w.vision_hits);
+                row["vision_encoded"] = json!(w.vision_encoded);
+            }
+            done.push(json!({"tag":w.tag,"row":row}));
         }
         let pool = s.engine.pool.as_ref().unwrap();
         Ok(json!({"done":done,"kv_mapped_tokens":pool.used(),"queued":self.queue.len()}))

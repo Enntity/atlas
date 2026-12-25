@@ -617,20 +617,20 @@ impl Engine<'_> {
         Ok(())
     }
     pub fn trunk(&self, m: u32, indexed: bool) -> Result<()> {
-        self.trunk_impl(m, indexed, None)
+        self.trunk_impl(m, indexed, &[])
     }
     pub fn trunk_impl(
         &self,
         m: u32,
         indexed: bool,
-        image: Option<(vision::Placement, usize)>,
+        images: &[vision::Splice],
     ) -> Result<()> {
         ensure!((1..=self.width as u32).contains(&m), "unsupported tile");
         let t = |i| self.slot(i);
         let w = |k: &str| self.w.at(k);
         let res_i8 = self.wide(m)
             && !self.w.nv4.is_empty()
-            && image.is_none()
+            && images.is_empty()
             && m >= 1024
             && std::env::var("NANO_RES_I8").as_deref() != Ok("0");
         let res_s = t(1).offset((m as usize * 3 * 3072).next_multiple_of(256));
@@ -655,8 +655,8 @@ impl Engine<'_> {
                 &[],
             )?;
         }
-        if let Some((p, pos)) = image {
-            p.insert(self.gpu, pos, m, t(1))?;
+        for s in images {
+            s.insert(self.gpu, t(1))?;
         }
         // On wide slabs defer each write until the next reader. Its
         // result and optional shortcut stay live in slots 4 and 18.
