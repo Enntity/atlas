@@ -397,6 +397,14 @@ pub trait TransformerLayer: Send + Sync {
         0
     }
 
+    /// Device bytes of a sequence's state on this layer that
+    /// [`Self::aux_bytes_per_token`] does not count: what it holds from its
+    /// start at any length. The KV budget sets them aside for
+    /// `max_batch_size` sequences, which a worker rank allocates at start.
+    fn aux_bytes_per_sequence(&self) -> usize {
+        0
+    }
+
     /// Grow that state to hold positions `0..tokens`. Called with the block
     /// reservation, before the forward pass, so running out of memory here is
     /// an agreed, retryable refusal on every rank (`kv_admission`) instead of

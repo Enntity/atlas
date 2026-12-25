@@ -124,6 +124,16 @@ pub struct SeqState {
 }
 
 impl SeqState {
+    /// Device bytes of [`Self::alloc`] beside the compressed keys, which the
+    /// KV budget counts by the token.
+    pub(super) fn fixed_bytes(ratio: usize) -> usize {
+        let windows = (WINDOW + KEPT_ROWS) * HEAD_DIM * 2;
+        match ratio {
+            0 => windows,
+            ratio => windows + 2 * (ratio + MAX_RATIO + KEPT_ROWS) * HEAD_DIM * 4,
+        }
+    }
+
     /// `ratio` is the layer's compression ratio when it produces compressed
     /// keys itself, else 0. There is room for `positions` positions to start
     /// with, and it grows.

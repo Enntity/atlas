@@ -41,6 +41,17 @@ use crate::layers::ops;
 use crate::traits::{Model, SequenceState};
 
 impl TransformerModel {
+    /// The most sequences one batched verify takes. DeepSeek-V4.1 has neither
+    /// the WY tables nor the hidden stash the general bound sizes, so only the
+    /// rows bound it: 64 sequences of one draft each fill `VERIFY_ROW_CAP`.
+    pub(super) fn verify_batch_seq_cap(&self) -> usize {
+        if self.config.model_type == "deepseek_v41" {
+            super::verify_e2::VERIFY_ROW_CAP / 2
+        } else {
+            crate::layer::verify_batch_max_seqs()
+        }
+    }
+
     /// Whether the batched verify can run for `ks.len()` sequences at `ks[i]`
     /// rows each (ragged since D-Cut).
     ///
@@ -48,7 +59,8 @@ impl TransformerModel {
     /// non-EP (but see `ep_verify_batch.rs`: qwen4_exp's exact lane runs it
     /// over a TP pair), non-HSS, no LoRA (the uniform seq_slot upload
     /// carries ONE adapter slot), MTP proposer present (stash allocated,
-    /// `VERIFY_WY_TABLE_SEQS` = 32 slots ⇒ n ≤ 32), and R = Σ ks ≤
+    /// `VERIFY_WY_TABLE_SEQS` = 32 slots ⇒ n ≤ 32, but see
+    /// [`Self::verify_batch_seq_cap`]), and R = Σ ks ≤
     /// `VERIFY_ROW_CAP` = 128 (the exact logits-rows / meta-gap / bt-staging
     /// capacity — sizes.rs). Per-seq row counts are gated by
     /// [`Self::verify_batch_ks_ok`]: the MTP ladder range 2..=4 on the
@@ -64,7 +76,7 @@ impl TransformerModel {
         }
         // One sequence only on the exact lane past its own 4-row verify
         // (`verify_batch_ks_ok`).
-        (1..=crate::layer::verify_batch_max_seqs()).contains(&n)
+        (1..=self.verify_batch_seq_cap()).contains(&n)
             && self.verify_batch_ks_ok(ks)
             && ks.iter().sum::<usize>() <= super::verify_e2::VERIFY_ROW_CAP
             && (self.comm.is_none() || self.batched_verify_under_comm())

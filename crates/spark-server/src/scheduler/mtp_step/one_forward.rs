@@ -210,7 +210,8 @@ pub(super) fn plan_verify(
     // members' order valid (a subsequence of a slot- or depth-ordered batch
     // is still ordered) and their truncated drafts are still prefixes.
     if !plan.decode_rows.is_empty()
-        && (crate::scheduler::mtp_dcut::chunk_ranges(&plan.ks).len() != 1
+        && (crate::scheduler::mtp_dcut::chunk_ranges(&plan.ks, model.verify_batch_max_seqs()).len()
+            != 1
             || !model.can_batch_verify(&plan.ks))
     {
         let (batch, ks): (Vec<usize>, Vec<usize>) = plan

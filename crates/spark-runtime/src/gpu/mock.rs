@@ -164,6 +164,11 @@ impl MockGpuBackend {
         self.invalid_frees.load(Ordering::Relaxed)
     }
 
+    /// Bytes of every allocation not freed yet.
+    pub fn live_bytes(&self) -> usize {
+        self.allocs.lock().values().map(|a| a.bytes).sum()
+    }
+
     pub fn alloc_count(&self) -> usize {
         self.allocs.lock().len()
     }

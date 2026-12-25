@@ -1190,8 +1190,23 @@ pub fn build_model(
         config.vocab_size,
         config.hidden_size,
     );
+    // What the layers hold of a sequence from its start (DeepSeek-V4.1: key
+    // windows, open groups, the draft head's ring).
+    let sequence_state = layers
+        .iter()
+        .map(|l| l.aux_bytes_per_sequence())
+        .sum::<usize>()
+        * max_batch_size;
+    if sequence_state > 0 {
+        tracing::info!(
+            "Sequence state reserved from the KV budget: {:.2} GB for \
+             {max_batch_size} sequences",
+            sequence_state as f64 / 1e9
+        );
+    }
     let reserve_net = reserve_net
         + snapshot_aux
+        + sequence_state
         + dflash_post_kv
         + lm_twin
         + kv_nvme::host_reserve_bytes(nvme_geometry, ssm_pools.tier_lazy_host_bytes());
