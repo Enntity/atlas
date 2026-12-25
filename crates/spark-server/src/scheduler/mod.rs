@@ -16,6 +16,7 @@ mod adaptive_rung;
 mod adaptive_spec;
 mod admission;
 mod beam_prefill;
+mod cached_usage;
 #[cfg(test)]
 mod cancel_test_model;
 mod confidence;
