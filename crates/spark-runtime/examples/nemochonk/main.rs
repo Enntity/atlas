@@ -121,7 +121,7 @@ struct Request {
     #[serde(default)]
     mtp: bool,
 }
-fn decode_base64_u32_le(s: &str) -> Result<Vec<u32>> {
+fn decode_base64(s: &str) -> Result<Vec<u8>> {
     const fn val(b: u8) -> u8 {
         match b {
             b'A'..=b'Z' => b - b'A',
@@ -133,20 +133,20 @@ fn decode_base64_u32_le(s: &str) -> Result<Vec<u32>> {
         }
     }
     let bytes = s.as_bytes();
-    ensure!(bytes.len().is_multiple_of(4), "invalid ids_b64 length");
+    ensure!(bytes.len().is_multiple_of(4), "invalid base64 length");
     let mut raw = Vec::with_capacity((bytes.len() / 4) * 3);
     let n_chunks = bytes.len() / 4;
     for (ci, ch) in bytes.chunks_exact(4).enumerate() {
         let a = val(ch[0]);
         let b = val(ch[1]);
-        ensure!(a < 64 && b < 64, "invalid ids_b64 byte");
+        ensure!(a < 64 && b < 64, "invalid base64 byte");
         let pad2 = ch[2] == b'=';
         let pad3 = ch[3] == b'=';
-        ensure!(!pad2 || pad3, "invalid ids_b64 padding");
-        ensure!(!pad3 || ci + 1 == n_chunks, "non-trailing ids_b64 padding");
+        ensure!(!pad2 || pad3, "invalid base64 padding");
+        ensure!(!pad3 || ci + 1 == n_chunks, "non-trailing base64 padding");
         let c = if pad2 { 0 } else { val(ch[2]) };
         let d = if pad3 { 0 } else { val(ch[3]) };
-        ensure!(c < 64 && d < 64, "invalid ids_b64 byte");
+        ensure!(c < 64 && d < 64, "invalid base64 byte");
         raw.push((a << 2) | (b >> 4));
         if !pad2 {
             raw.push((b << 4) | (c >> 2));
@@ -155,7 +155,14 @@ fn decode_base64_u32_le(s: &str) -> Result<Vec<u32>> {
             raw.push((c << 6) | d);
         }
     }
-    ensure!(raw.len().is_multiple_of(4), "ids_b64 byte count not multiple of 4");
+    Ok(raw)
+}
+fn decode_base64_u32_le(s: &str) -> Result<Vec<u32>> {
+    let raw = decode_base64(s)?;
+    ensure!(
+        raw.len().is_multiple_of(4),
+        "ids_b64 byte count not multiple of 4"
+    );
     Ok(raw
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -216,7 +223,7 @@ struct Session<'a> {
     capturing: bool,
     engine: Engine<'a>,
     tower: vision::Tower<'a>,
-    placement: Option<vision::Placement>,
+    placement: Option<vision::Placement<'a>>,
     snapshot: P,
     prefix: Vec<u32>,
     salt: Option<String>,
@@ -251,11 +258,12 @@ impl Session<'_> {
         // Always write the index key for reuse by queries after the boundary.
         let indexed = pos + rows as usize > 2048;
         // Never record a prompt-specific image map in reusable text graphs.
-        if let Some(p) = self
+        if let Some(splice) = self
             .placement
-            .filter(|p| pos < p.end && pos + rows as usize > p.first)
+            .as_ref()
+            .and_then(|p| p.splice(pos, 0, rows as usize))
         {
-            self.engine.trunk_impl(rows, indexed, Some((p, pos)))?;
+            self.engine.trunk_impl(rows, indexed, &[splice])?;
             if let Some(screen) = head {
                 self.engine.head(rows - 1, screen)?;
             }
@@ -286,7 +294,7 @@ impl Session<'_> {
         }
         g.launch_graph(self.graphs[idx].unwrap(), stream)
     }
-    fn run(&mut self, r: Request) -> Result<serde_json::Value> {
+    fn run(&mut self, mut r: Request) -> Result<serde_json::Value> {
         let g = self.engine.gpu;
         validate(&r.ids, r.max_tokens, self.engine.cap as usize)?;
         ensure!(
@@ -310,24 +318,45 @@ impl Session<'_> {
         if r.logprobs {
             return self.echo(r);
         }
-        let mut vision_time = 0.;
-        if !r.images.is_empty() {
-            self.prefix.clear();
-            ensure!(!r.cache, "image requests cannot reuse text prefixes");
-            let t = Instant::now();
-            self.placement = Some(self.tower.prepare(g, &r.images, &r.ids)?);
-            vision_time = t.elapsed().as_secs_f64();
+        let n_images = r.images.len();
+        vision::prepare_images(&mut r.images, &r.ids, &self.tower)?;
+        let key_ids = vision::cache_key(&r.ids, &r.images)?;
+        let cached = if !r.mtp
+            && r.cache
+            && r.cache_salt == self.salt
+            && !self.prefix.is_empty()
+            && key_ids[..r.ids.len() - 1].starts_with(&self.prefix)
+        {
+            self.prefix.len()
+        } else {
+            0
+        };
+        let mut vision_info = None;
+        if n_images > 0 {
+            let prep = self.tower.prepare_from(g, &r.images, &r.ids, cached)?;
+            r.images.clear();
+            self.placement = prep.placement;
+            vision_info = Some((prep.vision_s, prep.skipped, prep.hits, prep.encoded));
         }
-        let mut result = self.generate(r)?;
-        if self.placement.take().is_some() {
+        let res = self.generate(r, &key_ids);
+        if res.is_err() {
+            let _ = g.synchronize(g.default_stream());
+        }
+        self.placement = None;
+        let mut result = res?;
+        if let Some((vision_time, skipped, hits, encoded)) = vision_info {
             result["vision_s"] = json!(vision_time);
+            result["vision_images"] = json!(n_images);
+            result["vision_skipped"] = json!(skipped);
+            result["vision_hits"] = json!(hits);
+            result["vision_encoded"] = json!(encoded);
             for key in ["ttft_s", "elapsed_s"] {
                 result[key] = json!(result[key].as_f64().unwrap_or_default() + vision_time);
             }
         }
         Ok(result)
     }
-    fn generate(&mut self, r: Request) -> Result<serde_json::Value> {
+    fn generate(&mut self, r: Request, key_ids: &[u32]) -> Result<serde_json::Value> {
         let g = self.engine.gpu;
         let stream = g.default_stream();
         if r.mtp {
@@ -340,7 +369,7 @@ impl Session<'_> {
         let hit = r.cache
             && r.cache_salt == self.salt
             && !self.prefix.is_empty()
-            && r.ids[..n - 1].starts_with(&self.prefix);
+            && key_ids[..n - 1].starts_with(&self.prefix);
         let cached = if hit { self.prefix.len() } else { 0 };
         self.prefix.clear();
         if hit {
@@ -402,7 +431,7 @@ impl Session<'_> {
         let elapsed = start.elapsed().as_secs_f64();
         if r.cache {
             self.salt = r.cache_salt;
-            self.prefix.extend_from_slice(&r.ids[..n - 1]);
+            self.prefix.extend_from_slice(&key_ids[..n - 1]);
         }
         Ok(
             json!({"ids":generated,"prompt":n,"cached":cached,"ttft_s":ttft,"elapsed_s":elapsed,

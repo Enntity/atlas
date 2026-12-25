@@ -48,19 +48,31 @@ normalized float32 CHW images in the same order. For each image, tile
 non-overlapping 14 × 14 patches in row-major order and flatten each patch
 as channel, y, x. Convert to little-endian BF16 with ties-to-even rounding.
 The optional `images` array contains objects with `rows`, `cols` (patch
-counts before merging) and `patches` (lowercase hex of the packed bytes).
-The model accepts up to four images. Each side has 2–110 patches in steps
-of two. The processor emits one token 10 per 2 × 2 group, 12 after each
-row and 13 in place of the last 12. The runner checks the full layout.
+counts before merging), `patches` (lowercase hex) or `patches_b64`
+(standard base64 of the packed BF16 bytes), and optional `hash` (64-char
+SHA-256 hex of `rows_u64_le || cols_u64_le || bf16_bytes`). Once a hash
+has been cached by the runner (reported via `vision_cached` until
+`vision_evicted`), later turns may omit `patches`/`patches_b64` and send
+only `rows`, `cols`, and `hash`. The model accepts up to 64 images. Each
+side has 2–110 patches in steps of two. The processor emits one token 10
+per 2 × 2 group, 12 after each row and 13 in place of the last 12. The
+runner checks the full layout.
 
 The first image loads the 30-layer BF16 Pixtral tower. Attention is
 bidirectional within each image. The encoder uses Atlas cuBLASLt, RMSNorm
 and Qwen ViT kernels, plus Nano's axial rotary positions, gated FFN,
 2 × 2 merger and projector. One head of score storage bounds peak scratch.
-Projected features replace token embeddings in all three residual streams.
-Only overlapping prompt tiles use this map. They never enter reusable
-graphs. Image requests must disable prefix replay because token IDs
-alone do not identify pixels.
+Post-adapter BF16 features are cached in a bounded host LRU (`NANO_VISION_CACHE_MB`,
+default 1024 MiB, `0` disables). Per-request device feature buffers are
+allocated only for uncached images beyond the matched KV prefix and freed
+when prefill completes. Projected features replace token embeddings in all
+three residual streams across both single-lane and packed multi-lane
+prefill chunks. Only overlapping prompt tiles use this map; they never
+enter reusable graphs. Prefix caching (in-memory slots, NVMe spill, and
+single-lane `--cache`) keys image placeholders with content-addressed IDs
+derived from each image's SHA-256 (`vision_cache_key`), so identical
+histories skip ViT encoding and reuse KV while distinct images of the
+same resolution never collide.
 
 ## Completions, replay and prompt logprobs
 
@@ -104,8 +116,9 @@ Assign unique integer tags. Each tick produces zero or more stream
 events keyed by tag in the `lane` field, then one object with `done`,
 `queued` and `kv_mapped_tokens`. Each completed entry contains its
 `tag` and final `row`. Continue sending arrivals or `{"tick":[]}` until
-all tags finish. An error aborts outstanding work. Drain before raw,
-image or scoring requests. The trusted owner must bound the input and
+all tags finish. An error aborts outstanding work. Drain before raw
+or scoring requests; image requests run directly inside the continuous
+scheduler alongside text lanes. The trusted owner must bound the input and
 keep session scopes separate. Reuse checks both the exact token prefix
 and scope. A checkpoint ends one token before the matched boundary
 because priming the draft consumes the next token.

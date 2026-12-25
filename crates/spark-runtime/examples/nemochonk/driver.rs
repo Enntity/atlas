@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
-impl Scheduler {
-    pub fn prepare(&mut self, s: &mut Session<'_>) -> Result<()> {
+impl<'g> Scheduler<'g> {
+    pub fn prepare(&mut self, s: &mut Session<'g>) -> Result<()> {
         if self.slots.is_empty()
             || s.engine.gpu.debug_sync_kernels()
             || std::env::var("NANO_PRECAPTURE").as_deref() == Ok("0")
@@ -88,43 +88,57 @@ impl Scheduler {
         }
         Ok(())
     }
-    fn dispatch(&mut self, s: &mut Session<'_>, line: &str) -> Result<serde_json::Value> {
-        if line.trim_start().starts_with('[') {
+    fn dispatch(&mut self, s: &mut Session<'g>, line: &str) -> Result<serde_json::Value> {
+        let mut out = if line.trim_start().starts_with('[') {
             let mut rs: Vec<Request> = serde_json::from_str(line)?;
             for r in &mut rs {
                 r.decode_ids()?;
             }
             self.legacy(s, &rs)?;
-            return s.batch(rs);
-        }
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Command {
-            Step(Tick),
-            Single(Request),
-        }
-        match serde_json::from_str(line)? {
-            Command::Step(mut t) => {
-                for a in &mut t.tick {
-                    a.req.decode_ids()?;
+            s.batch(rs)?
+        } else {
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum Command {
+                Step(Tick),
+                Single(Request),
+            }
+            match serde_json::from_str(line)? {
+                Command::Step(mut t) => {
+                    for a in &mut t.tick {
+                        a.req.decode_ids()?;
+                    }
+                    self.advance(s, t)?
                 }
-                self.advance(s, t)
+                Command::Single(mut r) => {
+                    r.decode_ids()?;
+                    self.legacy(s, std::slice::from_ref(&r))?;
+                    s.run(r)?
+                }
             }
-            Command::Single(mut r) => {
-                r.decode_ids()?;
-                self.legacy(s, std::slice::from_ref(&r))?;
-                s.run(r)
+        };
+        let (vc, ve) = s.tower.take_cache_delta();
+        if let Some(obj) = out.as_object_mut() {
+            if !vc.is_empty() {
+                obj.insert("vision_cached".into(), json!(vc));
+            }
+            if !ve.is_empty() {
+                obj.insert("vision_evicted".into(), json!(ve));
             }
         }
+        Ok(out)
     }
-    pub fn serve(&mut self, s: &mut Session<'_>) -> Result<()> {
+    pub fn serve(&mut self, s: &mut Session<'g>) -> Result<()> {
         for line in io::stdin().lock().lines() {
             match self.dispatch(s, &line?) {
                 Ok(v) => println!("{v}"),
                 Err(err) => {
                     // A partial forward can dirty any active lane. Never serve a
                     // checkpoint whose matching recurrent state is uncertain.
+                    let _ = s.engine.gpu.synchronize(s.engine.gpu.default_stream());
                     s.prefix.clear();
+                    s.placement = None;
+                    s.tower.clear_cache();
                     self.queue.clear();
                     for slot in &mut self.slots {
                         slot.job = None;
