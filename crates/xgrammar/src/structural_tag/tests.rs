@@ -211,6 +211,30 @@ fn triggered_tags_grammar_has_tag_dispatch() {
 /* -------------------- tags with separator ----------------------- */
 
 #[test]
+fn non_ascii_markers_dispatch_stop_and_exclude() {
+    // DeepSeek's markers hold a fullwidth bar, three bytes in UTF-8.
+    let dispatched = optimized(
+        grammar_from_format(
+            r#"{"type":"triggered_tags","triggers":["<｜a"],"tags":[{"type":"tag",
+                "begin":"<｜a>","content":{"type":"const_string","value":"x"},"end":"</｜a>"}]}"#,
+        )
+        .unwrap(),
+    );
+    assert!(accepts(dispatched.clone(), "text <｜a>x</｜a>"));
+    assert!(!accepts(dispatched, "text <｜a>y"));
+    let text = optimized(
+        grammar_from_format(
+            r#"{"type":"tag","begin":"<p>",
+                "content":{"type":"any_text","excludes":["</｜i>"]},"end":"</｜p>"}"#,
+        )
+        .unwrap(),
+    );
+    assert!(accepts(text.clone(), "<p>a ｜ 日</｜p>"));
+    assert!(!accepts(text.clone(), "<p>a"));
+    assert!(!accepts(text, "<p>a</｜i></｜p>"));
+}
+
+#[test]
 fn tags_with_separator_repeats() {
     let g = grammar_from_format(
         r#"{"type":"tags_with_separator","separator":",","tags":[{"type":"tag","begin":"<t>","content":{"type":"const_string","value":"x"},"end":"</t>"}]}"#,
