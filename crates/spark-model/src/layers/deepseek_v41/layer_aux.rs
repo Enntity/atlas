@@ -13,14 +13,32 @@ use spark_runtime::gpu::GpuBackend;
 
 use super::super::cache_recipe::WINDOW;
 use super::super::ops::{FP4_KV_BYTES, HEAD_DIM, IK_DATA_BYTES, IK_SCALE_BYTES};
-use super::super::state::SeqState;
+use super::super::shape::MAX_RATIO;
+use super::super::state::{KEPT_ROWS, SeqState};
 use super::Layer;
 use crate::layer::LayerState;
 
 const WINDOW_BYTES: usize = WINDOW * HEAD_DIM * 2;
 const MAGIC: [u8; 4] = *b"DV42";
 
+/// Fixed device bytes allocated up front by [`SeqState::alloc_lazy`] for a
+/// sequence slot (window + rollback ring, plus compressor carry and the
+/// 1-group non-null compressed placeholder on key-source layers).
+pub(super) fn fixed_seq_bytes_for_ratio(ratio: usize) -> usize {
+    let windows = (WINDOW + KEPT_ROWS) * HEAD_DIM * 2;
+    if ratio == 0 {
+        windows
+    } else {
+        windows
+            + (FP4_KV_BYTES + IK_DATA_BYTES + IK_SCALE_BYTES)
+            + 2 * (ratio + MAX_RATIO + KEPT_ROWS) * HEAD_DIM * 4
+    }
+}
+
 impl Layer {
+    pub(super) fn fixed_seq_bytes(&self) -> usize {
+        fixed_seq_bytes_for_ratio(self.compresses)
+    }
     pub(super) fn recycle_or_free_state(
         &self,
         gpu: &dyn GpuBackend,
@@ -359,5 +377,46 @@ mod tests {
         assert!(st.kept_window.is_null());
         assert!(st.compressed.is_none());
         st.free(&gpu).unwrap();
+    }
+
+    #[test]
+    fn lazy_sequence_state_matches_fixed_bytes_and_warms_on_first_grow() {
+        use super::super::super::draft_seq::DraftSeq;
+        let gpu = spark_runtime::gpu::mock::MockGpuBackend::new();
+        let per_group = FP4_KV_BYTES + IK_DATA_BYTES + IK_SCALE_BYTES;
+        for ratio in [0usize, 1, 2] {
+            let before = gpu.live_bytes();
+            let mut st = SeqState::alloc_lazy(&gpu, ratio, 32_768).unwrap();
+            assert_eq!(
+                gpu.live_bytes() - before,
+                fixed_seq_bytes_for_ratio(ratio),
+                "lazy alloc ratio {ratio}"
+            );
+            if let Some(c) = st.compressed.as_mut() {
+                assert_eq!(c.capacity, 1);
+                c.reserve(&gpu, 2, 0).unwrap();
+                assert_eq!(c.capacity, 32_768 / ratio);
+            }
+            st.free(&gpu).unwrap();
+            assert_eq!(gpu.live_bytes(), before, "freed ratio {ratio}");
+        }
+        // Eager alloc matches fixed bytes minus the 1 placeholder group + requested keys.
+        for ratio in [1usize, 2] {
+            let before = gpu.live_bytes();
+            let mut st = SeqState::alloc(&gpu, ratio, 4096).unwrap();
+            let extra_keys = (4096 / ratio - 1) * per_group;
+            assert_eq!(
+                gpu.live_bytes() - before,
+                fixed_seq_bytes_for_ratio(ratio) + extra_keys,
+                "eager alloc ratio {ratio}"
+            );
+            st.free(&gpu).unwrap();
+            assert_eq!(gpu.live_bytes(), before);
+        }
+        let before = gpu.live_bytes();
+        let draft = DraftSeq::alloc(&gpu, 5120, 3, 3).unwrap();
+        assert_eq!(gpu.live_bytes() - before, DraftSeq::bytes(5120, 3, 3));
+        draft.free(&gpu).unwrap();
+        assert_eq!(gpu.live_bytes(), before);
     }
 }

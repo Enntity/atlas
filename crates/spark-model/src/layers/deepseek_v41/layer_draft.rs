@@ -35,6 +35,15 @@ impl Target {
         Ok(Some(Arc::new(Mutex::new(seq))))
     }
 
+    /// Device bytes allocated by [`Self::sequence`].
+    pub(super) fn sequence_bytes(&self, hidden: usize) -> usize {
+        if self.index == 0 {
+            DraftSeq::bytes(hidden, self.of, self.stages)
+        } else {
+            0
+        }
+    }
+
     /// The layer is about to run `rows` tokens of `state`'s sequence from
     /// `position`: the head reads their stream (`[rows, copies, hidden]`
     /// BF16) as the layer's attention does. The first of the layers says

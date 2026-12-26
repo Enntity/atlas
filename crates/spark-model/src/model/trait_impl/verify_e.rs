@@ -41,6 +41,18 @@ use crate::layers::ops;
 use crate::traits::{Model, SequenceState};
 
 impl TransformerModel {
+    /// Maximum sequences accepted in one batched verify forward. DeepSeek-V4.1
+    /// uses neither the GDN WY pointer tables nor the verify hidden stash that
+    /// size the global cap (32), so the 128-row verify budget admits up to 64
+    /// sequences at 1 draft each.
+    pub(super) fn verify_batch_seq_cap(&self) -> usize {
+        if self.config.model_type == "deepseek_v41" {
+            super::verify_e2::VERIFY_ROW_CAP / 2
+        } else {
+            crate::layer::verify_batch_max_seqs()
+        }
+    }
+
     /// Whether the batched verify can run for `ks.len()` sequences at `ks[i]`
     /// rows each (ragged since D-Cut).
     ///
@@ -64,7 +76,7 @@ impl TransformerModel {
         }
         // One sequence only on the exact lane past its own 4-row verify
         // (`verify_batch_ks_ok`).
-        (1..=crate::layer::verify_batch_max_seqs()).contains(&n)
+        (1..=self.verify_batch_seq_cap()).contains(&n)
             && self.verify_batch_ks_ok(ks)
             && ks.iter().sum::<usize>() <= super::verify_e2::VERIFY_ROW_CAP
             && (self.comm.is_none() || self.batched_verify_under_comm())
