@@ -39,6 +39,8 @@ pub struct CompressedKeys {
     /// `[capacity, 4]` UE8M0 index-key scales (1 per 32 dims).
     pub index_keys_scales: DevicePtr,
     pub capacity: usize,
+    /// Minimum group capacity to jump to on first growth from a lazy slot.
+    warm_groups: usize,
     /// Buffers these outgrew. A row of a pass that was handed one still
     /// reads it, and every group it may read is in it, so they are kept
     /// until the sequence ends.
@@ -79,7 +81,7 @@ impl CompressedKeys {
         }
         // Kernels still running may be writing the buffers being copied.
         gpu.synchronize(stream)?;
-        let capacity = next_compressed_capacity(self.capacity, groups);
+        let capacity = next_compressed_capacity(self.capacity, groups).max(self.warm_groups);
         for (buffer, stride) in [
             (&mut self.keys_fp4, FP4_KV_BYTES),
             (&mut self.index_keys_data, IK_DATA_BYTES),
@@ -124,21 +126,37 @@ pub struct SeqState {
 }
 
 impl SeqState {
+    /// Allocate lazily: 1 placeholder group until first grow (`warm / ratio`).
+    pub fn alloc_lazy(gpu: &dyn GpuBackend, ratio: usize, warm_positions: usize) -> Result<Self> {
+        Self::alloc_with(gpu, ratio, 0, warm_positions)
+    }
+
     /// `ratio` is the layer's compression ratio when it produces compressed
     /// keys itself, else 0. There is room for `positions` positions to start
     /// with, and it grows.
     pub fn alloc(gpu: &dyn GpuBackend, ratio: usize, positions: usize) -> Result<Self> {
+        Self::alloc_with(gpu, ratio, positions, positions)
+    }
+
+    fn alloc_with(
+        gpu: &dyn GpuBackend,
+        ratio: usize,
+        positions: usize,
+        warm: usize,
+    ) -> Result<Self> {
         let window = gpu.alloc(WINDOW * HEAD_DIM * 2)?;
         gpu.memset(window, 0, WINDOW * HEAD_DIM * 2)?;
         let compressed = match ratio {
             0 => None,
             ratio => {
                 let capacity = (positions / ratio).max(1);
+                let warm_groups = (warm / ratio).max(capacity);
                 Some(CompressedKeys {
                     keys_fp4: gpu.alloc(capacity * FP4_KV_BYTES)?,
                     index_keys_data: gpu.alloc(capacity * IK_DATA_BYTES)?,
                     index_keys_scales: gpu.alloc(capacity * IK_SCALE_BYTES)?,
                     capacity,
+                    warm_groups,
                     retired: Vec::new(),
                     kv_state: gpu.alloc(ratio * HEAD_DIM * 4)?,
                     score_state: gpu.alloc(ratio * HEAD_DIM * 4)?,

@@ -268,6 +268,11 @@ pub struct DraftSeq {
 }
 
 impl DraftSeq {
+    /// Device bytes allocated by [`Self::alloc`].
+    pub fn bytes(hidden: usize, targets: usize, stages: usize) -> usize {
+        ((WINDOW + 16) * targets * hidden + stages * WINDOW * HEAD_DIM) * 2
+    }
+
     pub fn alloc(
         gpu: &dyn GpuBackend,
         hidden: usize,

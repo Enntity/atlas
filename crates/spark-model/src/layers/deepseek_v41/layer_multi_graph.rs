@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Pointer-independent piecewise CUDA-graph capture for multi-sequence ragged
-//! DeepSeek-V4.1 verify (`C = 2..=16`, `4 <= R <= 64`).
+//! DeepSeek-V4.1 verify (`C = 2..=64`, `4 <= R <= 64`).
 //!
 //! All per-step pointers (`window`, `kept_window`, `compressed`, `table`) and
 //! per-step positions (`start_positions`, `swa_floor`, `row_keys`) are staged
@@ -22,6 +22,9 @@ use super::super::seen::MultiMetaLayout;
 use super::super::state::{KEPT_ROWS, SeqState};
 use super::Layer;
 use crate::layer::{ForwardContext, LayerState};
+
+/// Max rows in a graphed multi-seq verify; also bounds sequences (each has >= 1 row).
+const ROWS: usize = L3_WIDE_L1_MAX_M;
 
 impl Layer {
     /// Whether this layer can participate in a multi-sequence piecewise CUDA
@@ -180,7 +183,7 @@ impl Layer {
         );
         let n = states.len();
         ensure!(
-            n <= 32 && r_total <= 64,
+            n <= r_total && r_total <= ROWS,
             "deepseek_v41: multi_graph stack bounds n={n} r_total={r_total}"
         );
         let mut seq_states: Vec<&mut SeqState> = Vec::with_capacity(n);
@@ -193,7 +196,7 @@ impl Layer {
         }
 
         // Check handoff compressed keys & table ptrs left by the preceding key/index source.
-        let mut compressed_ptrs = [0u64; 32];
+        let mut compressed_ptrs = [0u64; ROWS];
         let table_base = {
             let handoff = self.block.shared.handoff.lock().expect("handoff");
             if handoff.rows.len() < r_total {
@@ -210,8 +213,8 @@ impl Layer {
         };
 
         // Slot 0: front_multi_rows (`slot_ptrs[r_total]`, `row_pos[r_total]`).
-        let mut front_buf = [0u8; 64 * 12];
-        let mut row_pos = [0u32; 64];
+        let mut front_buf = [0u8; ROWS * 12];
+        let mut row_pos = [0u32; ROWS];
         let mut f_pos = 0usize;
         for i in 0..n {
             let (k_rows, row0, pos) = (ks[i], off[i], start_positions[i]);
@@ -236,7 +239,7 @@ impl Layer {
 
         // Slot 1: unroll_windows_multi (always populated when any k > 1).
         if ks.iter().any(|&kr| kr > 1) {
-            let mut u_buf = [0u8; 32 * 40];
+            let mut u_buf = [0u8; ROWS * 40];
             let mut u_pos = 0usize;
             for st in &seq_states {
                 u_buf[u_pos..u_pos + 8].copy_from_slice(&st.window.0.to_le_bytes());
@@ -272,13 +275,13 @@ impl Layer {
         }
 
         // Slot 2: attn_index_multi + launch_multi_attn.
-        let mut ka_ptrs = [0u64; 64];
-        let mut kb_ptrs = [0u64; 64];
-        let mut chosen_ptrs = [0u64; 32];
-        let mut row_keys = [0u32; 64];
-        let mut row_seq = [0u32; 64];
-        let mut row_local = [0u32; 64];
-        let mut row_is_ring = [0u32; 64];
+        let mut ka_ptrs = [0u64; ROWS];
+        let mut kb_ptrs = [0u64; ROWS];
+        let mut chosen_ptrs = [0u64; ROWS];
+        let mut row_keys = [0u32; ROWS];
+        let mut row_seq = [0u32; ROWS];
+        let mut row_local = [0u32; ROWS];
+        let mut row_is_ring = [0u32; ROWS];
         for i in 0..n {
             let (k_rows, row0, pos) = (ks[i], off[i], start_positions[i]);
             let window = if k_rows == 1 {
@@ -304,7 +307,7 @@ impl Layer {
             seq_states[i].kept = (k_rows > 1 && k_rows <= KEPT_ROWS).then_some((pos, k_rows));
             seq_states[i].len = pos + k_rows;
         }
-        let mut a_buf = [0u8; (64 * 2 + 32) * 8 + (64 * 5 + 32 * 2) * 4];
+        let mut a_buf = [0u8; ROWS * 3 * 8 + ROWS * 7 * 4];
         let mut a_pos = 0usize;
         for &p in &ka_ptrs[..r_total] {
             a_buf[a_pos..a_pos + 8].copy_from_slice(&p.to_le_bytes());
