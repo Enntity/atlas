@@ -397,6 +397,14 @@ pub trait TransformerLayer: Send + Sync {
         0
     }
 
+    /// Fixed device bytes allocated up front per sequence slot outside the
+    /// paged KV pool (independent of sequence length). Subtracted from the KV
+    /// budget for `max_batch_size` slots so worker startup allocations fit
+    /// cleanly inside the budget.
+    fn aux_bytes_per_sequence(&self) -> usize {
+        0
+    }
+
     /// Grow that state to hold positions `0..tokens`. Called with the block
     /// reservation, before the forward pass, so running out of memory here is
     /// an agreed, retryable refusal on every rank (`kv_admission`) instead of

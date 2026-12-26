@@ -84,7 +84,7 @@ pub(super) fn step_verify_k4_batched(
     let r_total = acc;
     off.push(r_total);
     debug_assert!(
-        (1..=32).contains(&n)
+        (1..=model.verify_batch_max_seqs()).contains(&n)
             && ks.iter().all(|k| (1..=8).contains(k))
             && r_total <= crate::scheduler::mtp_dcut::VERIFY_ROW_BUDGET
     );

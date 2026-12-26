@@ -1010,10 +1010,9 @@ pub(super) fn assign(
 /// ONE cap: the row-buffer bound (`VERIFY_ROW_BUDGET` = 128) — the audited
 /// verify envelope (meta gaps / logits rows / bt staging, sizes.rs). The
 /// sequence-count cap is DERIVED from it per chunk (`budget / widest rows`:
-/// rows=4 → 32 seqs, rows=3 → 42, rows=2 → 64 (sequence count is separately
-/// bounded at 32 by VERIFY_WY_TABLE_SEQS — the 32:2 shape still fits one
-/// chunk at 96 rows);
-/// `can_batch_verify` separately bounds n at 32 = `VERIFY_WY_TABLE_SEQS`), no
+/// rows=4 → 32 seqs, rows=3 → 42, rows=2 → 64), and capped at `max_seqs`
+/// (`Model::verify_batch_max_seqs`: 32 = `VERIFY_WY_TABLE_SEQS`, 64 for
+/// DeepSeek-V4.1 — the 32:2 shape fits one chunk at 96 rows either way), no
 /// longer a hardcoded 8 for the deep widths. The old 8 was stale from the
 /// 32-row budget era and SILENTLY SERIALIZED any depth shape above n=8 into
 /// 8-wide verify chunks (double weight reads per step): a 2026-07-30 fixer-r2
@@ -1028,7 +1027,7 @@ pub(super) fn assign(
 /// D-Cut-off stays byte-identical per chunk. `ks` is deepest-first, so the
 /// widest row count is the chunk's first element and the cap never changes
 /// mid-chunk.
-pub(super) fn chunk_ranges(ks: &[usize]) -> Vec<(usize, usize)> {
+pub(super) fn chunk_ranges(ks: &[usize], max_seqs: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut lo = 0usize;
     while lo < ks.len() {
@@ -1036,8 +1035,7 @@ pub(super) fn chunk_ranges(ks: &[usize]) -> Vec<(usize, usize)> {
         // `mtp_deep_depth`; 4 elsewhere), so the division is >= 16.
         // Also at most the sequences one batched verify takes
         // (`can_batch_verify`): past that a chunk would verify one by one.
-        let seq_cap =
-            (VERIFY_ROW_BUDGET / ks[lo].max(1)).min(spark_model::layer::verify_batch_max_seqs());
+        let seq_cap = (VERIFY_ROW_BUDGET / ks[lo].max(1)).min(max_seqs.max(1));
         let mut hi = lo;
         let mut r = 0usize;
         while hi < ks.len() && hi - lo < seq_cap && r + ks[hi] <= VERIFY_ROW_BUDGET {

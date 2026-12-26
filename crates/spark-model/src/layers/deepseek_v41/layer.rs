@@ -407,7 +407,7 @@ impl TransformerLayer for Layer {
         if let Some(state) = self.state_pool.lock().expect("state pool").pop() {
             return Ok(Box::new(state));
         }
-        let mut state = SeqState::alloc(gpu, self.compresses, FIRST_POSITIONS)?;
+        let mut state = SeqState::alloc_lazy(gpu, self.compresses, FIRST_POSITIONS)?;
         if let Some(target) = &self.target {
             state.draft = target.sequence(gpu, self.block.shared.shape.hidden)?;
         }
@@ -545,6 +545,11 @@ impl TransformerLayer for Layer {
             ratio => (ops::FP4_KV_BYTES + ops::IK_DATA_BYTES + ops::IK_SCALE_BYTES) / ratio,
         };
         kv + usize::from(self.lookup.is_some()) * 4
+    }
+
+    fn aux_bytes_per_sequence(&self) -> usize {
+        let hidden = self.block.shared.shape.hidden;
+        self.fixed_seq_bytes() + self.target.as_ref().map_or(0, |t| t.sequence_bytes(hidden))
     }
 }
 
