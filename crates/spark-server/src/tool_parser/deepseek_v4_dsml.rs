@@ -5,12 +5,12 @@ use super::*;
 /// One checkpoint family's spelling of DSML.
 pub struct Dsml {
     name: &'static str,
-    pub(super) open: &'static str,
-    close: &'static str,
-    invoke_open: &'static str,
-    invoke_close: &'static str,
-    param_open: &'static str,
-    param_close: &'static str,
+    pub(crate) open: &'static str,
+    pub(crate) close: &'static str,
+    pub(crate) invoke_open: &'static str,
+    pub(crate) invoke_close: &'static str,
+    pub(crate) param_open: &'static str,
+    pub(crate) param_close: &'static str,
     leaks: LeakMarkers,
 }
 
@@ -75,6 +75,24 @@ impl ToolCallParser for DeepseekDsmlParser {
         // The checkpoint-native encoder renders the canonical DSML instructions
         // and schemas. A second generic parser prompt would change prompt bytes.
         String::new()
+    }
+
+    /// A forced call only: `tool_choice: "auto"` decodes unconstrained.
+    fn compile_tool_grammar(
+        &self,
+        engine: &mut GrammarEngine,
+        tools: &[ToolDefinition],
+        use_triggers: bool,
+    ) -> Option<Result<CompiledGrammar, GrammarError>> {
+        (!use_triggers).then(|| engine.compile_required_dsml_grammar(tools, self.0))
+    }
+
+    fn has_tool_grammar(&self) -> bool {
+        true
+    }
+
+    fn strict_required_grammar(&self) -> bool {
+        true
     }
 
     fn format_tool_calls(&self, calls: &[IncomingToolCall]) -> String {
